@@ -77,9 +77,14 @@ class SigmaMatcher:
                     for name in rule.condition.get_referenced_rules():
                         self._correlation_map[name].append(cm)
 
+    @property
+    def rule_matchers(self) -> list[SigmaRuleMatcher]:
+        """Matchers of all (non-correlation) rules of the collection in collection order."""
+        return list(self._all_rule_matchers)
+
     def match(self, event: Event) -> list[SigmaMatch]:
         """Match a single event against all relevant rules. Returns list of matches."""
-        matchers = self._get_matchers(event.logsource)
+        matchers = self.get_matchers(event.logsource)
         matches: list[SigmaMatch] = []
 
         for rm in matchers:
@@ -105,8 +110,21 @@ class SigmaMatcher:
             all_matches.extend(self.match(event))
         return all_matches
 
-    def _get_matchers(self, logsource: EventLogSource) -> list[SigmaRuleMatcher]:
-        """Get all rule matchers whose logsource contains the event's logsource."""
+    def get_matchers(self, logsource: EventLogSource) -> list[SigmaRuleMatcher]:
+        """
+        Return the matchers of all rules whose log source contains the given event log source.
+
+        This is the log source routing used by :meth:`match`. It can be used to determine which
+        rules are evaluated for events of a log source, and it can be overridden by subclasses to
+        customize the routing, e.g. to assign events to multiple log sources or to evaluate all
+        rules regardless of their log source. Correlation rules are not returned, they receive the
+        matches of their referenced rules in :meth:`match`.
+
+        An empty log source (no category, product and service) is contained by no rule log source,
+        so no matchers are returned for it.
+        """
+        if logsource.as_tuple() == (None, None, None):
+            return []
         result: list[SigmaRuleMatcher] = []
         event_ls = SigmaLogSource(
             category=logsource.category,

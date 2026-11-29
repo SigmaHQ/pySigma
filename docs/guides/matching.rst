@@ -105,6 +105,19 @@ a rule with ``product: windows`` will fire for an event with both ``product: win
         data={"EventID": 4624},
     )
 
+:meth:`~sigma.matching.SigmaMatcher.get_matchers` returns the rule matchers that are evaluated
+for events of a log source. An event with an empty log source is not routed to any rule. The
+routing can be customized by overriding this method in a subclass, e.g. to evaluate all rules
+(available as :attr:`~sigma.matching.SigmaMatcher.rule_matchers`) regardless of their log source:
+
+.. code-block:: python
+
+    from sigma.matching import EventLogSource, SigmaMatcher, SigmaRuleMatcher
+
+    class AllRulesMatcher(SigmaMatcher):
+        def get_matchers(self, logsource: EventLogSource) -> list[SigmaRuleMatcher]:
+            return self.rule_matchers
+
 Applying a Processing Pipeline
 -------------------------------
 

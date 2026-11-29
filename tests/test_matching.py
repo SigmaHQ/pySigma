@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from sigma.collection import SigmaCollection
-from sigma.matching import Event, EventLogSource, SigmaMatch, SigmaMatcher
+from sigma.matching import Event, EventLogSource, SigmaMatch, SigmaMatcher, SigmaRuleMatcher
 
 
 @pytest.fixture
@@ -104,6 +104,47 @@ class TestSigmaMatcher:
             ]
             matches = matcher.bulk_match(events)
             assert len(matches) == 1
+
+    def test_get_matchers(self, simple_collection):
+        matcher = SigmaMatcher(simple_collection)
+        matchers = matcher.get_matchers(
+            EventLogSource(category="process_creation", product="windows", service="sysmon")
+        )
+        assert [m.rule.name for m in matchers] == ["test_rule"]
+        assert matcher.get_matchers(EventLogSource(product="windows")) == []
+        assert (
+            matcher.get_matchers(EventLogSource(category="network_connection", product="windows"))
+            == []
+        )
+
+    def test_get_matchers_empty_logsource(self, simple_collection):
+        with SigmaMatcher(simple_collection) as matcher:
+            assert matcher.get_matchers(EventLogSource()) == []
+            event = Event(
+                timestamp=datetime.now(tz=timezone.utc),
+                logsource=EventLogSource(),
+                data={"CommandLine": "mimikatz.exe"},
+            )
+            assert matcher.match(event) == []
+
+    def test_rule_matchers(self, simple_collection):
+        matcher = SigmaMatcher(simple_collection)
+        assert [m.rule.name for m in matcher.rule_matchers] == ["test_rule"]
+        matcher.rule_matchers.clear()  # returns a copy
+        assert len(matcher.rule_matchers) == 1
+
+    def test_get_matchers_override(self, simple_collection):
+        class AllRulesMatcher(SigmaMatcher):
+            def get_matchers(self, logsource: EventLogSource) -> list[SigmaRuleMatcher]:
+                return self.rule_matchers
+
+        with AllRulesMatcher(simple_collection) as matcher:
+            event = Event(
+                timestamp=datetime.now(tz=timezone.utc),
+                logsource=EventLogSource(),
+                data={"CommandLine": "mimikatz.exe"},
+            )
+            assert [m.rule.name for m in matcher.match(event)] == ["test_rule"]
 
 
 class TestCompilerTypes:

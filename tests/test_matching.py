@@ -1495,6 +1495,57 @@ def _make_event(data: dict, raw: str | None = None) -> Event:
     )
 
 
+class TestFieldReferenceMissingFields:
+    """Field references only match if both fields exist."""
+
+    def _matches(self, modifiers: str, data: dict) -> bool:
+        yaml_str = f"""
+title: Test
+name: test
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        field1|fieldref{modifiers}: field2
+    condition: selection
+"""
+        with SigmaMatcher(SigmaCollection.from_yaml(yaml_str)) as matcher:
+            event = Event(
+                timestamp=datetime.now(tz=timezone.utc),
+                logsource=EventLogSource(category="test", product="test"),
+                data=data,
+            )
+            return len(matcher.match(event)) == 1
+
+    @pytest.mark.parametrize("modifiers", ["", "|contains", "|startswith", "|endswith"])
+    @pytest.mark.parametrize(
+        "data",
+        [
+            {},
+            {"field1": "value"},
+            {"field2": "value"},
+            {"field1": None, "field2": None},
+            {"field1": "value", "field2": None},
+        ],
+    )
+    def test_missing_field_does_not_match(self, modifiers, data):
+        assert not self._matches(modifiers, data)
+
+    @pytest.mark.parametrize(
+        "modifiers,data",
+        [
+            ("", {"field1": "value", "field2": "value"}),
+            ("|contains", {"field1": "a value b", "field2": "value"}),
+            ("|startswith", {"field1": "value b", "field2": "value"}),
+            ("|endswith", {"field1": "a value", "field2": "value"}),
+        ],
+    )
+    def test_existing_fields_match(self, modifiers, data):
+        assert self._matches(modifiers, data)
+
+
 class TestMatchingPolicy:
     """The matcher must compile rule regexes with the active SigmaPolicy's regex engine."""
 

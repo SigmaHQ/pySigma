@@ -115,16 +115,24 @@ class MatchCompiler:
                 return f"({field_name!r} not in data)"
 
         elif isinstance(value, SigmaFieldReference):
+            # Both fields must exist: a missing field (or a null value) doesn't match, otherwise
+            # two missing fields would be equal and an empty reference would match any value.
             ref_field = value.field
+            field_value = f"data[{field_name!r}]"
+            ref_value = f"data[{ref_field!r}]"
             if value.starts_with and value.ends_with:
                 # contains
-                return f"(str(data.get({ref_field!r}, '')) in str(data.get({field_name!r}, '')))"
+                comparison = f"str({ref_value}) in str({field_value})"
             elif value.starts_with:
-                return f"(str(data.get({field_name!r}, '')).startswith(str(data.get({ref_field!r}, ''))))"
+                comparison = f"str({field_value}).startswith(str({ref_value}))"
             elif value.ends_with:
-                return f"(str(data.get({field_name!r}, '')).endswith(str(data.get({ref_field!r}, ''))))"
+                comparison = f"str({field_value}).endswith(str({ref_value}))"
             else:
-                return f"(data.get({field_name!r}) == data.get({ref_field!r}))"
+                comparison = f"{field_value} == {ref_value}"
+            return (
+                f"(data.get({field_name!r}) is not None"
+                f" and data.get({ref_field!r}) is not None and {comparison})"
+            )
 
         elif isinstance(value, SigmaCompareExpression):
             num_val = value.number.number

@@ -147,6 +147,12 @@ before matching:
 
     matches = matcher.match(event)
 
+Rules with placeholders (values with the ``expand`` modifier, e.g. ``User|expand: '%admins%'``)
+can only be matched after the placeholders were replaced by a processing pipeline, e.g. with the
+``value_placeholders`` transformation (values from the pipeline variables) or the
+``wildcard_placeholders`` transformation (match any value). Compiling a rule with unhandled
+placeholders raises a :class:`~sigma.exceptions.SigmaPlaceholderError`.
+
 Regular Expressions and Security Policy
 ---------------------------------------
 

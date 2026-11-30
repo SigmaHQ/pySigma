@@ -1597,3 +1597,65 @@ detection:
         compiler.compile_rule(SigmaCollection.from_yaml(self.REDOS_RULE).rules[0])
         assert len(engine.patterns) == 4
         assert "(a+)+$" in engine.patterns
+
+
+class TestPlaceholders:
+    RULE = """
+title: Test
+name: test
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        User|expand: "%admins%"
+    condition: selection
+"""
+
+    def _event(self, data):
+        return Event(
+            timestamp=datetime.now(tz=timezone.utc),
+            logsource=EventLogSource(category="test", product="test"),
+            data=data,
+        )
+
+    def test_unhandled_placeholder_raises(self):
+        from sigma.exceptions import SigmaPlaceholderError
+
+        from sigma.exceptions import SigmaRuleLocation
+
+        collection = SigmaCollection.from_yaml(self.RULE)
+        collection.rules[0].source = SigmaRuleLocation("rule.yml")
+        with pytest.raises(SigmaPlaceholderError, match="admins") as error:
+            SigmaMatcher(collection)
+        assert error.value.source == SigmaRuleLocation("rule.yml")
+
+    def test_unhandled_placeholder_in_compiler_raises(self):
+        from sigma.exceptions import SigmaPlaceholderError
+        from sigma.matching.compiler import MatchCompiler
+
+        with pytest.raises(SigmaPlaceholderError):
+            MatchCompiler().compile_rule(SigmaCollection.from_yaml(self.RULE).rules[0])
+
+    def test_value_placeholders_pipeline(self):
+        from sigma.processing.pipeline import ProcessingItem, ProcessingPipeline
+        from sigma.processing.transformations import ValueListPlaceholderTransformation
+
+        pipeline = ProcessingPipeline(
+            items=[ProcessingItem(ValueListPlaceholderTransformation())],
+            vars={"admins": ["alice", "bob"]},
+        )
+        matcher = SigmaMatcher(SigmaCollection.from_yaml(self.RULE), pipeline=pipeline)
+        assert len(matcher.match(self._event({"User": "bob"}))) == 1
+        assert len(matcher.match(self._event({"User": "mallory"}))) == 0
+        # The placeholder text itself must not match
+        assert len(matcher.match(self._event({"User": "%admins%"}))) == 0
+
+    def test_wildcard_placeholders_pipeline(self):
+        from sigma.processing.pipeline import ProcessingItem, ProcessingPipeline
+        from sigma.processing.transformations import WildcardPlaceholderTransformation
+
+        pipeline = ProcessingPipeline(items=[ProcessingItem(WildcardPlaceholderTransformation())])
+        matcher = SigmaMatcher(SigmaCollection.from_yaml(self.RULE), pipeline=pipeline)
+        assert len(matcher.match(self._event({"User": "anyone"}))) == 1

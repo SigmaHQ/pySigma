@@ -136,7 +136,7 @@ class MatchCompiler:
                 CompareOperators.NEQ: "!=",
             }
             op_str = op_map[value.op]
-            return f"(data.get({field_name!r}, 0) {op_str} {num_val!r})"
+            return _present(field_name, f"data[{field_name!r}] {op_str} {num_val!r}")
 
         elif isinstance(value, SigmaCIDRExpression):
             var_name = f"_cidr_{len(closures)}"
@@ -157,7 +157,7 @@ class MatchCompiler:
             for flag in value.flags:
                 flags |= value.sigma_to_python_flags[flag]
             closures[var_name] = self._engine.compile(str(value.regexp), flags)
-            return f"({var_name}.search(str(data.get({field_name!r}, ''))) is not None)"
+            return _present(field_name, f"{var_name}.search(str(data[{field_name!r}])) is not None")
 
         elif isinstance(value, SigmaNumber):
             num = value.number
@@ -185,17 +185,17 @@ class MatchCompiler:
             # Plain string equality
             plain = str(value)
             if case_sensitive:
-                return f"(str(data.get({field_name!r}, '')) == {plain!r})"
+                return _present(field_name, f"str(data[{field_name!r}]) == {plain!r}")
             else:
                 lower_val = plain.lower()
-                return f"(str(data.get({field_name!r}, '')).lower() == {lower_val!r})"
+                return _present(field_name, f"str(data[{field_name!r}]).lower() == {lower_val!r}")
         else:
             # Contains wildcards - compile to regex
             regex_str = self._sigma_string_to_regex(value)
             flags = 0 if case_sensitive else re.IGNORECASE
             var_name = f"_pat_{len(closures)}"
             closures[var_name] = self._engine.compile(regex_str, flags)
-            return f"({var_name}.search(str(data.get({field_name!r}, ''))) is not None)"
+            return _present(field_name, f"{var_name}.search(str(data[{field_name!r}])) is not None")
 
     def _sigma_string_to_regex(self, value: SigmaString) -> str:
         """Convert a SigmaString with wildcards to a regex pattern (anchored)."""
@@ -242,6 +242,16 @@ class MatchCompiler:
             return "(" + " or ".join(sub_parts) + ")"
         else:
             return "False"
+
+
+def _present(field_name: str, expression: str) -> str:
+    """Guard an expression on ``data[field_name]``: it is only evaluated if the field exists.
+
+    A missing field or a field with a null value doesn't match string, regular expression or
+    numeric comparisons (e.g. ``field: ''`` doesn't match events without the field). Use
+    ``field: null`` to match missing fields.
+    """
+    return f"(data.get({field_name!r}) is not None and {expression})"
 
 
 def _try_cidr(value: Any, network: Any) -> bool:

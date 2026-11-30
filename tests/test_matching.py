@@ -361,6 +361,77 @@ detection:
         assert len(self._match(yaml_str, {"msg": "normal activity"})) == 0
 
 
+class TestMissingFields:
+    """Missing fields and fields with null values don't match value comparisons."""
+
+    def _matches(self, detection: str, data: dict) -> bool:
+        yaml_str = f"""
+title: Test
+name: test
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+{detection}
+"""
+        with SigmaMatcher(SigmaCollection.from_yaml(yaml_str)) as matcher:
+            event = Event(
+                timestamp=datetime.now(tz=timezone.utc),
+                logsource=EventLogSource(category="test", product="test"),
+                data=data,
+            )
+            return len(matcher.match(event)) == 1
+
+    @pytest.mark.parametrize(
+        "selection",
+        [
+            "field: ''",
+            "field|cased: ''",
+            "field|contains: ''",
+            "field|re: '^$'",
+            "field|re: '.*'",
+            "field|lt: 1",
+            "field|lte: 0",
+            "field|gt: -1",
+        ],
+    )
+    def test_missing_field_does_not_match(self, selection):
+        detection = f"""    selection:
+        {selection}
+    condition: selection"""
+        assert not self._matches(detection, {"other": "x"})
+        assert not self._matches(detection, {"field": None})
+
+    def test_empty_string_matches_empty_value(self):
+        detection = """    selection:
+        field: ''
+    condition: selection"""
+        assert self._matches(detection, {"field": ""})
+
+    def test_null_value_is_not_the_string_none(self):
+        detection = """    selection:
+        field: 'none'
+    condition: selection"""
+        assert not self._matches(detection, {"field": None})
+        assert self._matches(detection, {"field": "None"})
+
+    def test_null_matches_missing_field(self):
+        detection = """    selection:
+        field: null
+    condition: selection"""
+        assert self._matches(detection, {"other": "x"})
+        assert self._matches(detection, {"field": None})
+        assert not self._matches(detection, {"field": ""})
+
+    def test_negated_selection_matches_missing_field(self):
+        detection = """    selection:
+        field: 'value'
+    condition: not selection"""
+        assert self._matches(detection, {"other": "x"})
+        assert not self._matches(detection, {"field": "value"})
+
+
 class TestCorrelation:
     def test_event_count(self):
         yaml_str = """

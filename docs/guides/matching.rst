@@ -182,6 +182,21 @@ the Python ``re`` engine can be selected explicitly:
 
 See :doc:`sigma_policy` for details.
 
+Unsupported Detection Items and Strict Mode
+-------------------------------------------
+
+Some detection items can't be evaluated by the matcher, e.g. timestamp part modifiers
+(``|minute``, ``|hour``, ...), query expressions created by processing pipelines or ``null`` as
+keyword. By default such items never match, so a rule containing them can silently produce false
+negatives. With ``strict=True``, :class:`~sigma.matching.SigmaMatcher` (and
+:class:`~sigma.matching.compiler.MatchCompiler`) raise a
+:class:`~sigma.exceptions.SigmaFeatureNotSupportedByBackendError` with the location of the rule
+instead:
+
+.. code-block:: python
+
+    matcher = SigmaMatcher(collection, strict=True)
+
 Bulk Matching
 -------------
 

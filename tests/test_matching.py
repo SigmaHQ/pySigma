@@ -1175,6 +1175,73 @@ correlation:
             assert not any(m.rule.name == "ext_and_corr" for m in matches)
 
 
+class TestStrictMode:
+    TIMESTAMP_PART_RULE = """
+title: Test
+name: test
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        timestamp|minute: 5
+    condition: selection
+"""
+    NULL_KEYWORD_RULE = """
+title: Test
+name: test
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    keywords:
+        - null
+    condition: keywords
+"""
+
+    @pytest.mark.parametrize("rule", [TIMESTAMP_PART_RULE, NULL_KEYWORD_RULE])
+    def test_unsupported_never_matches_by_default(self, rule):
+        matcher = SigmaMatcher(SigmaCollection.from_yaml(rule))
+        event = Event(
+            timestamp=datetime.now(tz=timezone.utc),
+            logsource=EventLogSource(category="test", product="test"),
+            data={"timestamp": 5},
+            raw="EventID 4625",
+        )
+        assert matcher.match(event) == []
+
+    @pytest.mark.parametrize(
+        "rule,message",
+        [
+            (TIMESTAMP_PART_RULE, "Timestamp part modifier of field 'timestamp'"),
+            (NULL_KEYWORD_RULE, "Keyword value type SigmaNull"),
+        ],
+    )
+    def test_strict_mode_raises(self, rule, message):
+        from sigma.exceptions import SigmaFeatureNotSupportedByBackendError, SigmaRuleLocation
+
+        collection = SigmaCollection.from_yaml(rule)
+        collection.rules[0].source = SigmaRuleLocation("rule.yml")
+        with pytest.raises(SigmaFeatureNotSupportedByBackendError, match=message) as error:
+            SigmaMatcher(collection, strict=True)
+        assert error.value.source == SigmaRuleLocation("rule.yml")
+
+    def test_strict_mode_supported_rule(self, simple_collection):
+        matcher = SigmaMatcher(simple_collection, strict=True)
+        assert len(matcher.rule_matchers) == 1
+
+    def test_strict_compiler(self):
+        from sigma.exceptions import SigmaFeatureNotSupportedByBackendError
+        from sigma.matching.compiler import MatchCompiler
+
+        rule = SigmaCollection.from_yaml(self.TIMESTAMP_PART_RULE).rules[0]
+        assert MatchCompiler().compile_rule(rule)({"timestamp": 5}, None) is False
+        with pytest.raises(SigmaFeatureNotSupportedByBackendError):
+            MatchCompiler(strict=True).compile_rule(rule)
+
+
 class TestModifiers:
     """Test that all Sigma modifiers produce correct matching behavior end-to-end."""
 

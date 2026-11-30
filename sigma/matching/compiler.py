@@ -34,7 +34,6 @@ from sigma.types import (
 if TYPE_CHECKING:
     from sigma.policy import SigmaPolicy
     from sigma.policy.regex_engine import RegexEngine
-
 # Type for compiled matcher callable: (data_dict, raw_log_or_none) -> bool
 CompiledMatcher = Callable[[dict[str, Any], str | None], bool]
 
@@ -60,9 +59,22 @@ class MatchCompiler:
     def compile_rule(self, rule: SigmaRule) -> CompiledMatcher:
         """Compile a SigmaRule's conditions into a single callable matcher.
 
+        Values of nested fields (dotted field names like ``process.name`` for
+        ``{"process": {"name": ...}}``) and lists are matched element-wise: a comparison matches
+        if it matches one of the values.
+
         Raises:
             SigmaPlaceholderError: if a value of the rule contains a placeholder that was not
                 handled by a processing pipeline.
+        """
+        return self.compile_rule_variants(rule)[1]
+
+    def compile_rule_variants(self, rule: SigmaRule) -> tuple[CompiledMatcher, CompiledMatcher]:
+        """Compile a SigmaRule into two matchers: ``(flat, nested)``.
+
+        The flat matcher is faster, but it only matches correctly if the event data doesn't
+        contain nested objects and lists (see :meth:`sigma.matching.Event.is_flat`). The nested
+        matcher (also returned by :meth:`compile_rule`) supports nested fields and lists.
         """
         try:
             return self._compile_rule(rule)
@@ -71,11 +83,11 @@ class MatchCompiler:
                 error.source = rule.source
             raise
 
-    def _compile_rule(self, rule: SigmaRule) -> CompiledMatcher:
+    def _compile_rule(self, rule: SigmaRule) -> tuple[CompiledMatcher, CompiledMatcher]:
         # A rule can have multiple conditions (one per condition string).
         # They are OR-linked by default in pySigma.
         conditions = rule.detection.parsed_condition
-        closures: dict[str, Any] = {}
+        closures: dict[str, Any] = {"_wrapped": []}
         parts: list[str] = []
 
         for cond in conditions:
@@ -90,12 +102,20 @@ class MatchCompiler:
         else:
             expr = "(" + " or ".join(parts) + ")"
 
-        func_code = f"def _match(data, raw):\n    return {expr}\n"
-        namespace: dict[str, Any] = {"__builtins__": {"str": str}}
+        # The flat variant evaluates the field comparisons directly on the event data.
+        flat_expr = expr
+        for wrapped, expression in closures.pop("_wrapped"):
+            flat_expr = flat_expr.replace(wrapped, expression)
+
+        func_code = (
+            f"def _match_flat(data, raw):\n    return {flat_expr}\n"
+            f"def _match(data, raw):\n    return {expr}\n"
+        )
+        namespace: dict[str, Any] = {"__builtins__": {"str": str, "type": type, "list": list}}
         namespace.update(closures)
         code_obj = compile(func_code, "<sigma_matcher>", "exec")
         exec(code_obj, namespace)  # noqa: S102
-        return namespace["_match"]  # type: ignore[no-any-return]
+        return namespace["_match_flat"], namespace["_match"]
 
     def _compile_node(self, node: Any, closures: dict[str, Any]) -> str:
         if isinstance(node, ConditionAND):
@@ -108,11 +128,33 @@ class MatchCompiler:
             sub_str = self._compile_node(node.args[0], closures)
             return f"(not {sub_str})"
         elif isinstance(node, ConditionFieldEqualsValueExpression):
-            return self._compile_field_value(node.field, node.value, closures)
+            return self._compile_field_item(node.field, node.value, closures)
         elif isinstance(node, ConditionValueExpression):
             return self._compile_keyword(node.value, closures)
         else:
             return "False"
+
+    def _compile_field_item(self, field_name: str, value: Any, closures: dict[str, Any]) -> str:
+        """Compile a field/value comparison with support for nested fields and lists.
+
+        The comparison is evaluated directly on the event data if the field is a top-level key
+        with a value that isn't a list (fast path). Otherwise, the values of the field are
+        collected from nested objects (dotted field names like ``process.name``) and lists, and
+        the comparison matches if it matches one of these values.
+        """
+        expression = self._compile_field_value(field_name, value, closures)
+        predicate = f"_field_{len(closures)}"
+        closures[predicate] = _compile_predicate(expression, closures)
+        closures["_match_values"] = _match_values
+        if "." in field_name:
+            fast_path = f"{field_name!r} in data and type(data[{field_name!r}]) is not list"
+        else:
+            fast_path = f"type(data.get({field_name!r})) is not list"
+        wrapped = (
+            f"({expression} if {fast_path} else _match_values(data, {field_name!r}, {predicate}))"
+        )
+        closures["_wrapped"].append((wrapped, expression))
+        return wrapped
 
     def _compile_field_value(self, field_name: str, value: Any, closures: dict[str, Any]) -> str:
         if isinstance(value, SigmaNull):
@@ -291,6 +333,61 @@ def _present(field_name: str, expression: str) -> str:
     ``field: null`` to match missing fields.
     """
     return f"(data.get({field_name!r}) is not None and {expression})"
+
+
+_MISSING = object()
+
+
+def _compile_predicate(
+    expression: str, closures: dict[str, Any]
+) -> Callable[[dict[str, Any]], bool]:
+    """Compile an expression on the event data into a function of the event data."""
+    namespace: dict[str, Any] = {"__builtins__": {"str": str}}
+    namespace.update(closures)
+    code_obj = compile(
+        f"def _predicate(data):\n    return {expression}\n", "<sigma_matcher>", "exec"
+    )
+    exec(code_obj, namespace)  # noqa: S102
+    return namespace["_predicate"]  # type: ignore[no-any-return]
+
+
+def _nested_values(value: Any, parts: list[str]) -> list[Any]:
+    """Values at the path ``parts`` in nested dicts and lists.
+
+    Keys can contain dots themselves, e.g. ``{"a.b": {"c": 1}}`` for the field ``a.b.c``.
+    """
+    if not parts:
+        return value if isinstance(value, list) else [value]
+    if isinstance(value, list):
+        return [found for item in value for found in _nested_values(item, parts)]
+    if not isinstance(value, dict):
+        return []
+    values: list[Any] = []
+    for i in range(1, len(parts) + 1):
+        key = ".".join(parts[:i])
+        if key in value:
+            values.extend(_nested_values(value[key], parts[i:]))
+    return values
+
+
+def _match_values(
+    data: dict[str, Any], field_name: str, predicate: Callable[[dict[str, Any]], bool]
+) -> bool:
+    """Match a field comparison against all values of a field (nested objects and lists).
+
+    The predicate is evaluated for each value as value of the field in the event data. A field
+    without any value is evaluated as missing field.
+    """
+    value = data.get(field_name, _MISSING)
+    if value is not _MISSING:
+        values = _nested_values(value, [])
+    elif "." in field_name:
+        values = _nested_values(data, field_name.split("."))
+        if not values:
+            return predicate(data)
+    else:
+        return predicate(data)
+    return any(predicate({**data, field_name: item}) for item in values)
 
 
 def _try_cidr(value: Any, network: Any) -> bool:

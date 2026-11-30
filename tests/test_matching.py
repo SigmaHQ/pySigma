@@ -56,6 +56,99 @@ class TestEvent:
         assert '"key"' in event.get_raw()
 
 
+class TestNestedFieldsAndLists:
+    def _matches(self, detection: str, data: dict) -> bool:
+        yaml_str = f"""
+title: Test
+name: test
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+{detection}
+"""
+        with SigmaMatcher(SigmaCollection.from_yaml(yaml_str)) as matcher:
+            event = Event(
+                timestamp=datetime.now(tz=timezone.utc),
+                logsource=EventLogSource(category="test", product="test"),
+                data=data,
+            )
+            return len(matcher.match(event)) == 1
+
+    @staticmethod
+    def _selection(item: str, condition: str = "selection") -> str:
+        return f"""    selection:
+        {item}
+    condition: {condition}"""
+
+    def test_nested_field(self):
+        detection = self._selection("process.name|endswith: '\\\\cmd.exe'")
+        assert self._matches(detection, {"process": {"name": "C:\\Windows\\cmd.exe"}})
+        assert not self._matches(detection, {"process": {"name": "C:\\Windows\\calc.exe"}})
+        assert not self._matches(detection, {"process": "cmd.exe"})
+
+    def test_flat_dotted_field(self):
+        detection = self._selection("process.name: cmd.exe")
+        assert self._matches(detection, {"process.name": "cmd.exe"})
+
+    def test_nested_field_with_dotted_key(self):
+        detection = self._selection("a.b.c: value")
+        assert self._matches(detection, {"a.b": {"c": "value"}})
+        assert self._matches(detection, {"a": {"b.c": "value"}})
+
+    def test_list_value(self):
+        detection = self._selection("tags: b")
+        assert self._matches(detection, {"tags": ["a", "b"]})
+        assert not self._matches(detection, {"tags": ["a", "c"]})
+        assert not self._matches(detection, {"tags": []})
+
+    def test_list_of_nested_objects(self):
+        detection = self._selection("users.name: bob")
+        assert self._matches(detection, {"users": [{"name": "alice"}, {"name": "bob"}]})
+        assert not self._matches(detection, {"users": [{"name": "alice"}, {"id": 1}]})
+
+    def test_nested_lists(self):
+        detection = self._selection("hosts.addresses|cidr: 10.0.0.0/8")
+        data = {"hosts": [{"addresses": ["192.168.1.1"]}, {"addresses": ["10.1.2.3", "::1"]}]}
+        assert self._matches(detection, data)
+
+    @pytest.mark.parametrize(
+        "item",
+        ["ports: 443", "ports|gt: 1000", "ports|re: '^44'", "ports|contains: '44'"],
+    )
+    def test_list_value_types(self, item):
+        assert self._matches(self._selection(item), {"ports": [80, 443, 8443]})
+
+    def test_negated_list(self):
+        detection = self._selection("tags: b", "not selection")
+        assert not self._matches(detection, {"tags": ["a", "b"]})
+        assert self._matches(detection, {"tags": ["a", "c"]})
+
+    def test_nested_null_and_exists(self):
+        assert self._matches(self._selection("process.parent: null"), {"process": {}})
+        assert not self._matches(
+            self._selection("process.parent: null"), {"process": {"parent": "x"}}
+        )
+        assert self._matches(
+            self._selection("process.parent|exists: true"), {"process": {"parent": "x"}}
+        )
+        assert not self._matches(self._selection("process.parent|exists: true"), {"process": {}})
+
+    def test_field_reference_with_list(self):
+        detection = self._selection("names|fieldref: user")
+        assert self._matches(detection, {"names": ["alice", "bob"], "user": "bob"})
+        assert not self._matches(detection, {"names": ["alice"], "user": "bob"})
+
+    def test_list_and_nested_in_one_rule(self):
+        detection = """    selection:
+        process.name: cmd.exe
+        process.args|contains: '/c'
+    condition: selection"""
+        assert self._matches(detection, {"process": {"name": "cmd.exe", "args": ["/q", "/c"]}})
+        assert not self._matches(detection, {"process": {"name": "cmd.exe", "args": ["/q"]}})
+
+
 class TestSigmaMatcher:
     def test_basic_match(self, simple_collection):
         with SigmaMatcher(simple_collection) as matcher:

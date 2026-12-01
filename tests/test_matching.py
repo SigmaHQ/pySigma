@@ -1849,3 +1849,76 @@ detection:
         compiler.compile_rule(SigmaCollection.from_yaml(self.REDOS_RULE).rules[0])
         assert len(engine.patterns) == 4
         assert "(a+)+$" in engine.patterns
+
+    SURROGATE_RULES = """
+title: Wildcard
+name: wildcard
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        CommandLine|contains: 'payload'
+    condition: selection
+---
+title: Regular expression
+name: regex
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        CommandLine|re: 'pay.oad'
+    condition: selection
+---
+title: Keyword wildcard
+name: keyword_wildcard
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    keywords:
+        - '*payload*'
+    condition: keywords
+---
+title: Keyword regular expression
+name: keyword_regex
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    keywords:
+        - '|re': 'pay.oad'
+    condition: keywords
+"""
+
+    @pytest.mark.parametrize("policy_name", ["SafePolicy", "TrustedPolicy"])
+    def test_lone_surrogate_in_event_value(self, policy_name):
+        import json
+
+        import sigma.policy.profiles as profiles
+
+        matcher = SigmaMatcher(
+            SigmaCollection.from_yaml(self.SURROGATE_RULES),
+            policy=getattr(profiles, policy_name),
+        )
+        value = json.loads('"\\udc00 payload"')
+        matches = matcher.match(_make_event({"CommandLine": value}, raw=value))
+        assert {m.rule.name for m in matches} == {
+            "wildcard",
+            "regex",
+            "keyword_wildcard",
+            "keyword_regex",
+        }
+
+    def test_lone_surrogate_replaced(self):
+        from sigma.matching.compiler import _search
+        from sigma.policy.profiles import SafePolicy
+
+        pattern = SafePolicy.regex_engine.compile("^a.b$")
+        assert _search(pattern, "a\udc00b")
+        assert not _search(pattern, "a\udc00\udc00b")

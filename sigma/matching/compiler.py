@@ -157,7 +157,8 @@ class MatchCompiler:
             for flag in value.flags:
                 flags |= value.sigma_to_python_flags[flag]
             closures[var_name] = self._engine.compile(str(value.regexp), flags)
-            return f"({var_name}.search(str(data.get({field_name!r}, ''))) is not None)"
+            closures["_search"] = _search
+            return f"_search({var_name}, data.get({field_name!r}, ''))"
 
         elif isinstance(value, SigmaNumber):
             num = value.number
@@ -195,7 +196,8 @@ class MatchCompiler:
             flags = 0 if case_sensitive else re.IGNORECASE
             var_name = f"_pat_{len(closures)}"
             closures[var_name] = self._engine.compile(regex_str, flags)
-            return f"({var_name}.search(str(data.get({field_name!r}, ''))) is not None)"
+            closures["_search"] = _search
+            return f"_search({var_name}, data.get({field_name!r}, ''))"
 
     def _sigma_string_to_regex(self, value: SigmaString) -> str:
         """Convert a SigmaString with wildcards to a regex pattern (anchored)."""
@@ -227,14 +229,16 @@ class MatchCompiler:
                 regex_str = regex_str.lstrip("^").rstrip("$")
                 var_name = f"_kw_{len(closures)}"
                 closures[var_name] = self._engine.compile(regex_str, re.IGNORECASE)
-                return f"({var_name}.search(raw or '') is not None)"
+                closures["_search"] = _search
+                return f"_search({var_name}, raw or '')"
         elif isinstance(value, SigmaRegularExpression):
             var_name = f"_kw_{len(closures)}"
             flags = 0
             for flag in value.flags:
                 flags |= value.sigma_to_python_flags[flag]
             closures[var_name] = self._engine.compile(str(value.regexp), flags)
-            return f"({var_name}.search(raw or '') is not None)"
+            closures["_search"] = _search
+            return f"_search({var_name}, raw or '')"
         elif isinstance(value, SigmaExpansion):
             sub_parts = []
             for sub_val in value.values:
@@ -242,6 +246,22 @@ class MatchCompiler:
             return "(" + " or ".join(sub_parts) + ")"
         else:
             return "False"
+
+
+def _search(pattern: Any, value: Any) -> bool:
+    """
+    Search the regular expression in the string representation of an event value.
+
+    RE2 only accepts strings that can be encoded as UTF-8. Lone surrogates, as decoded from JSON
+    escapes like ``\\udc00`` or from invalid UTF-8 with the ``surrogateescape`` error handler,
+    are replaced by U+FFFD so the remaining value is still matched.
+    """
+    text = str(value)
+    try:
+        return pattern.search(text) is not None
+    except UnicodeEncodeError:
+        text = text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+        return pattern.search(text) is not None
 
 
 def _try_cidr(value: Any, network: Any) -> bool:

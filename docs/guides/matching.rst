@@ -84,6 +84,8 @@ search the raw log text:
         raw="...original log line...",
     )
 
+Field references (``fieldref`` modifier) only match if both fields exist and aren't ``None``.
+
 If ``raw`` is omitted, the matcher falls back to a JSON serialisation of ``data`` for keyword
 searches.
 

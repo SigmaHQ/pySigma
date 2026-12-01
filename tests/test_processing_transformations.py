@@ -37,7 +37,10 @@ from sigma.processing.transformations import (
     __all__ as transformations_all,
     StrictFieldMappingFailure,
 )
-from sigma.processing.transformations.base import ConditionTransformation
+from sigma.processing.transformations.base import (
+    ConditionTransformation,
+    DetectionItemTransformation,
+)
 from sigma.rule.detection import SigmaDetection, SigmaDetectionItem
 from sigma.rule.logsource import SigmaLogSource
 from sigma.rule.rule import SigmaRule
@@ -3845,3 +3848,241 @@ def test_extract_fields_transformation_mixed_matches_preserve_true():
     assert isinstance(third, SigmaDetection)
     assert third.detection_items[0].field == "reg.type"
     assert third.detection_items[0].value == [SigmaString("Qword")]
+
+
+# Bounds on how far processing pipeline transformations can grow a rule
+
+LIMITS_RULE = """
+title: Test
+status: test
+logsource:
+    category: test
+fields:
+    - X
+detection:
+    sel:
+        CommandLine: abc
+    condition: sel
+"""
+
+LIMITS_CORRELATION = """
+title: Base
+name: base
+status: test
+logsource:
+    category: test
+detection:
+    sel:
+        CommandLine: abc
+    condition: sel
+---
+title: Correlation
+status: test
+correlation:
+    type: event_count
+    rules: base
+    group-by:
+        - X
+    timespan: 5m
+    condition:
+        gte: 2
+"""
+
+
+@pytest.fixture
+def small_rule_growth_limits(monkeypatch):
+    monkeypatch.setattr(DetectionItemTransformation, "max_rule_elements", 100, raising=False)
+    monkeypatch.setattr(DetectionItemTransformation, "max_rule_string_length", 1000, raising=False)
+
+
+def limits_pipeline(items: str) -> ProcessingPipeline:
+    return ProcessingPipeline.from_yaml(
+        "name: Test\npriority: 10\ntransformations:\n" + items, policy=None
+    )
+
+
+def limits_repeat(item: str, n: int) -> str:
+    return item * n
+
+
+def limits_rule():
+    return SigmaCollection.from_yaml(LIMITS_RULE).rules[0]
+
+
+def limits_leaves(detection: SigmaDetection):
+    for item in detection.detection_items:
+        if isinstance(item, SigmaDetection):
+            yield from limits_leaves(item)
+        else:
+            yield item
+
+
+def test_chained_map_string_limited(small_rule_growth_limits):
+    p = limits_pipeline(
+        "  - type: set_value\n    value: x\n"
+        + limits_repeat("  - type: map_string\n    mapping:\n      x: [x, x, x, x]\n", 4)
+    )
+    with pytest.raises(SigmaTransformationError, match="limit"):
+        p.apply(limits_rule())
+
+
+def test_map_string_limit_enforced_while_values_are_added(small_rule_growth_limits, monkeypatch):
+    calls = []
+    apply_string_value = MapStringTransformation.apply_string_value
+
+    def counting_apply_string_value(self, field, val):
+        calls.append(val)
+        return apply_string_value(self, field, val)
+
+    monkeypatch.setattr(MapStringTransformation, "apply_string_value", counting_apply_string_value)
+    p = limits_pipeline(
+        "  - type: set_value\n    value: x\n"
+        "  - type: map_string\n    mapping:\n      x: [x, x, x, x, x, x, x, x, x, x]\n"
+        "  - type: map_string\n    mapping:\n      x: [x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x]\n"
+    )
+    with pytest.raises(SigmaTransformationError, match="limit"):
+        p.apply(limits_rule())
+    # 1 value for the first item, then the second item must stop after the second of its 10
+    # values (11 + 49 + 49 > 100) instead of building all 500 values first.
+    assert len(calls) == 1 + 2
+
+
+def test_chained_value_placeholders_limited(small_rule_growth_limits):
+    p = limits_pipeline(
+        "  - type: add_condition\n    conditions:\n      Z|expand: '%a%%b%%c%%d%'\n"
+        "  - type: value_placeholders\n    include: [a]\n"
+        "  - type: value_placeholders\n    include: [b]\n"
+        "  - type: value_placeholders\n    include: [c]\n"
+        "  - type: value_placeholders\n    include: [d]\n"
+    )
+    p.vars = {name: ["1", "2", "3", "4"] for name in "abcd"}
+    with pytest.raises(SigmaTransformationError, match="limit"):
+        p.apply(limits_rule())
+
+
+def test_chained_field_prefix_mapping_detection_items_limited(small_rule_growth_limits):
+    p = limits_pipeline(
+        limits_repeat(
+            "  - type: field_name_prefix_mapping\n    mapping:\n      '': ['', '']\n",
+            8,
+        )
+    )
+    with pytest.raises(SigmaTransformationError, match="limit"):
+        p.apply(limits_rule())
+
+
+def test_chained_field_mapping_field_reference_values_limited(small_rule_growth_limits):
+    p = limits_pipeline(
+        "  - type: add_condition\n    conditions:\n      Y|fieldref: X\n"
+        + limits_repeat("  - type: field_name_mapping\n    mapping:\n      X: [X, X]\n", 8)
+    )
+    with pytest.raises(SigmaTransformationError, match="limit"):
+        p.apply(limits_rule())
+
+
+def test_chained_field_mapping_rule_fields_limited(small_rule_growth_limits):
+    p = limits_pipeline(
+        limits_repeat("  - type: field_name_mapping\n    mapping:\n      X: [X, X]\n", 8)
+    )
+    with pytest.raises(SigmaTransformationError, match="limit"):
+        p.apply(limits_rule())
+
+
+def test_chained_field_mapping_group_by_limited(small_rule_growth_limits):
+    p = limits_pipeline(
+        limits_repeat("  - type: field_name_mapping\n    mapping:\n      X: [X, X]\n", 8)
+    )
+    correlation = SigmaCollection.from_yaml(LIMITS_CORRELATION).rules[1]
+    with pytest.raises(SigmaTransformationError, match="limit"):
+        p.apply(correlation)
+
+
+def test_chained_extract_fields_limited(small_rule_growth_limits):
+    p = limits_pipeline(
+        limits_repeat("  - type: extract_fields\n    regex: '(?P<a>(?P<b>.*))'\n", 8)
+    )
+    with pytest.raises(SigmaTransformationError, match="limit"):
+        p.apply(limits_rule())
+
+
+@pytest.mark.parametrize("skip_special", [False, True])
+def test_chained_replace_string_limited(small_rule_growth_limits, skip_special):
+    p = limits_pipeline(
+        limits_repeat(
+            "  - type: replace_string\n    regex: '.'\n    replacement: xx\n"
+            f"    skip_special: {str(skip_special).lower()}\n",
+            10,
+        )
+    )
+    with pytest.raises(SigmaTransformationError, match="limit"):
+        p.apply(limits_rule())
+
+
+def test_replace_string_limit_enforced_within_one_value(small_rule_growth_limits):
+    p = limits_pipeline(
+        "  - type: replace_string\n    regex: '.'\n    replacement: '" + "x" * 500 + "'\n"
+    )
+    with pytest.raises(SigmaTransformationError, match="limit"):
+        p.apply(limits_rule())
+
+
+def test_nested_pipeline_limited(small_rule_growth_limits):
+    p = limits_pipeline(
+        "  - type: nest\n    items:\n"
+        "      - type: set_value\n        value: x\n"
+        + limits_repeat(
+            "      - type: map_string\n        mapping:\n          x: [x, x, x, x]\n",
+            4,
+        )
+    )
+    with pytest.raises(SigmaTransformationError, match="limit"):
+        p.apply(limits_rule())
+
+
+def test_growth_below_limit_allowed(small_rule_growth_limits):
+    p = limits_pipeline(
+        "  - type: set_value\n    value: x\n"
+        + limits_repeat("  - type: map_string\n    mapping:\n      x: [x, x]\n", 5)
+        + "  - type: field_name_mapping\n    mapping:\n      CommandLine: [a, b]\n"
+    )
+    r = p.apply(limits_rule())
+    assert [len(item.value) for item in limits_leaves(r.detection.detections["sel"])] == [32, 32]
+
+
+def test_large_rule_without_growth_allowed(small_rule_growth_limits):
+    values = "\n".join(f"            - value{i}" for i in range(200))
+    r = SigmaCollection.from_yaml(f"""
+title: Test
+status: test
+logsource:
+    category: test
+fields:
+{chr(10).join(f"    - field{i}" for i in range(200))}
+detection:
+    sel:
+        CommandLine:
+{values}
+    condition: sel
+""").rules[0]
+    p = limits_pipeline(
+        "  - type: field_name_mapping\n    mapping:\n      CommandLine: cmd\n      field1: f1\n"
+        "  - type: replace_string\n    regex: 'value'\n    replacement: v\n"
+        "  - type: replace_string\n    regex: 'v'\n    replacement: w\n    skip_special: true\n"
+    )
+    p.apply(r)
+    item = r.detection.detections["sel"].detection_items[0]
+    assert item.field == "cmd"
+    assert len(item.value) == 200
+    assert item.value[0] == "w0"
+    assert len(r.fields) == 200
+
+
+def test_limit_error_collected_by_backend(small_rule_growth_limits):
+    p = limits_pipeline(
+        "  - type: set_value\n    value: x\n"
+        + limits_repeat("  - type: map_string\n    mapping:\n      x: [x, x, x, x]\n", 4)
+    )
+    backend = TextQueryTestBackend(p, collect_errors=True)
+    collection = SigmaCollection.from_yaml(LIMITS_RULE)
+    assert backend.convert(collection) == []
+    assert isinstance(backend.errors[0][1], SigmaTransformationError)

@@ -3,6 +3,14 @@ Transformations
 
 Transformations modify Sigma rules during pipeline processing.
 
+Detection item transformations may not grow a rule without bound. A transformation that would grow
+a rule beyond ``DetectionItemTransformation.max_rule_elements`` detection items and values (default
+100000) or beyond ``DetectionItemTransformation.max_rule_string_length`` characters in string values
+(default 1000000) raises a ``SigmaTransformationError``. A rule that is already larger keeps its size
+but may not grow further. Field name mappings apply the same element limit to the ``fields`` list
+of a rule and the ``group-by`` list of a correlation rule. Both limits are class variables and can be
+changed by applications that need larger rules.
+
 Base Classes
 ------------
 

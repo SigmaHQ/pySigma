@@ -1260,3 +1260,46 @@ correlation:
 
     # Verify no results were returned (both rule and correlation skipped)
     assert len(result) == 0
+
+
+def nested_correlation_collection(levels: int) -> SigmaCollection:
+    """Two correlation rules per level, each referencing both rules of the level below."""
+    documents = [f"""title: base {name}
+name: {name}0
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+""" for name in ("a", "b")]
+    for level in range(1, levels + 1):
+        for name in ("a", "b"):
+            documents.append(f"""title: level {level} {name}
+name: {name}{level}
+correlation:
+    type: event_count
+    rules:
+        - a{level - 1}
+        - b{level - 1}
+    group-by:
+        - User
+    timespan: 1m
+    condition:
+        gte: 1
+""")
+    return SigmaCollection.from_yaml("---\n".join(documents))
+
+
+class SmallCorrelationQueryBackend(TextQueryTestBackend):
+    correlation_max_referenced_queries_length = 10000
+
+
+def test_correlation_nested_query_length_limit():
+    with pytest.raises(SigmaConversionError, match="maximum total length of 10000 characters"):
+        SmallCorrelationQueryBackend().convert(nested_correlation_collection(10))
+
+
+def test_correlation_nested_query_length_below_limit():
+    queries = SmallCorrelationQueryBackend().convert(nested_correlation_collection(3))
+    assert len(queries) == 2

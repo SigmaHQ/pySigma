@@ -1311,6 +1311,10 @@ class TextQueryBackend(Backend):
     #   such, e.g. by using the rule name or uuid.
     # * A joiner string that is put between each search_multi_rule_query_expression:
     correlation_search_multi_rule_query_expression_joiner: ClassVar[str | None] = None
+    # Maximum total length of the converted queries of the rules referenced by one correlation rule.
+    # Correlation rules can reference other correlation rules, whose queries are embedded into the
+    # referencing query, so the query size can double with each nesting level.
+    correlation_max_referenced_queries_length: ClassVar[int] = 1_000_000
 
     ## Correlation query typing phase (optional)
     # Event typing expression. In some query languages the initial search query only allows basic
@@ -2494,12 +2498,31 @@ class TextQueryBackend(Backend):
     ) -> list[str]:
         return self.convert_correlation_rule_from_template(rule, "value_median", method)
 
+    def check_correlation_referenced_queries_length(self, rule: SigmaCorrelationRule) -> None:
+        """
+        Raise a conversion error if the converted queries of the rules referenced by the
+        correlation rule exceed correlation_max_referenced_queries_length characters in total.
+        """
+        total_length = sum(
+            len(str(query))
+            for rule_reference in rule.referenced_rules
+            for query in rule_reference.rule.get_conversion_result()
+        )
+        if total_length > self.correlation_max_referenced_queries_length:
+            raise SigmaConversionError(
+                rule,
+                rule.source,
+                f"Queries of the rules referenced by the correlation rule exceed the maximum total "
+                f"length of {self.correlation_max_referenced_queries_length} characters.",
+            )
+
     # Implementation of the search phase of the correlation query.
     def convert_correlation_search(
         self,
         rule: SigmaCorrelationRule,
         **kwargs: dict[str, Any],
     ) -> str:
+        self.check_correlation_referenced_queries_length(rule)
         if (  # if the correlation rule refers only a single rule and this rule results only in a single query
             len(rule.referenced_rules) == 1
             and len(
@@ -2615,6 +2638,7 @@ class TextQueryBackend(Backend):
         if self.typing_expression is None:
             return ""
         else:
+            self.check_correlation_referenced_queries_length(rule)
             if (
                 self.typing_expression is None
                 or self.typing_rule_query_expression is None

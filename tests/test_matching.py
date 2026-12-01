@@ -1489,6 +1489,48 @@ detection:
         assert len(self._match(yaml_str, {"field1": "abc", "field2": "abc"})) == 1
         assert len(self._match(yaml_str, {"field1": "abc", "field2": "def"})) == 0
 
+    @pytest.mark.parametrize(
+        "modifiers,value,reference",
+        [
+            ("fieldref", "ADMIN", "admin"),
+            ("fieldref|contains", "x/ADMIN/x", "admin"),
+            ("fieldref|startswith", "ADMIN/x", "admin"),
+            ("fieldref|endswith", "x/ADMIN", "admin"),
+        ],
+    )
+    def test_fieldref_case(self, modifiers, value, reference):
+        def yaml_str(modifiers):
+            return f"""
+title: Test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        field1|{modifiers}: field2
+    condition: selection
+"""
+
+        data = {"field1": value, "field2": reference}
+        same_case = {"field1": value, "field2": reference.upper()}
+        assert len(self._match(yaml_str(modifiers), data)) == 1
+        assert len(self._match(yaml_str(f"cased|{modifiers}"), data)) == 0
+        assert len(self._match(yaml_str(f"cased|{modifiers}"), same_case)) == 1
+
+    def test_fieldref_compares_strings(self):
+        yaml_str = """
+title: Test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        field1|fieldref: field2
+    condition: selection
+"""
+        assert len(self._match(yaml_str, {"field1": 5, "field2": "5"})) == 1
+        assert len(self._match(yaml_str, {"field1": 5, "field2": "6"})) == 0
+
     def test_fieldref_contains(self):
         # field1 must contain the value of field2
         yaml_str = """

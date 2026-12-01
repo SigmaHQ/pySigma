@@ -704,3 +704,68 @@ def test_selector_no_wildcard_exact_match_no_prefix_collision():
     from sigma.conditions import ConditionOR
 
     assert not isinstance(parsed, ConditionOR)
+
+
+def condition_size_rule(values: int, references: int) -> SigmaRule:
+    value_list = ", ".join(["a"] * values)
+    condition = " or ".join(["sel"] * references)
+    return SigmaRule.from_yaml(f"""
+title: Test
+logsource:
+    category: test
+detection:
+    sel:
+        field: [{value_list}]
+    condition: {condition}
+""")
+
+
+def test_condition_tree_size_limit(monkeypatch):
+    monkeypatch.setattr(SigmaCondition, "max_condition_tree_size", 1000, raising=False)
+    rule = condition_size_rule(100, 20)
+    with pytest.raises(SigmaConditionError, match="more than 1000 condition nodes"):
+        rule.detection.parsed_condition[0].parsed
+
+
+def test_condition_tree_size_limit_condition_list(monkeypatch):
+    # The limit applies to all conditions of a rule together.
+    monkeypatch.setattr(SigmaCondition, "max_condition_tree_size", 1000, raising=False)
+    rule = SigmaRule.from_yaml("""
+title: Test
+logsource:
+    category: test
+detection:
+    sel:
+        field: [%s]
+    condition:
+        - sel or sel or sel
+        - sel or sel or sel
+        - sel or sel or sel
+        - sel or sel or sel
+""" % ", ".join(["a"] * 100))
+    with pytest.raises(SigmaConditionError, match="more than 1000 condition nodes"):
+        rule.detection.parsed_condition[3].parsed
+
+
+def test_condition_tree_size_limit_selector(monkeypatch):
+    monkeypatch.setattr(SigmaCondition, "max_condition_tree_size", 50, raising=False)
+    rule = SigmaRule.from_yaml("""
+title: Test
+logsource:
+    category: test
+detection:
+    sel1:
+        field: [a, b, c, d, e, f, g, h, i, j]
+    sel2:
+        field: [a, b, c, d, e, f, g, h, i, j]
+    sel3:
+        field: [a, b, c, d, e, f, g, h, i, j]
+    condition: 1 of sel* and all of sel* and sel1 and sel2
+""")
+    with pytest.raises(SigmaConditionError, match="more than 50 condition nodes"):
+        rule.detection.parsed_condition[0].parsed
+
+
+def test_condition_tree_size_below_limit():
+    rule = condition_size_rule(100, 10)
+    assert isinstance(rule.detection.parsed_condition[0].parsed, ConditionOR)

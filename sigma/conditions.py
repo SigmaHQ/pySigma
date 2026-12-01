@@ -354,6 +354,82 @@ class SigmaCondition(ProcessingItemTrackingMixin):
     condition: str
     detections: "SigmaDetections"
     source: SigmaRuleLocation | None = field(default=None, compare=False)
+    # Maximum number of nodes the postprocessed condition trees of all conditions of a rule may
+    # contain. Every reference to a detection in a condition creates condition nodes for all values
+    # of the detection again.
+    max_condition_tree_size: ClassVar[int] = 100_000
+
+    def _detection_size(self, identifier: str) -> int:
+        """Number of condition tree nodes created by one reference to a detection."""
+        try:
+            detection = self.detections[identifier]
+        except KeyError:  # reported as error by postprocessing
+            return 0
+        size = 0
+        stack: list[SigmaDetection | SigmaDetectionItem] = [detection]
+        while stack:
+            item = stack.pop()
+            size += 1
+            if hasattr(item, "detection_items"):  # SigmaDetection
+                stack.extend(item.detection_items)
+            else:  # SigmaDetectionItem: one node per value
+                size += len(item.value)
+        return size
+
+    def _condition_tree_size(self, parsed: ConditionItem, detection_sizes: dict[str, int]) -> int:
+        """Number of condition tree nodes postprocessing of the parse tree creates."""
+
+        def detection_size(identifier: str) -> int:
+            if identifier not in detection_sizes:
+                detection_sizes[identifier] = self._detection_size(identifier)
+            return detection_sizes[identifier]
+
+        total = 0
+        stack: list[object] = [parsed]
+        while stack and total <= self.max_condition_tree_size:
+            node = stack.pop()
+            if isinstance(node, ConditionIdentifier):
+                total += detection_size(node.identifier)
+            elif isinstance(node, ConditionSelector):
+                total += 1 + sum(
+                    detection_size(identifier.identifier)
+                    for identifier in node.resolve_referenced_detections(self.detections)
+                )
+            elif isinstance(node, ConditionItem):
+                total += 1
+                stack.extend(node.args)
+        return total
+
+    def check_condition_tree_size(self, parsed: ConditionItem) -> None:
+        """
+        Raise an error if postprocessing the conditions of the rule would create more than
+        max_condition_tree_size condition nodes in total.
+        """
+        detection_sizes: dict[str, int] = {}
+        condition_sizes: dict[str, int] = {}
+        conditions = getattr(self.detections, "parsed_condition", None) or [self]
+        if not any(condition is self for condition in conditions):
+            conditions = [self]
+        total = 0
+        for condition in conditions:
+            if condition.condition not in condition_sizes:
+                if condition.condition == self.condition:
+                    tree = parsed
+                else:
+                    try:
+                        tree = _parse_condition_string(condition.condition)
+                    except ParseException:  # reported when this condition is parsed
+                        tree = None
+                condition_sizes[condition.condition] = (
+                    0 if tree is None else self._condition_tree_size(tree, detection_sizes)
+                )
+            total += condition_sizes[condition.condition]
+            if total > self.max_condition_tree_size:
+                raise SigmaConditionError(
+                    f"Conditions expand to more than {self.max_condition_tree_size} condition "
+                    "nodes, reduce the number of detection references or values",
+                    source=self.source,
+                )
 
     def parse(
         self, postprocess: bool = True
@@ -374,6 +450,7 @@ class SigmaCondition(ProcessingItemTrackingMixin):
             # Use cached parse result, deep-copied since postprocessing mutates the tree
             parsed = copy.deepcopy(_parse_condition_string(self.condition))
             if postprocess:
+                self.check_condition_tree_size(parsed)
                 return parsed.postprocess(self.detections, source=self.source)
             else:
                 return parsed

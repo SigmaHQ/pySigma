@@ -3,7 +3,7 @@ from __future__ import annotations
 import dataclasses
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from typing import Self
 
@@ -29,7 +29,7 @@ from sigma.modifiers import (
 )
 from sigma.processing.tracking import ProcessingItemTrackingMixin
 from sigma.rule.base import check_alias_expansion
-from sigma.types import SigmaNull, SigmaString, SigmaType, sigma_type
+from sigma.types import SigmaExpansion, SigmaNull, SigmaString, SigmaType, sigma_type
 
 if TYPE_CHECKING:
     from sigma.processing.pipeline import ProcessingItemBase
@@ -78,6 +78,11 @@ class SigmaDetectionItem(ProcessingItemTrackingMixin, ParentChainMixin):
     auto_modifiers: bool = dataclasses.field(default=True, compare=False, repr=False)
     policy: "SigmaPolicy | None" = dataclasses.field(default=None, compare=False, repr=False)
 
+    # Maximum number of characters the modifier chain may add to the total length of the string
+    # values. Encoding and expansion modifiers grow the values on every application, so a long
+    # chain could otherwise exhaust memory.
+    max_modified_value_length: ClassVar[int] = 1_000_000
+
     def __post_init__(self: Self) -> None:
         if not isinstance(self.value, list) or not all(
             isinstance(val, SigmaType) for val in self.value
@@ -94,6 +99,7 @@ class SigmaDetectionItem(ProcessingItemTrackingMixin, ParentChainMixin):
         Applies modifiers to detection and values
         """
         applied_modifiers: list[type[SigmaModifier[Any, Any]]] = list()
+        original_length = self._modified_value_length()
         for modifier in self.modifiers:
             modifier_instance = modifier(self, applied_modifiers, self.source)
             if isinstance(
@@ -110,6 +116,24 @@ class SigmaDetectionItem(ProcessingItemTrackingMixin, ParentChainMixin):
                     source=self.source,
                 )  # This should only happen if wrong mapping is defined, therefore no test for this case
             applied_modifiers.append(modifier)
+            if self._modified_value_length() - original_length > self.max_modified_value_length:
+                raise sigma_exceptions.SigmaModifierError(
+                    f"Modifiers grow the values by more than "
+                    f"{self.max_modified_value_length} characters",
+                    source=self.source,
+                )
+
+    def _modified_value_length(self: Self) -> int:
+        """Total length of all string values, including values of expansions."""
+        total_length = 0
+        stack: list[SigmaType] = list(self.value)
+        while stack:
+            val = stack.pop()
+            if isinstance(val, SigmaExpansion):
+                stack.extend(val.values)
+            elif isinstance(val, SigmaString):
+                total_length += len(val)
+        return total_length
 
     @classmethod
     def from_mapping(

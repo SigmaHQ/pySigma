@@ -56,7 +56,13 @@ from sigma.types import (
     SigmaTimestampPart,
 )
 from sigma.conditions import ConditionAND
-from sigma.exceptions import SigmaModifiedError, SigmaRuleLocation, SigmaTypeError, SigmaValueError
+from sigma.exceptions import (
+    SigmaModifiedError,
+    SigmaModifierError,
+    SigmaRuleLocation,
+    SigmaTypeError,
+    SigmaValueError,
+)
 
 
 @pytest.fixture
@@ -837,3 +843,35 @@ def test_timestamp_year_modifier(dummy_detection_item):
     assert SigmaTimestampYearModifier(dummy_detection_item, []).modify(
         SigmaNumber(123)
     ) == SigmaTimestampPart(TimestampPart.YEAR, 123)
+
+
+@pytest.mark.parametrize("modifier", ["windash", "base64offset"])
+def test_expanding_modifier_applied_twice(modifier):
+    with pytest.raises(SigmaModifierError, match="can only be applied once"):
+        SigmaDetectionItem.from_mapping(f"field|{modifier}|{modifier}|contains", "-a")
+
+
+@pytest.mark.parametrize("modifier,count", [("wide", 12), ("utf16be", 12), ("base64", 30)])
+def test_modified_value_length_limit(modifier, count, monkeypatch):
+    monkeypatch.setattr(SigmaDetectionItem, "max_modified_value_length", 1000, raising=False)
+    with pytest.raises(SigmaModifierError, match="grow the values by more than 1000 characters"):
+        SigmaDetectionItem.from_mapping("field" + f"|{modifier}" * count, "abc")
+
+
+def test_modified_value_length_limit_default():
+    with pytest.raises(SigmaModifierError, match="grow the values by more than"):
+        SigmaDetectionItem.from_mapping("field" + "|wide" * 20, "abc")
+
+
+def test_modified_value_length_limit_long_values_accepted(monkeypatch):
+    # Long values that are not grown by much by the modifiers stay accepted.
+    monkeypatch.setattr(SigmaDetectionItem, "max_modified_value_length", 1000, raising=False)
+    detection_item = SigmaDetectionItem.from_mapping("field|contains", ["a" * 5000, "b" * 5000])
+    assert len(detection_item.value) == 2
+
+
+def test_modified_value_length_limit_not_hit_by_single_modifiers():
+    detection_item = SigmaDetectionItem.from_mapping(
+        "field|windash|base64offset|contains", ["-a -b -c", "/x"]
+    )
+    assert len(detection_item.value) == 2

@@ -1676,6 +1676,35 @@ detection:
         assert len(matcher.match(_make_event({"x": "1"}, raw="aqqqx"))) == 1
         assert len(matcher.match(_make_event({"x": "1"}, raw="nothing"))) == 0
 
+    @pytest.mark.parametrize("policy_name", ["SafePolicy", "TrustedPolicy"])
+    @pytest.mark.parametrize(
+        "keyword,matching,not_matching",
+        [
+            ("net use *C$", "net use host C$ /y", "net use host C /y"),
+            ("a*$", "abc$", "abc"),
+            ("cost?$$", "costs$$", "costs$"),
+            ("^a*b", "x ^a-b x", "x a-b x"),
+        ],
+    )
+    def test_wildcard_keyword_with_anchor_characters(
+        self, keyword, matching, not_matching, policy_name
+    ):
+        from sigma.policy import profiles
+
+        rules = SigmaCollection.from_yaml(f"""
+title: Anchor characters
+logsource:
+    category: test
+    product: test
+detection:
+    keywords:
+        - '{keyword}'
+    condition: keywords
+""")
+        matcher = SigmaMatcher(rules, policy=getattr(profiles, policy_name))
+        assert len(matcher.match(_make_event({}, raw=matching))) == 1
+        assert len(matcher.match(_make_event({}, raw=not_matching))) == 0
+
     def test_explicit_policy_is_used(self):
         from sigma.policy.profiles import TrustedPolicy
 

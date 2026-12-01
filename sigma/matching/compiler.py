@@ -235,8 +235,8 @@ class MatchCompiler:
                 "wildcard_placeholders transformation."
             )
 
-    def _sigma_string_to_regex(self, value: SigmaString) -> str:
-        """Convert a SigmaString with wildcards to a regex pattern (anchored)."""
+    def _sigma_string_to_regex(self, value: SigmaString, anchored: bool = True) -> str:
+        """Convert a SigmaString with wildcards to a regex pattern (anchored by default)."""
         parts: list[str] = []
         for item in value.s:
             if isinstance(item, str):
@@ -246,6 +246,8 @@ class MatchCompiler:
             elif item == SpecialChars.WILDCARD_SINGLE:
                 parts.append(".")
         pattern = "".join(parts)
+        if not anchored:
+            return pattern
         # Anchor: if no leading wildcard, anchor start; if no trailing, anchor end
         if not value.startswith(SpecialChars.WILDCARD_MULTI):
             pattern = "^" + pattern
@@ -261,9 +263,9 @@ class MatchCompiler:
                 plain = str(value).lower()
                 return f"({plain!r} in (raw or '').lower())"
             else:
-                regex_str = self._sigma_string_to_regex(value)
-                # For keywords, remove anchors - search anywhere
-                regex_str = regex_str.lstrip("^").rstrip("$")
+                # Keywords are searched anywhere. Anchors must not be stripped from the finished
+                # pattern: this would also cut off an escaped literal "$" at the end of the value.
+                regex_str = self._sigma_string_to_regex(value, anchored=False)
                 var_name = f"_kw_{len(closures)}"
                 closures[var_name] = self._engine.compile(regex_str, re.IGNORECASE)
                 return f"({var_name}.search(raw or '') is not None)"

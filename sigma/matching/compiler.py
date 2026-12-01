@@ -12,6 +12,7 @@ from sigma.conditions import (
     ConditionOR,
     ConditionValueExpression,
 )
+from sigma.exceptions import SigmaError, SigmaPlaceholderError
 from sigma.rule.rule import SigmaRule
 from sigma.types import (
     CompareOperators,
@@ -57,7 +58,20 @@ class MatchCompiler:
         return self.policy.regex_engine
 
     def compile_rule(self, rule: SigmaRule) -> CompiledMatcher:
-        """Compile a SigmaRule's conditions into a single callable matcher."""
+        """Compile a SigmaRule's conditions into a single callable matcher.
+
+        Raises:
+            SigmaPlaceholderError: if a value of the rule contains a placeholder that was not
+                handled by a processing pipeline.
+        """
+        try:
+            return self._compile_rule(rule)
+        except SigmaError as error:
+            if error.source is None:
+                error.source = rule.source
+            raise
+
+    def _compile_rule(self, rule: SigmaRule) -> CompiledMatcher:
         # A rule can have multiple conditions (one per condition string).
         # They are OR-linked by default in pySigma.
         conditions = rule.detection.parsed_condition
@@ -181,6 +195,7 @@ class MatchCompiler:
         closures: dict[str, Any],
         case_sensitive: bool,
     ) -> str:
+        self._check_placeholders(value)
         if not value.contains_special():
             # Plain string equality
             plain = str(value)
@@ -196,6 +211,21 @@ class MatchCompiler:
             var_name = f"_pat_{len(closures)}"
             closures[var_name] = self._engine.compile(regex_str, flags)
             return f"({var_name}.search(str(data.get({field_name!r}, ''))) is not None)"
+
+    @staticmethod
+    def _check_placeholders(value: SigmaString) -> None:
+        """Raise an error if the string contains placeholders.
+
+        Placeholders must be replaced by a processing pipeline before matching (e.g. with the
+        ``value_placeholders`` or ``wildcard_placeholders`` transformation). Otherwise the
+        placeholder would be dropped silently and the rule would match wrong values.
+        """
+        if value.contains_placeholder():
+            raise SigmaPlaceholderError(
+                f"Value '{value}' contains placeholders that can't be matched. Placeholders must "
+                "be replaced by a processing pipeline, e.g. with the value_placeholders or "
+                "wildcard_placeholders transformation."
+            )
 
     def _sigma_string_to_regex(self, value: SigmaString) -> str:
         """Convert a SigmaString with wildcards to a regex pattern (anchored)."""
@@ -218,6 +248,7 @@ class MatchCompiler:
     def _compile_keyword(self, value: Any, closures: dict[str, Any]) -> str:
         """Compile a keyword (value-only) expression that searches in raw log."""
         if isinstance(value, SigmaString):
+            self._check_placeholders(value)
             if not value.contains_special():
                 plain = str(value).lower()
                 return f"({plain!r} in (raw or '').lower())"

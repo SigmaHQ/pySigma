@@ -31,25 +31,11 @@ class SigmaMatcher:
         max_events_per_match: int | None = 100,
         max_correlation_state: int | None = None,
         policy: SigmaPolicy | None = None,
-        strict: bool = False,
     ) -> None:
-        """
-        Args:
-            collection: rules to match.
-            pipeline: processing pipeline applied to the rules before matching.
-            max_workers: currently unused.
-            max_events_per_match: maximum number of events stored in a correlation match.
-            max_correlation_state: maximum number of entries in the correlation state per group.
-            policy: Sigma policy with the regular expression engine (default: pipeline policy or
-                the global default policy).
-            strict: raise a :class:`~sigma.exceptions.SigmaFeatureNotSupportedByBackendError`
-                for rules with detection items that can't be matched instead of compiling them
-                to expressions that never match.
-        """
         # Policy resolution: explicit policy > pipeline policy > global default policy.
         if policy is None and pipeline is not None:
             policy = pipeline.policy
-        self._compiler = MatchCompiler(policy=policy, strict=strict)
+        self._compiler = MatchCompiler(policy=policy)
 
         # Apply pipeline if provided
         if pipeline is not None:

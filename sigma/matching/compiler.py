@@ -52,18 +52,16 @@ class MatchCompiler:
     the global default policy (``sigma.policy.default_policy``, by default the DoS-safe
     RE2-backed ``SafePolicy``) is used.
 
-    Detection items that can't be matched (e.g. value types like timestamp parts or query
-    expressions that aren't supported by the matcher) never match by default. In strict mode
-    (``strict=True``), compiling such a rule raises a
-    :class:`~sigma.exceptions.SigmaFeatureNotSupportedByBackendError` instead, so rules that
-    can't be evaluated correctly don't silently cause false negatives.
+    Compiling a rule with detection items that can't be matched (e.g. value types like
+    timestamp parts or query expressions that aren't supported by the matcher) raises a
+    :class:`~sigma.exceptions.SigmaFeatureNotSupportedByBackendError`, so rules that can't be
+    evaluated correctly don't silently cause false negatives.
     """
 
-    def __init__(self, policy: "SigmaPolicy | None" = None, strict: bool = False) -> None:
+    def __init__(self, policy: "SigmaPolicy | None" = None) -> None:
         import sigma.policy as _policy
 
         self.policy: "SigmaPolicy" = policy or _policy.default_policy
-        self.strict = strict
 
     @property
     def _engine(self) -> "RegexEngine":
@@ -75,8 +73,8 @@ class MatchCompiler:
         Raises:
             SigmaPlaceholderError: if a value of the rule contains a placeholder that was not
                 handled by a processing pipeline.
-            SigmaFeatureNotSupportedByBackendError: in strict mode, if the rule contains a
-                detection item that can't be matched.
+            SigmaFeatureNotSupportedByBackendError: if the rule contains a detection item that
+                can't be matched.
         """
         try:
             return self._compile_rule(rule)
@@ -306,15 +304,8 @@ class MatchCompiler:
             return self._unsupported(f"Keyword value type {type(value).__name__} is not supported")
 
     def _unsupported(self, message: str) -> str:
-        """Expression for a detection item that can't be matched.
-
-        Returns an expression that never matches, or raises an error in strict mode.
-        """
-        if self.strict:
-            raise SigmaFeatureNotSupportedByBackendError(
-                f"Matching: {message} (strict mode, no match without strict mode)"
-            )
-        return "False"
+        """Raise an error for a detection item that can't be matched."""
+        raise SigmaFeatureNotSupportedByBackendError(f"Matching: {message}")
 
 
 def _present(field_name: str, expression: str) -> str:

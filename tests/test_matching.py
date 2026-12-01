@@ -1,5 +1,6 @@
 """Tests for the sigma.matching module."""
 
+import warnings
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -801,6 +802,257 @@ correlation:
                 )
             )
             assert any(m.rule.name == "pct_corr" for m in matches)
+
+
+_group_state_yaml = """
+title: Base Rule
+name: base_rule
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        field: "trigger"
+    condition: selection
+---
+title: Correlation
+name: correlation_rule
+status: test
+correlation:
+    type: event_count
+    rules:
+        - base_rule
+    group-by:
+        - user
+    timespan: 5m
+    condition:
+        gte: 3
+"""
+
+
+def _group_event(timestamp: datetime, user: str) -> Event:
+    return Event(
+        timestamp=timestamp,
+        logsource=EventLogSource(category="test", product="test"),
+        data={"field": "trigger", "user": user},
+    )
+
+
+class TestCorrelationState:
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    @staticmethod
+    def _state(matcher):
+        return matcher._correlation_matchers[0]._state
+
+    def test_group_limit_expired_groups_first(self):
+        matcher = SigmaMatcher(
+            SigmaCollection.from_yaml(_group_state_yaml),
+            max_correlation_state=10,
+            max_correlation_groups=100,
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            for i in range(1000):
+                matcher.match(_group_event(self.t0 + timedelta(minutes=i), f"user{i}"))
+        state = self._state(matcher)
+        assert len(state._state) == 100
+        assert state.evicted_groups == 900
+        assert state.evicted_live_groups == 0
+        assert ("user999",) in state._state
+
+    def test_group_limit_live_groups(self):
+        matcher = SigmaMatcher(
+            SigmaCollection.from_yaml(_group_state_yaml), max_correlation_groups=100
+        )
+        with pytest.warns(RuntimeWarning, match="exceeded 100 groups, 1 groups"):
+            for i in range(1000):
+                matcher.match(_group_event(self.t0 + timedelta(milliseconds=i), f"user{i}"))
+        state = self._state(matcher)
+        assert len(state._state) == 100
+        assert state.evicted_live_groups == 900
+
+    def test_group_limit_keeps_live_group_if_expired_one_exists(self):
+        matcher = SigmaMatcher(
+            SigmaCollection.from_yaml(_group_state_yaml), max_correlation_groups=2
+        )
+        matcher.match(_group_event(self.t0 + timedelta(minutes=10), "victim"))
+        matcher.match(_group_event(self.t0, "expired"))
+        matcher.match(_group_event(self.t0 + timedelta(minutes=10), "new"))
+        state = self._state(matcher)
+        assert set(state._state) == {("victim",), ("new",)}
+        assert state.evicted_live_groups == 0
+
+    def test_default_group_limit(self):
+        matcher = SigmaMatcher(SigmaCollection.from_yaml(_group_state_yaml))
+        assert self._state(matcher).max_groups == 100_000
+
+    def test_group_limit_removes_least_recently_updated(self):
+        matcher = SigmaMatcher(
+            SigmaCollection.from_yaml(_group_state_yaml), max_correlation_groups=3
+        )
+        matches = []
+        for i in range(10):
+            ts = self.t0 + timedelta(seconds=i)
+            matches += matcher.match(_group_event(ts, "victim"))
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                matcher.match(_group_event(ts, f"user{i}"))
+        assert len(self._state(matcher)._state[("victim",)].entries) == 10
+        assert sum(m.rule.name == "correlation_rule" for m in matches) == 8
+
+    @pytest.mark.parametrize(
+        "outlier",
+        [
+            datetime(9999, 1, 1, tzinfo=timezone.utc),
+            datetime(1970, 1, 1, tzinfo=timezone.utc),
+            datetime(2026, 1, 1, 1, 0),
+        ],
+    )
+    def test_other_group_does_not_remove_state(self, outlier):
+        matcher = SigmaMatcher(SigmaCollection.from_yaml(_group_state_yaml))
+        for i in range(2):
+            matcher.match(_group_event(self.t0, "victim"))
+        for ts in (outlier, self.t0 + timedelta(days=1), outlier):
+            matcher.match(_group_event(ts, "other"))
+        for i in range(20):
+            matcher.match(_group_event(self.t0 + timedelta(days=1, seconds=i), f"user{i}"))
+        assert len(self._state(matcher)._state[("victim",)].entries) == 2
+        matches = matcher.match(_group_event(self.t0 + timedelta(seconds=1), "victim"))
+        assert any(m.rule.name == "correlation_rule" for m in matches)
+
+    def test_naive_and_aware_timestamps(self):
+        matcher = SigmaMatcher(SigmaCollection.from_yaml(_group_state_yaml))
+        naive = self.t0.replace(tzinfo=None)
+        matcher.match(_group_event(naive, "naive"))
+        matcher.match(_group_event(self.t0, "aware"))
+        matcher.match(_group_event(naive, "aware"))
+        matches = matcher.match(_group_event(self.t0 + timedelta(seconds=1), "aware"))
+        assert any(m.rule.name == "correlation_rule" for m in matches)
+
+    def test_future_event_not_in_window(self):
+        matcher = SigmaMatcher(SigmaCollection.from_yaml(_group_state_yaml))
+        matcher.match(_group_event(datetime(9999, 1, 1, tzinfo=timezone.utc), "victim"))
+        matches = []
+        for i in range(10):
+            matches += matcher.match(_group_event(self.t0 + timedelta(hours=i), "victim"))
+        assert not any(m.rule.name == "correlation_rule" for m in matches)
+        assert len(self._state(matcher)._state[("victim",)].entries) == 2
+
+    def test_out_of_order_entries_are_evicted(self):
+        matcher = SigmaMatcher(SigmaCollection.from_yaml(_group_state_yaml))
+        matcher.match(_group_event(self.t0 + timedelta(minutes=1), "victim"))
+        matcher.match(_group_event(self.t0, "victim"))
+        matches = []
+        for i in range(2):
+            matches += matcher.match(
+                _group_event(self.t0 + timedelta(minutes=5, seconds=30), "victim")
+            )
+        # The entry at t0 is outside of the window, the one at t0 + 1m is in it.
+        assert sum(m.rule.name == "correlation_rule" for m in matches) == 1
+
+    def test_huge_timespan(self):
+        yaml_str = _group_state_yaml.replace("timespan: 5m", "timespan: 9999y")
+        matcher = SigmaMatcher(SigmaCollection.from_yaml(yaml_str))
+        for i in range(3):
+            matches = matcher.match(_group_event(self.t0, "victim"))
+        assert any(m.rule.name == "correlation_rule" for m in matches)
+
+    def test_default_entry_limit(self):
+        matcher = SigmaMatcher(SigmaCollection.from_yaml(_group_state_yaml))
+        assert self._state(matcher).max_entries == 10_000
+
+    def test_entry_limit(self):
+        matcher = SigmaMatcher(
+            SigmaCollection.from_yaml(_group_state_yaml), max_correlation_state=10
+        )
+        with pytest.warns(RuntimeWarning, match="exceeded 10 entries per group"):
+            for i in range(50):
+                matcher.match(_group_event(self.t0 + timedelta(seconds=i), "victim"))
+        state = self._state(matcher)
+        assert len(state._state[("victim",)].entries) == 10
+        assert state.evicted_entries == 40
+        assert state._state[("victim",)].entries[0][0] == self.t0 + timedelta(seconds=40)
+
+    def test_future_burst_into_full_group(self):
+        matcher = SigmaMatcher(
+            SigmaCollection.from_yaml(_group_state_yaml), max_correlation_state=10
+        )
+        for i in range(10):
+            matcher.match(_group_event(self.t0 + timedelta(seconds=i), "victim"))
+        state = self._state(matcher)
+        with pytest.warns(RuntimeWarning, match="exceeded 10 entries per group"):
+            for burst in range(5):
+                for i in range(3):
+                    matcher.match(_group_event(datetime(9999, 1, 1, tzinfo=timezone.utc), "victim"))
+                matcher.match(_group_event(self.t0 + timedelta(seconds=10 + burst), "victim"))
+        assert state.dropped_entries == 15
+        assert state._state[("victim",)].rejected == 15
+        timestamps = [ts for ts, _ in state._state[("victim",)].entries]
+        assert timestamps == [self.t0 + timedelta(seconds=i) for i in range(5, 15)]
+        matches = matcher.match(_group_event(self.t0 + timedelta(seconds=15), "victim"))
+        assert any(m.rule.name == "correlation_rule" for m in matches)
+
+    def test_future_burst_does_not_block_group(self):
+        matcher = SigmaMatcher(
+            SigmaCollection.from_yaml(_group_state_yaml), max_correlation_state=10
+        )
+        for i in range(10):
+            matcher.match(_group_event(self.t0 + timedelta(seconds=i), "victim"))
+        with pytest.warns(RuntimeWarning):
+            for i in range(100):
+                matcher.match(_group_event(datetime(9999, 1, 1, tzinfo=timezone.utc), "victim"))
+        matches = []
+        for i in range(3):
+            matches += matcher.match(_group_event(self.t0 + timedelta(seconds=20 + i), "victim"))
+        assert sum(m.rule.name == "correlation_rule" for m in matches) == 1
+
+    def test_full_group_accepts_advancing_time(self):
+        matcher = SigmaMatcher(
+            SigmaCollection.from_yaml(_group_state_yaml), max_correlation_state=10
+        )
+        matches = []
+        with pytest.warns(RuntimeWarning, match="exceeded 10 entries per group"):
+            for i in range(1000):
+                matches += matcher.match(_group_event(self.t0 + timedelta(seconds=i), "victim"))
+        state = self._state(matcher)
+        assert state.dropped_entries == 0
+        assert sum(m.rule.name == "correlation_rule" for m in matches) == 998
+
+    def test_full_group_after_gap(self):
+        matcher = SigmaMatcher(
+            SigmaCollection.from_yaml(_group_state_yaml), max_correlation_state=10
+        )
+        for i in range(10):
+            matcher.match(_group_event(self.t0 + timedelta(seconds=i), "victim"))
+        later = self.t0 + timedelta(hours=1)
+        matches = []
+        with pytest.warns(RuntimeWarning):
+            for i in range(10):
+                matches += matcher.match(_group_event(later + timedelta(seconds=i), "victim"))
+        # The first matches after the gap are rejected until the rejection limit is reached.
+        assert self._state(matcher).dropped_entries == 3
+        assert sum(m.rule.name == "correlation_rule" for m in matches) == 5
+
+    def test_entry_limit_removes_outliers_first(self):
+        matcher = SigmaMatcher(
+            SigmaCollection.from_yaml(_group_state_yaml), max_correlation_state=5
+        )
+        matcher.match(_group_event(datetime(9999, 1, 1, tzinfo=timezone.utc), "victim"))
+        with pytest.warns(RuntimeWarning):
+            for i in range(10):
+                matcher.match(_group_event(self.t0 + timedelta(seconds=i), "victim"))
+        state = self._state(matcher)
+        timestamps = [ts for ts, _ in state._state[("victim",)].entries]
+        assert timestamps == [self.t0 + timedelta(seconds=i) for i in range(5, 10)]
+
+    def test_entries_ordered_by_timestamp(self):
+        matcher = SigmaMatcher(SigmaCollection.from_yaml(_group_state_yaml))
+        for offset in (3, 1, 4, 1, 5, 9, 2, 6):
+            matcher.match(_group_event(self.t0 + timedelta(seconds=offset), "victim"))
+        timestamps = [ts for ts, _ in self._state(matcher)._state[("victim",)].entries]
+        assert timestamps == sorted(timestamps)
 
 
 class TestExtendedCorrelation:

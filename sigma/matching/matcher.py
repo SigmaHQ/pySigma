@@ -29,8 +29,9 @@ class SigmaMatcher:
         pipeline: ProcessingPipeline | None = None,
         max_workers: int | None = None,
         max_events_per_match: int | None = 100,
-        max_correlation_state: int | None = None,
+        max_correlation_state: int | None = 10_000,
         policy: SigmaPolicy | None = None,
+        max_correlation_groups: int | None = 100_000,
     ) -> None:
         # Policy resolution: explicit policy > pipeline policy > global default policy.
         if policy is None and pipeline is not None:
@@ -66,6 +67,7 @@ class SigmaMatcher:
                     rule,
                     max_state=max_correlation_state,
                     max_events_per_match=max_events_per_match,
+                    max_groups=max_correlation_groups,
                 )
                 self._correlation_matchers.append(cm)
                 if rule.rules:

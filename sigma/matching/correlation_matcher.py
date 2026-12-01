@@ -29,12 +29,14 @@ class SigmaCorrelationRuleMatcher:
         rule: SigmaCorrelationRule,
         max_state: int | None = None,
         max_events_per_match: int | None = 100,
+        max_groups: int | None = None,
     ) -> None:
         self.rule = rule
         self.max_events_per_match = max_events_per_match
         self._state = SlidingWindowState(
             window_seconds=rule.timespan.seconds,
             max_entries=max_state,
+            max_groups=max_groups,
         )
         # Track which base rule names are relevant
         self._rule_names: set[str] = set()
@@ -48,7 +50,8 @@ class SigmaCorrelationRuleMatcher:
     def receive_match(self, match: SigmaMatch, source_rule_name: str) -> list[SigmaMatch]:
         """Process an incoming match from a base rule and return correlation matches if any."""
         group_key = self._extract_group_key(match)
-        self._state.add(group_key, match)
+        if not self._state.add(group_key, match):
+            return []
 
         window_matches = self._state.get_window(group_key, match.timestamp)
         result = self._evaluate(window_matches, group_key, match.timestamp)

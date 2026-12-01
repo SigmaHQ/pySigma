@@ -272,9 +272,27 @@ The correlation matcher maintains a sliding time window and emits a new
             if m.rule.name == "brute_force":
                 print(f"Brute force against: {m.group_values}")
 
-Two constructor parameters control memory use for correlation state:
+Three constructor parameters control memory use for correlation state:
 
 * ``max_events_per_match`` (default ``100``) — caps the number of events stored per
   correlation match to avoid unbounded memory growth on high-cardinality rules.
-* ``max_correlation_state`` (default ``None``, unlimited) — limits the total number of
-  entries retained in the sliding window per group key.
+* ``max_correlation_state`` (default ``10000``) — limits the number of entries retained in the
+  sliding window per group key. Entries before the time window of a new match are removed
+  first. If the group is still full and the match is more than the timespan after the newest
+  entry, it is rejected as an outlier, up to three times in a row, after which the time of the
+  group is considered advanced. Otherwise the entry farthest outside of the time window of the
+  new match is removed, entries within the window only if no other entry is left. Set it to
+  ``None`` for no limit.
+* ``max_correlation_groups`` (default ``100000``) — limits the number of group keys retained per
+  correlation rule. When a new group exceeds the limit, a least recently updated group whose
+  entries are all outside of the time window is removed, or, if there is none, the least recently
+  updated group. Set it to ``None`` for no limit.
+
+The correlation state counts removals caused by these limits in ``evicted_entries``,
+``dropped_entries``, ``evicted_groups`` and ``evicted_live_groups`` (groups removed although they
+had entries within the time window). A ``RuntimeWarning`` is emitted when the entry limit is first
+reached and when groups with entries in the time window are removed.
+
+Entries of a group that are outside of the time window are removed when the group receives a new
+match. A match never removes the state of another group, so groups that don't receive further
+matches are only removed by the ``max_correlation_groups`` limit.

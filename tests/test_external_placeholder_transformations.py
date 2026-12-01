@@ -255,6 +255,30 @@ class TestExternalValueSourceParsers:
         with pytest.raises(SigmaValueError, match="YAML aliases expand"):
             t._parse_data(data)
 
+    def test_yaml_alias_bomb_in_pairs_raises(self):
+        lines = ["x: !!pairs", "  - l0: &l0 [host1, host1]"]
+        lines += [f"  - l{i}: &l{i} [*l{i-1}, *l{i-1}]" for i in range(1, 16)]
+        lines.append("hosts: [host1]")
+        t = FilePlaceholderTransformation(
+            path=PLAINTEXT_FILE,
+            policy=_ALLOW_EXTERNAL_POLICY,
+            format="yaml",
+            jq_expression=".hosts[]",
+        )
+        with pytest.raises(SigmaValueError, match="YAML aliases expand"):
+            t._parse_data("\n".join(lines))
+
+    def test_yaml_aliased_long_string_raises(self):
+        data = "s: &s " + "A" * 10000 + "\nl: [" + ", ".join(["*s"] * 200) + "]\nhosts: [host1]"
+        t = FilePlaceholderTransformation(
+            path=PLAINTEXT_FILE,
+            policy=_ALLOW_EXTERNAL_POLICY,
+            format="yaml",
+            jq_expression=".hosts[]",
+        )
+        with pytest.raises(SigmaValueError, match="YAML aliases expand"):
+            t._parse_data(data)
+
     def test_unknown_format_raises(self):
         with pytest.raises(SigmaConfigurationError, match="Unknown external source format"):
             FilePlaceholderTransformation(

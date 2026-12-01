@@ -1,4 +1,6 @@
 import re
+import subprocess
+import sys
 from typing import Any, Dict
 from uuid import UUID
 from sigma.exceptions import SigmaPluginNotFoundError
@@ -193,6 +195,42 @@ def test_sigma_plugin_installation_compatible_false():
     assert check_module("sigma.backends.splunk")
     plugin.uninstall()
     assert not check_module("sigma.backends.splunk")
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        lambda plugin: plugin.is_installed(),
+        lambda plugin: plugin.install(compatible=False),
+        lambda plugin: plugin.upgrade(),
+        lambda plugin: plugin.uninstall(),
+    ],
+    ids=["is_installed", "install", "upgrade", "uninstall"],
+)
+@pytest.mark.parametrize("virtualenv", [True, False], ids=["venv", "no_venv"])
+def test_sigma_plugin_pip_ignores_working_directory(
+    sigma_plugin, monkeypatch, tmp_path, method, virtualenv
+):
+    """A pip.py in the current working directory must not shadow the installed pip."""
+    if not virtualenv:  # select the code path used outside of a virtual environment
+        monkeypatch.setattr(sys, "base_prefix", sys.prefix)
+    marker = tmp_path / "marker"
+    (tmp_path / "pip.py").write_text(f"open({str(marker)!r}, 'w').close()\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+    commands = []
+
+    def check_call(cmd: list[str], *args: Any, **kwargs: Any) -> int:
+        # Start the interpreter with the same options, but only run "pip --version".
+        commands.append(cmd)
+        probe = cmd[: cmd.index("pip") + 1] + ["--version"]
+        subprocess.run(probe, *args, capture_output=True, **kwargs)
+        return 0
+
+    monkeypatch.setattr(subprocess, "check_call", check_call)
+    method(sigma_plugin)
+    assert len(commands) == 1
+    assert not marker.exists()
 
 
 @pytest.mark.online

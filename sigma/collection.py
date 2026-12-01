@@ -19,13 +19,18 @@ from sigma.exceptions import (
 )
 from sigma.filters import SigmaFilter
 from sigma.rule import SigmaRule, SigmaRuleBase
-from sigma.rule.base import check_alias_expansion
+from sigma.rule.base import MAX_ALIAS_EXPANSION, check_alias_expansion
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from sigma.policy import SigmaPolicy
 
 NestedDict = dict[str, "str | int | float | bool | None | NestedDict"]
+
+
+# Maximum number of nodes that 'global' and 'repeat' collection actions may add to the documents of
+# a collection by merging content into multiple rules.
+MAX_COLLECTION_EXPANSION = MAX_ALIAS_EXPANSION
 
 
 @dataclass
@@ -171,6 +176,29 @@ class SigmaCollection:
         parsed_rules: list[SigmaRule | SigmaCorrelationRule | SigmaFilter] = list()
         prev_rule = dict()
         global_rule: NestedDict = dict()
+        input_size = 0  # number of nodes of the documents as written
+        merged_size = 0  # number of nodes of the documents parsed after merging
+
+        def check_merged_rule(merged_rule: NestedDict) -> bool:
+            """
+            Account the merged rule against the collection expansion budget. Returns False and
+            collects the error if the budget is exceeded and collect_errors is set.
+            """
+            nonlocal merged_size
+            try:
+                merged_size += check_alias_expansion(merged_rule, SigmaCollectionError, source)
+                if merged_size - input_size > MAX_COLLECTION_EXPANSION:
+                    raise SigmaCollectionError(
+                        "Collection actions 'global' and 'repeat' expand the collection to too "
+                        "many nodes",
+                        source=source,
+                    )
+            except SigmaCollectionError as expansion_error:
+                if collect_errors:
+                    errors.append(expansion_error)
+                    return False
+                raise
+            return True
 
         for i, rule in zip(range(1, len(rules) + 1), rules):
             if rule is None:  # empty YAML document, e.g. from a trailing '---'
@@ -191,7 +219,7 @@ class SigmaCollection:
                     raise not_a_mapping
             else:
                 try:  # reject alias bombs before global/repeat merging walks the document
-                    check_alias_expansion(rule, SigmaCollectionError, source)
+                    input_size += check_alias_expansion(rule, SigmaCollectionError, source)
                 except SigmaCollectionError as expansion_error:
                     if collect_errors:
                         errors.append(expansion_error)
@@ -219,8 +247,11 @@ class SigmaCollection:
                         parsed_rules.append(parsed_filter_rule)
                         errors.extend(parsed_filter_rule.errors)  # Propagate errors from rule
                     else:  # merge with global rule and parse as simple rule
+                        merged_rule = deep_dict_update(rule, global_rule)
+                        if not check_merged_rule(merged_rule):
+                            continue
                         parsed_merged_rule = SigmaRule.from_dict(
-                            deep_dict_update(rule, global_rule),
+                            merged_rule,
                             collect_errors,
                             source,
                             policy=policy,
@@ -238,6 +269,8 @@ class SigmaCollection:
                     action == "repeat"
                 ):  # add content of current rule to previous rule and parse it
                     prev_rule = deep_dict_update(prev_rule, rule)
+                    if not check_merged_rule(prev_rule):
+                        continue
                     parsed_rule = SigmaRule.from_dict(
                         prev_rule, collect_errors, source, policy=policy
                     )

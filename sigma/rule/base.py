@@ -67,12 +67,14 @@ def check_alias_expansion(
     error_class: type[sigma_exceptions.SigmaError] = sigma_exceptions.SigmaError,
     source: sigma_exceptions.SigmaRuleLocation | None = None,
     max_expansion: int | None = None,
-) -> None:
+) -> int:
     """
     Raise error_class if the parsed YAML structure obj contains reference cycles or if expanding
     shared (aliased) lists and mappings into a tree adds more than max_expansion nodes
     (default: MAX_ALIAS_EXPANSION). Structures without shared references always pass. Runs in
     time linear in the number of distinct containers.
+
+    Returns the number of nodes of obj expanded as a tree.
     """
     if max_expansion is None:
         max_expansion = MAX_ALIAS_EXPANSION
@@ -111,6 +113,7 @@ def check_alias_expansion(
                         )
                     if id(child) not in expanded:
                         stack.append((child, False))
+    return expanded.get(id(obj), 1)
 
 
 @dataclass

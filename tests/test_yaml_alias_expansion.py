@@ -67,3 +67,52 @@ def test_expansion_limit_configurable():
     check_alias_expansion(obj, max_expansion=100)
     with pytest.raises(SigmaError, match="YAML aliases expand"):
         check_alias_expansion(obj, max_expansion=10)
+
+
+ALIAS_BLOCK = """  l0: &l0 [a, a, a, a, a, a, a, a, a]
+  l1: &l1 [*l0, *l0, *l0, *l0, *l0, *l0, *l0, *l0, *l0]
+  l2: &l2 [*l1, *l1, *l1, *l1, *l1, *l1, *l1, *l1, *l1]
+  l3: &l3 [*l2, *l2, *l2, *l2, *l2, *l2, *l2, *l2, *l2]
+"""
+
+
+def test_collection_global_expansion_budget():
+    # Each document stays below the alias limit, but the global document is merged into and
+    # parsed for every following document.
+    yaml_str = (
+        "action: global\ntitle: t\nlogsource: {product: x}\n"
+        "detection: {s: {f: v}, condition: s}\nx:\n" + ALIAS_BLOCK + "---\n{}\n" * 10
+    )
+    with pytest.raises(SigmaCollectionError, match="expand the collection to too many nodes"):
+        SigmaCollection.from_yaml(yaml_str)
+    collection = SigmaCollection.from_yaml(yaml_str, collect_errors=True)
+    assert len(collection.rules) == 2
+    assert len(collection.errors) == 8
+
+
+def test_collection_repeat_expansion_budget():
+    yaml_str = (
+        "title: t\nlogsource: {product: x}\ndetection: {s: {f: [%s]}, condition: s}\n"
+        % (", ".join(["v"] * 1000))
+        + "---\naction: repeat\n" * 20
+    )
+    with pytest.raises(SigmaCollectionError, match="expand the collection to too many nodes"):
+        SigmaCollection.from_yaml(yaml_str)
+
+
+def test_collection_repeat_merged_alias_limit():
+    # Repeat documents accumulate in the previous rule, the merged rule is checked again.
+    yaml_str = (
+        "title: t\nlogsource: {product: x}\ndetection: {s: {f: v}, condition: s}\n"
+        + "".join(f"---\naction: repeat\nk{i}:\n" + ALIAS_BLOCK for i in range(2))
+    )
+    with pytest.raises(SigmaCollectionError, match="YAML aliases expand"):
+        SigmaCollection.from_yaml(yaml_str)
+
+
+def test_collection_global_moderate_use_accepted():
+    yaml_str = (
+        "action: global\nlogsource: {product: x}\ndetection: {s: {f: [a, b, c]}, condition: s}\n"
+        + "".join(f"---\ntitle: t{i}\n" for i in range(50))
+    )
+    assert len(SigmaCollection.from_yaml(yaml_str).rules) == 50

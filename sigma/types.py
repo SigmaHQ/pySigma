@@ -5,7 +5,7 @@ from abc import ABC, abstractmethod
 from dataclasses import InitVar, dataclass, field
 from enum import Enum, auto
 from ipaddress import IPv4Network, IPv6Address, IPv6Network, ip_network
-from itertools import product
+from itertools import islice, product
 from math import inf, isfinite
 from typing import (
     ClassVar,
@@ -553,29 +553,47 @@ class SigmaString(SigmaType):
         ):  # return unchanged string in a list if it doesn't contain placeholders
             return [self]
 
-        s = self.s
-        for i in range(len(s)):
-            if isinstance(s[i], Placeholder):  # Placeholder instance at index, do replacement
-                prefix = SigmaString()
-                prefix.s = s[:i]
-                placeholder = s[i]
-                suffix = SigmaString()
-                suffix.s = s[i + 1 :]
-                results: list[SigmaString] = []
-                for replacement in callback(
-                    cast(Placeholder, placeholder)
-                ):  # iterate over all callback result values
-                    for result_suffix in suffix.replace_placeholders(
-                        callback
-                    ):  # iterate over all result values of calling this method with the SigmaString remainder
-                        results.append(prefix + replacement + result_suffix)
-                        if len(results) > self.max_placeholder_expansions:
-                            raise SigmaValueError(
-                                "Placeholder expansion exceeds maximum of "
-                                f"{self.max_placeholder_expansions} items"
-                            )
-                return results
-        return [self]
+        # Split the string into the parts between placeholders and collect the replacement values
+        # of each placeholder. The number of results is checked before any result is built.
+        segments: list[list[SigmaStringPartType]] = [[]]
+        replacements: list[list[str | SpecialChars | Placeholder | SigmaString]] = []
+        for part in self.s:
+            if isinstance(part, Placeholder):
+                replacements.append(
+                    list(islice(callback(part), self.max_placeholder_expansions + 1))
+                )
+                segments.append([])
+            else:
+                segments[-1].append(part)
+
+        if not all(replacements):  # a placeholder without replacement values yields no results
+            return []
+        count = 1
+        for values in replacements:
+            count *= len(values)
+            if count > self.max_placeholder_expansions:
+                raise SigmaValueError(
+                    "Placeholder expansion exceeds maximum of "
+                    f"{self.max_placeholder_expansions} items"
+                )
+
+        results: list[SigmaString] = []
+        for combination in product(*replacements):
+            parts = list(segments[0])
+            for replacement, segment in zip(combination, segments[1:]):
+                if isinstance(replacement, SigmaString):
+                    parts.extend(replacement.s)
+                elif isinstance(replacement, (str, SpecialChars, Placeholder)):
+                    parts.append(replacement)
+                else:
+                    raise TypeError(
+                        f"Placeholder replacement of unsupported type {type(replacement).__name__}"
+                    )
+                parts.extend(segment)
+            result = SigmaString()
+            result.s = parts
+            results.append(result._merge_strs())
+        return results
 
     def __iter__(self) -> Iterable[SigmaStringPartType]:
         for item in self.s:

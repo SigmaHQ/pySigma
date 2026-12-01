@@ -874,6 +874,59 @@ correlation:
             assert any(m.rule.name == "pct_corr" for m in matches)
 
 
+class TestWildcardNewlines:
+    """Wildcards in strings and keywords match line breaks."""
+
+    def _match(self, detection: str, data: dict, raw: str | None, policy_name: str) -> bool:
+        from sigma.policy import profiles
+
+        rules = SigmaCollection.from_yaml(f"""
+title: Test
+logsource:
+    product: test
+detection:
+    selection:
+        {detection}
+    condition: selection
+""")
+        event = Event(
+            timestamp=datetime.now(tz=timezone.utc),
+            logsource=EventLogSource(product="test"),
+            data=data,
+            raw=raw,
+        )
+        return bool(SigmaMatcher(rules, policy=getattr(profiles, policy_name)).match(event))
+
+    @pytest.mark.parametrize("policy", ["SafePolicy", "TrustedPolicy"])
+    @pytest.mark.parametrize(
+        "detection",
+        [
+            "field: 'foo*bar'",
+            "field: 'foo?bar'",
+            "field|contains: 'foo*bar'",
+            "field|contains: 'foo?bar'",
+            "field|startswith: 'foo*bar'",
+            "field|endswith: 'foo*bar'",
+            "field|contains|cased: 'foo*bar'",
+        ],
+    )
+    def test_field_value(self, detection, policy):
+        assert self._match(detection, {"field": "foo\nbar"}, None, policy)
+        assert not self._match(detection, {"field": "foo\nbaz"}, None, policy)
+
+    @pytest.mark.parametrize("policy", ["SafePolicy", "TrustedPolicy"])
+    @pytest.mark.parametrize("keyword", ["foo*bar", "foo?bar"])
+    def test_keyword(self, keyword, policy):
+        assert self._match(f"- '{keyword}'", {}, "x foo\nbar x", policy)
+        assert not self._match(f"- '{keyword}'", {}, "x foo\nbaz x", policy)
+
+    @pytest.mark.parametrize("policy", ["SafePolicy", "TrustedPolicy"])
+    @pytest.mark.parametrize("detection", ["field: 'f?o'", "field|endswith: 'f?o'"])
+    def test_trailing_newline_is_part_of_the_value(self, detection, policy):
+        assert self._match(detection, {"field": "foo"}, None, policy)
+        assert not self._match(detection, {"field": "foo\n"}, None, policy)
+
+
 class TestExtendedCorrelation:
     """Test extended correlation conditions with boolean expressions."""
 

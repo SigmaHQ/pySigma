@@ -215,10 +215,14 @@ class MatchCompiler:
         else:
             # Contains wildcards - compile to regex
             regex_str = self._sigma_string_to_regex(value)
-            flags = 0 if case_sensitive else re.IGNORECASE
+            # Sigma wildcards also match line breaks
+            flags = re.DOTALL if case_sensitive else re.DOTALL | re.IGNORECASE
             var_name = f"_pat_{len(closures)}"
             closures[var_name] = self._engine.compile(regex_str, flags)
-            return _present(field_name, f"{var_name}.search(str(data[{field_name!r}])) is not None")
+            # fullmatch, because "$" also matches before a trailing newline in Python's re
+            return _present(
+                field_name, f"{var_name}.fullmatch(str(data[{field_name!r}])) is not None"
+            )
 
     @staticmethod
     def _check_placeholders(value: SigmaString) -> None:
@@ -265,7 +269,7 @@ class MatchCompiler:
                 # For keywords, remove anchors - search anywhere
                 regex_str = regex_str.lstrip("^").rstrip("$")
                 var_name = f"_kw_{len(closures)}"
-                closures[var_name] = self._engine.compile(regex_str, re.IGNORECASE)
+                closures[var_name] = self._engine.compile(regex_str, re.IGNORECASE | re.DOTALL)
                 return f"({var_name}.search(raw or '') is not None)"
         elif isinstance(value, SigmaRegularExpression):
             var_name = f"_kw_{len(closures)}"

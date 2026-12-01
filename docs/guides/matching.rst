@@ -87,6 +87,11 @@ search the raw log text:
 If ``raw`` is omitted, the matcher falls back to a JSON serialisation of ``data`` for keyword
 searches.
 
+A field that is missing in ``data`` or has the value ``None`` doesn't match any value
+comparison: ``field: ''`` only matches an empty string, and string, regular expression and
+numeric comparisons don't match. Use ``field: null`` to match events without the field. Negated
+conditions (``not selection`` or the ``neq`` modifier) match events without the field.
+
 Logsource Routing
 -----------------
 

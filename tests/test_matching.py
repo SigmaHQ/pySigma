@@ -147,6 +147,118 @@ class TestSigmaMatcher:
             assert [m.rule.name for m in matcher.match(event)] == ["test_rule"]
 
 
+class TestCollectErrors:
+    RULES = """
+title: Numeric
+name: numeric
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        count|lt: 5
+    condition: selection
+---
+title: Plain
+name: plain
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        user: admin
+    condition: selection
+"""
+
+    @staticmethod
+    def _event(data):
+        return Event(
+            timestamp=datetime.now(tz=timezone.utc),
+            logsource=EventLogSource(category="test", product="test"),
+            data=data,
+        )
+
+    @staticmethod
+    def _failing_pipeline():
+        from sigma.processing.conditions import IncludeFieldCondition
+        from sigma.processing.pipeline import ProcessingItem, ProcessingPipeline
+        from sigma.processing.transformations import DetectionItemFailureTransformation
+
+        return ProcessingPipeline(
+            items=[
+                ProcessingItem(
+                    DetectionItemFailureTransformation("count is not supported"),
+                    field_name_conditions=[IncludeFieldCondition(fields=["count"])],
+                )
+            ]
+        )
+
+    def test_match_error_raised_by_default(self):
+        matcher = SigmaMatcher(SigmaCollection.from_yaml(self.RULES))
+        with pytest.raises(TypeError):
+            matcher.match(self._event({"count": "many", "user": "admin"}))
+
+    def test_match_error_collected(self):
+        matcher = SigmaMatcher(SigmaCollection.from_yaml(self.RULES), collect_errors=True)
+        for _ in range(2):
+            matches = matcher.match(self._event({"count": "many", "user": "admin"}))
+            assert [m.rule.name for m in matches] == ["plain"]
+        assert len(matcher.errors) == 1  # only the first error of a rule is recorded
+        error = matcher.errors[0]
+        assert error.rule.name == "numeric"
+        assert error.phase == "match"
+        assert isinstance(error.error, TypeError)
+        # The rule is still evaluated for further events
+        assert {m.rule.name for m in matcher.match(self._event({"count": 1}))} == {"numeric"}
+
+    def test_compile_error_raised_by_default(self):
+        from sigma.exceptions import SigmaTransformationError
+
+        with pytest.raises(SigmaTransformationError):
+            SigmaMatcher(SigmaCollection.from_yaml(self.RULES), pipeline=self._failing_pipeline())
+
+    def test_compile_error_collected(self):
+        from sigma.exceptions import SigmaTransformationError
+
+        matcher = SigmaMatcher(
+            SigmaCollection.from_yaml(self.RULES),
+            pipeline=self._failing_pipeline(),
+            collect_errors=True,
+        )
+        assert [rm.rule.name for rm in matcher.rule_matchers] == ["plain"]
+        assert len(matcher.errors) == 1
+        assert matcher.errors[0].rule.name == "numeric"
+        assert matcher.errors[0].phase == "compile"
+        assert isinstance(matcher.errors[0].error, SigmaTransformationError)
+        matches = matcher.match(self._event({"count": 1, "user": "admin"}))
+        assert [m.rule.name for m in matches] == ["plain"]
+
+    def test_correlation_error_collected(self):
+        rules = self.RULES + """---
+title: Correlation
+name: correlation
+status: test
+correlation:
+    type: event_count
+    rules:
+        - plain
+    timespan: 5m
+    condition:
+        gte: 1
+"""
+        matcher = SigmaMatcher(SigmaCollection.from_yaml(rules), collect_errors=True)
+
+        def fail(match, rule_name):
+            raise RuntimeError("correlation failed")
+
+        matcher._correlation_matchers[0].receive_match = fail
+        matches = matcher.match(self._event({"count": 10, "user": "admin"}))
+        assert [m.rule.name for m in matches] == ["plain"]
+        assert [(e.rule.name, e.phase) for e in matcher.errors] == [("correlation", "match")]
+
+
 class TestCompilerTypes:
     """Test various Sigma types compile correctly."""
 

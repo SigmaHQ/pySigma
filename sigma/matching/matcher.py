@@ -8,7 +8,7 @@ from sigma.correlations import SigmaCorrelationRule, SigmaExtendedCorrelationCon
 from sigma.matching.compiler import MatchCompiler
 from sigma.matching.correlation_matcher import SigmaCorrelationRuleMatcher
 from sigma.matching.event import Event, EventLogSource
-from sigma.matching.match import SigmaMatch
+from sigma.matching.match import SigmaMatch, SigmaMatchError
 from sigma.matching.rule_matcher import SigmaRuleMatcher
 from sigma.policy import SigmaPolicy
 from sigma.processing.pipeline import ProcessingPipeline
@@ -31,16 +31,44 @@ class SigmaMatcher:
         max_events_per_match: int | None = 100,
         max_correlation_state: int | None = None,
         policy: SigmaPolicy | None = None,
+        collect_errors: bool = False,
     ) -> None:
+        """
+        Args:
+            collection: rules to match.
+            pipeline: processing pipeline applied to the rules before matching.
+            max_workers: currently unused.
+            max_events_per_match: maximum number of events stored in a correlation match.
+            max_correlation_state: maximum number of entries in the correlation state per group.
+            policy: Sigma policy with the regular expression engine (default: pipeline policy or
+                the global default policy).
+            collect_errors: isolate errors per rule instead of raising them: rules that can't
+                be processed or compiled are skipped, errors raised while evaluating a rule
+                don't prevent the evaluation of the other rules. The errors are collected in
+                :attr:`errors`.
+        """
+        self.collect_errors = collect_errors
+        self.errors: list[SigmaMatchError] = []
+        """Errors collected in ``collect_errors`` mode."""
+        self._failed_rules: set[int] = set()  # ids of rules with a recorded match error
+
         # Policy resolution: explicit policy > pipeline policy > global default policy.
         if policy is None and pipeline is not None:
             policy = pipeline.policy
         self._compiler = MatchCompiler(policy=policy)
 
         # Apply pipeline if provided
+        rules = list(collection.rules)
         if pipeline is not None:
-            for rule in collection.rules:
-                pipeline.apply(rule)
+            applied = []
+            for rule in rules:
+                try:
+                    pipeline.apply(rule)
+                except Exception as error:
+                    self._handle_compile_error(rule, error)
+                    continue
+                applied.append(rule)
+            rules = applied
 
         # Build dispatch table and correlation matchers
         self._dispatch: dict[tuple[str | None, str | None, str | None], list[SigmaRuleMatcher]] = (
@@ -51,9 +79,13 @@ class SigmaMatcher:
         self._correlation_map: dict[str, list[SigmaCorrelationRuleMatcher]] = defaultdict(list)
         self._correlation_matchers: list[SigmaCorrelationRuleMatcher] = []
 
-        for rule in collection.rules:
+        for rule in rules:
             if isinstance(rule, SigmaRule):
-                rm = SigmaRuleMatcher(rule, self._compiler)
+                try:
+                    rm = SigmaRuleMatcher(rule, self._compiler)
+                except Exception as error:
+                    self._handle_compile_error(rule, error)
+                    continue
                 self._all_rule_matchers.append(rm)
                 key = (
                     rule.logsource.category,
@@ -75,6 +107,20 @@ class SigmaMatcher:
                     for name in rule.condition.get_referenced_rules():
                         self._correlation_map[name].append(cm)
 
+    def _handle_compile_error(
+        self, rule: SigmaRule | SigmaCorrelationRule, error: Exception
+    ) -> None:
+        if not self.collect_errors:
+            raise error
+        self.errors.append(SigmaMatchError(rule=rule, error=error, phase="compile"))
+
+    def _handle_match_error(self, rule: SigmaRule | SigmaCorrelationRule, error: Exception) -> None:
+        if not self.collect_errors:
+            raise error
+        if id(rule) not in self._failed_rules:
+            self._failed_rules.add(id(rule))
+            self.errors.append(SigmaMatchError(rule=rule, error=error, phase="match"))
+
     @property
     def rule_matchers(self) -> list[SigmaRuleMatcher]:
         """Matchers of all (non-correlation) rules of the collection in collection order."""
@@ -86,7 +132,11 @@ class SigmaMatcher:
         matches: list[SigmaMatch] = []
 
         for rm in matchers:
-            result = rm.matches(event)
+            try:
+                result = rm.matches(event)
+            except Exception as error:
+                self._handle_match_error(rm.rule, error)
+                continue
             if result is not None:
                 matches.append(result)
 
@@ -96,7 +146,10 @@ class SigmaMatcher:
             rule_name = getattr(m.rule, "name", None)
             if rule_name and rule_name in self._correlation_map:
                 for cm in self._correlation_map[rule_name]:
-                    correlation_matches.extend(cm.receive_match(m, rule_name))
+                    try:
+                        correlation_matches.extend(cm.receive_match(m, rule_name))
+                    except Exception as error:
+                        self._handle_match_error(cm.rule, error)
 
         matches.extend(correlation_matches)
         return matches

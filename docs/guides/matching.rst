@@ -229,6 +229,25 @@ Each :class:`~sigma.matching.SigmaMatch` exposes:
         if m.group_values:
             print(f"Group  : {m.group_values}")
 
+Error Handling
+--------------
+
+By default, errors are raised: a rule that can't be processed by the pipeline or compiled
+aborts the creation of the :class:`~sigma.matching.SigmaMatcher`, and an error raised while
+evaluating a rule (e.g. comparing a string event value with a number) aborts the matching of the
+event. With ``collect_errors=True``, errors are isolated per rule: rules that can't be compiled
+are skipped, and an error while evaluating a rule doesn't affect the other rules. The errors are
+collected as :class:`~sigma.matching.SigmaMatchError` objects in
+:attr:`~sigma.matching.SigmaMatcher.errors` (for errors while matching, only the first error of
+each rule is recorded):
+
+.. code-block:: python
+
+    matcher = SigmaMatcher(collection, collect_errors=True)
+    matches = matcher.match(event)
+    for error in matcher.errors:
+        print(f"{error.rule.title} ({error.phase}): {error.error}")
+
 Using as a Context Manager
 --------------------------
 

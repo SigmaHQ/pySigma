@@ -1175,6 +1175,132 @@ detection:
         assert not self._match(detection, {"field": "foo\n"}, None, policy)
 
 
+class TestCorrelationReferencesById:
+    """Correlation rules can reference rules by id instead of name."""
+
+    FAILED_ID = "5f9c4e2a-1b3d-4c5e-8f7a-0b1c2d3e4f50"
+    SUCCESS_ID = "6a0d5f3b-2c4e-4d6f-9a8b-1c2d3e4f5061"
+
+    BASE_RULES = f"""
+title: Failed Logon
+id: {FAILED_ID}
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        event: failed_logon
+    condition: selection
+---
+title: Successful Logon
+id: {SUCCESS_ID}
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        event: successful_logon
+    condition: selection
+"""
+
+    def _matcher(self, correlation: str) -> SigmaMatcher:
+        return SigmaMatcher(SigmaCollection.from_yaml(self.BASE_RULES + "---\n" + correlation))
+
+    @staticmethod
+    def _fire(matcher, event, ts):
+        return [
+            m.rule.title
+            for m in matcher.match(
+                Event(
+                    timestamp=ts,
+                    logsource=EventLogSource(category="test", product="test"),
+                    data={"event": event, "user": "alice"},
+                )
+            )
+        ]
+
+    @pytest.mark.parametrize("reference", [FAILED_ID, FAILED_ID.upper()])
+    def test_event_count(self, reference):
+        matcher = self._matcher(f"""
+title: Brute Force
+status: test
+correlation:
+    type: event_count
+    rules:
+        - {reference}
+    group-by:
+        - user
+    timespan: 5m
+    condition:
+        gte: 2
+""")
+        now = datetime.now(tz=timezone.utc)
+        assert "Brute Force" not in self._fire(matcher, "failed_logon", now)
+        assert "Brute Force" in self._fire(matcher, "failed_logon", now)
+
+    @pytest.mark.parametrize("ordered", [False, True])
+    def test_temporal(self, ordered):
+        correlation_type = "temporal_ordered" if ordered else "temporal"
+        matcher = self._matcher(f"""
+title: Logon After Failure
+status: test
+correlation:
+    type: {correlation_type}
+    rules:
+        - {self.FAILED_ID}
+        - {self.SUCCESS_ID}
+    group-by:
+        - user
+    timespan: 5m
+""")
+        now = datetime.now(tz=timezone.utc)
+        assert "Logon After Failure" not in self._fire(matcher, "failed_logon", now)
+        assert "Logon After Failure" in self._fire(
+            matcher, "successful_logon", now + timedelta(seconds=1)
+        )
+
+    def test_temporal_ordered_wrong_order(self):
+        matcher = self._matcher(f"""
+title: Logon After Failure
+status: test
+correlation:
+    type: temporal_ordered
+    rules:
+        - {self.FAILED_ID}
+        - {self.SUCCESS_ID}
+    group-by:
+        - user
+    timespan: 5m
+""")
+        now = datetime.now(tz=timezone.utc)
+        self._fire(matcher, "successful_logon", now)
+        assert "Logon After Failure" not in self._fire(
+            matcher, "failed_logon", now + timedelta(seconds=1)
+        )
+
+    def test_mixed_name_and_id_references(self):
+        rules = self.BASE_RULES.replace(
+            f"id: {self.SUCCESS_ID}", f"id: {self.SUCCESS_ID}\nname: successful_logon"
+        )
+        matcher = SigmaMatcher(SigmaCollection.from_yaml(rules + f"""---
+title: Logon After Failure
+status: test
+correlation:
+    type: temporal
+    rules:
+        - {self.FAILED_ID}
+        - successful_logon
+    group-by:
+        - user
+    timespan: 5m
+"""))
+        now = datetime.now(tz=timezone.utc)
+        self._fire(matcher, "failed_logon", now)
+        assert self._fire(matcher, "successful_logon", now).count("Logon After Failure") == 1
+
+
 class TestExtendedCorrelation:
     """Test extended correlation conditions with boolean expressions."""
 

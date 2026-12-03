@@ -2,6 +2,7 @@ import re
 from sigma.backends.test import TextQueryTestBackend
 from sigma.collection import SigmaCollection
 from sigma.conversion.base import TextQueryBackend
+from sigma.conditions import ConditionFieldEqualsValueExpression
 from sigma.conversion.state import ConversionState
 from sigma.processing.conditions import IncludeFieldCondition
 from sigma.processing.finalization import ConcatenateQueriesFinalizer
@@ -20,13 +21,20 @@ from sigma.exceptions import (
     SigmaBackendError,
     SigmaConditionError,
     SigmaPlaceholderError,
+    SigmaRuleLocation,
     SigmaTypeError,
     SigmaValueError,
 )
 import pytest
 
 from sigma.processing.transformations.failure import StrictFieldMappingFailure
-from sigma.types import SigmaRegularExpression, SigmaRegularExpressionFlag, TimestampPart
+from sigma.types import (
+    SigmaExpansion,
+    SigmaRegularExpression,
+    SigmaRegularExpressionFlag,
+    SigmaString,
+    TimestampPart,
+)
 
 
 @pytest.fixture
@@ -722,6 +730,62 @@ def test_convert_value_expansion_with_all(test_backend):
             '(CommandLine contains "-foo" or CommandLine contains "/foo" or CommandLine contains "–foo" or CommandLine contains "—foo" or CommandLine contains "―foo") and (CommandLine contains "-bar" or CommandLine contains "/bar" or CommandLine contains "–bar" or CommandLine contains "—bar" or CommandLine contains "―bar")'
         ]
     )
+
+
+def test_convert_value_nested_expansion_windash_base64offset(test_backend):
+    assert (
+        test_backend.convert(SigmaCollection.from_yaml("""
+                title: Testrule
+                logsource:
+                    category: process_creation
+                    product: windows
+                detection:
+                    selection:
+                        CommandLine|windash|base64offset|contains: -a
+                    condition: selection
+                """))
+        == [
+            'CommandLine contains "LW" or CommandLine contains "1h" or CommandLine contains "tY"'
+            ' or CommandLine contains "L2" or CommandLine contains "9h" or CommandLine contains "vY"'
+            ' or CommandLine contains "4oCTY" or CommandLine contains "KAk2" or CommandLine contains "igJNh"'
+            ' or CommandLine contains "4oCUY" or CommandLine contains "KAlG" or CommandLine contains "igJRh"'
+            ' or CommandLine contains "4oCVY" or CommandLine contains "KAlW" or CommandLine contains "igJVh"'
+        ]
+    )
+
+
+def test_convert_value_nested_expansion_base64offset_windash(test_backend):
+    # windash finds no dash to expand in the base64 variants, so the result equals plain base64offset.
+    assert (
+        test_backend.convert(SigmaCollection.from_yaml("""
+                title: Testrule
+                logsource:
+                    category: process_creation
+                    product: windows
+                detection:
+                    selection:
+                        CommandLine|base64offset|windash|contains: -a
+                    condition: selection
+                """))
+        == ['CommandLine contains "LW" or CommandLine contains "1h" or CommandLine contains "tY"']
+    )
+
+
+def test_convert_condition_field_eq_expansion_passes_source(test_backend, monkeypatch):
+    source = SigmaRuleLocation("rule.yml")
+    cond = ConditionFieldEqualsValueExpression(
+        "field", SigmaExpansion([SigmaString("a"), SigmaString("b")]), source
+    )
+    converted_or_conds = []
+    monkeypatch.setattr(
+        test_backend, "convert_condition_or", lambda c, state: converted_or_conds.append(c)
+    )
+
+    test_backend.convert_condition_field_eq_expansion(cond, ConversionState())
+
+    assert len(converted_or_conds) == 1
+    assert converted_or_conds[0].source == source
+    assert [arg.source for arg in converted_or_conds[0].args] == [source, source]
 
 
 def test_convert_value_num(test_backend):

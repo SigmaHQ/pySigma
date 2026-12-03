@@ -134,15 +134,19 @@ class MatchCompiler:
             ref_field = value.field
             field_value = f"data[{field_name!r}]"
             ref_value = f"data[{ref_field!r}]"
+            # Case-insensitive unless the cased modifier was applied
+            fold = "" if value.cased else ".lower()"
+            field_str = f"str({field_value}){fold}"
+            ref_str = f"str({ref_value}){fold}"
             if value.starts_with and value.ends_with:
                 # contains
-                comparison = f"str({ref_value}) in str({field_value})"
+                comparison = f"{ref_str} in {field_str}"
             elif value.starts_with:
-                comparison = f"str({field_value}).startswith(str({ref_value}))"
+                comparison = f"{field_str}.startswith({ref_str})"
             elif value.ends_with:
-                comparison = f"str({field_value}).endswith(str({ref_value}))"
+                comparison = f"{field_str}.endswith({ref_str})"
             else:
-                comparison = f"{field_value} == {ref_value}"
+                comparison = f"{field_str} == {ref_str}"
             return (
                 f"(data.get({field_name!r}) is not None"
                 f" and data.get({ref_field!r}) is not None and {comparison})"

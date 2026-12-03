@@ -85,6 +85,8 @@ search the raw log text:
     )
 
 Field references (``fieldref`` modifier) only match if both fields exist and aren't ``None``.
+Like other values, the two fields are compared as strings and case-insensitively. Use
+``field|cased|fieldref: other`` for a case-sensitive comparison.
 
 If ``raw`` is omitted, the matcher falls back to a JSON serialisation of ``data`` for keyword
 searches.

@@ -186,6 +186,16 @@ the Python ``re`` engine can be selected explicitly:
 
 See :doc:`sigma_policy` for details.
 
+Unsupported Detection Items
+---------------------------
+
+Some detection items can't be evaluated by the matcher, e.g. timestamp part modifiers
+(``|minute``, ``|hour``, ...), query expressions created by processing pipelines or ``null`` as
+keyword. Instead of compiling them to expressions that never match, which would silently produce
+false negatives, :class:`~sigma.matching.SigmaMatcher` (and
+:class:`~sigma.matching.compiler.MatchCompiler`) raise a
+:class:`~sigma.exceptions.SigmaFeatureNotSupportedByBackendError` with the location of the rule.
+
 Bulk Matching
 -------------
 

@@ -12,7 +12,11 @@ from sigma.conditions import (
     ConditionOR,
     ConditionValueExpression,
 )
-from sigma.exceptions import SigmaError, SigmaPlaceholderError
+from sigma.exceptions import (
+    SigmaError,
+    SigmaFeatureNotSupportedByBackendError,
+    SigmaPlaceholderError,
+)
 from sigma.rule.rule import SigmaRule
 from sigma.types import (
     CompareOperators,
@@ -28,6 +32,7 @@ from sigma.types import (
     SigmaRegularExpression,
     SigmaRegularExpressionFlag,
     SigmaString,
+    SigmaTimestampPart,
     SpecialChars,
 )
 
@@ -46,6 +51,11 @@ class MatchCompiler:
     regex engine of the given :class:`~sigma.policy.SigmaPolicy`. If no policy is passed,
     the global default policy (``sigma.policy.default_policy``, by default the DoS-safe
     RE2-backed ``SafePolicy``) is used.
+
+    Compiling a rule with detection items that can't be matched (e.g. value types like
+    timestamp parts or query expressions that aren't supported by the matcher) raises a
+    :class:`~sigma.exceptions.SigmaFeatureNotSupportedByBackendError`, so rules that can't be
+    evaluated correctly don't silently cause false negatives.
     """
 
     def __init__(self, policy: "SigmaPolicy | None" = None) -> None:
@@ -63,6 +73,8 @@ class MatchCompiler:
         Raises:
             SigmaPlaceholderError: if a value of the rule contains a placeholder that was not
                 handled by a processing pipeline.
+            SigmaFeatureNotSupportedByBackendError: if the rule contains a detection item that
+                can't be matched.
         """
         try:
             return self._compile_rule(rule)
@@ -81,7 +93,7 @@ class MatchCompiler:
         for cond in conditions:
             parsed = cond.parsed
             if parsed is None:
-                parts.append("False")
+                parts.append(self._unsupported("Condition couldn't be parsed"))
             else:
                 parts.append(self._compile_node(parsed, closures))
 
@@ -112,7 +124,7 @@ class MatchCompiler:
         elif isinstance(node, ConditionValueExpression):
             return self._compile_keyword(node.value, closures)
         else:
-            return "False"
+            return self._unsupported(f"Condition item {type(node).__name__} is not supported")
 
     def _compile_field_value(self, field_name: str, value: Any, closures: dict[str, Any]) -> str:
         if isinstance(value, SigmaNull):
@@ -185,6 +197,13 @@ class MatchCompiler:
             closures[var_name] = self._engine.compile(str(value.regexp), flags)
             return _present(field_name, f"{var_name}.search(str(data[{field_name!r}])) is not None")
 
+        elif isinstance(value, SigmaTimestampPart):
+            # Must be checked before SigmaNumber (subclass): the number is a part of a
+            # timestamp (e.g. |minute), not a value of the field.
+            return self._unsupported(
+                f"Timestamp part modifier of field '{field_name}' is not supported"
+            )
+
         elif isinstance(value, SigmaNumber):
             num = value.number
             return f"(data.get({field_name!r}) == {num!r})"
@@ -198,7 +217,9 @@ class MatchCompiler:
             return self._compile_string_match(field_name, value, closures, case_sensitive=False)
 
         else:
-            return "False"
+            return self._unsupported(
+                f"Value type {type(value).__name__} of field '{field_name}' is not supported"
+            )
 
     def _compile_string_match(
         self,
@@ -290,7 +311,11 @@ class MatchCompiler:
                 sub_parts.append(self._compile_keyword(sub_val, closures))
             return "(" + " or ".join(sub_parts) + ")"
         else:
-            return "False"
+            return self._unsupported(f"Keyword value type {type(value).__name__} is not supported")
+
+    def _unsupported(self, message: str) -> str:
+        """Raise an error for a detection item that can't be matched."""
+        raise SigmaFeatureNotSupportedByBackendError(f"Matching: {message}")
 
 
 def _present(field_name: str, expression: str) -> str:

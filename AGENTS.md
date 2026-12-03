@@ -15,7 +15,7 @@ API, so API stability matters.
 
 ## Technology Stack
 
-- **Language**: Python 3.11+ (CI tests 3.11–3.14 on Linux, Windows and macOS)
+- **Language**: Python 3.11+ (CI tests 3.11–3.14 on Linux and Windows)
 - **Package manager**: Poetry
 - **Testing**: pytest, pytest-cov
 - **Formatting**: black (line length 100), also run as a pre-commit hook

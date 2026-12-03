@@ -166,7 +166,9 @@ Regular Expressions and Security Policy
 ---------------------------------------
 
 All regular expressions used during matching (``|re`` values as well as wildcard strings) are
-compiled with the regex engine of the active :class:`~sigma.policy.SigmaPolicy`. The policy is
+compiled with the regex engine of the active :class:`~sigma.policy.SigmaPolicy`. The wildcards
+``*`` and ``?`` in strings and keywords also match line breaks, while ``.`` in ``|re`` values only
+does so with the ``s`` sub-modifier. The policy is
 resolved in this order: the ``policy`` argument of :class:`~sigma.matching.SigmaMatcher`, the
 policy attached to the ``pipeline``, then the global default policy. By default this is
 ``SafePolicy``, which uses the linear-time RE2 engine. This protects matching workers against

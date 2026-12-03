@@ -272,8 +272,9 @@ class MatchCompiler:
     ) -> str:
         self._check_placeholders(value)
         if not value.contains_special():
-            # Plain string equality
-            plain = str(value)
+            # Plain string equality. str(value) must not be used here: it escapes literal
+            # wildcard characters again.
+            plain = value.to_plain_regex()
             if case_sensitive:
                 return _present(field_name, f"str(data[{field_name!r}]) == {plain!r}")
             else:
@@ -331,7 +332,7 @@ class MatchCompiler:
         if isinstance(value, SigmaString):
             self._check_placeholders(value)
             if not value.contains_special():
-                plain = str(value).lower()
+                plain = value.to_plain_regex().lower()
                 return f"({plain!r} in (raw or '').lower())"
             else:
                 # Keywords are searched anywhere. Anchors must not be stripped from the finished

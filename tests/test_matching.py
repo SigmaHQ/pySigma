@@ -352,6 +352,49 @@ correlation:
         assert [(e.rule.name, e.phase) for e in matcher.errors] == [("correlation", "match")]
 
 
+class TestLiteralWildcards:
+    """Escaped wildcard characters in values without wildcards are matched as plain characters."""
+
+    def _match(self, detection: str, data: dict, raw: str | None = None) -> bool:
+        rules = SigmaCollection.from_yaml(f"""
+title: Test
+logsource:
+    product: test
+detection:
+    selection:
+        {detection}
+    condition: selection
+""")
+        event = Event(
+            timestamp=datetime.now(tz=timezone.utc),
+            logsource=EventLogSource(product="test"),
+            data=data,
+            raw=raw,
+        )
+        return bool(SigmaMatcher(rules).match(event))
+
+    @pytest.mark.parametrize("modifier", ["", "|cased"])
+    @pytest.mark.parametrize("char", ["*", "?"])
+    def test_field_value(self, modifier, char):
+        detection = rf"field{modifier}: 'a\{char}b'"
+        assert self._match(detection, {"field": f"a{char}b"})
+        assert not self._match(detection, {"field": f"a\\{char}b"})
+        assert not self._match(detection, {"field": "aXb"})
+
+    def test_backslashes_and_literal_wildcard(self):
+        detection = r"ShareName: '\\\\\*\\IPC$'"  # plain string \\*\IPC$
+        assert self._match(detection, {"ShareName": r"\\*\IPC$"})
+        assert not self._match(detection, {"ShareName": r"\\\*\IPC$"})
+        assert not self._match(detection, {"ShareName": r"\\host\IPC$"})
+
+    @pytest.mark.parametrize("char", ["*", "?"])
+    def test_keyword(self, char):
+        detection = rf"- 'a\{char}b'"
+        assert self._match(detection, {}, raw=f"x A{char}B x")
+        assert not self._match(detection, {}, raw=f"x a\\{char}b x")
+        assert not self._match(detection, {}, raw="x aXb x")
+
+
 class TestCompilerTypes:
     """Test various Sigma types compile correctly."""
 

@@ -70,7 +70,15 @@ An :class:`~sigma.matching.Event` carries three required fields:
 * ``timestamp`` — a timezone-aware :class:`datetime` indicating when the event occurred.
 * ``logsource`` — an :class:`~sigma.matching.EventLogSource` with optional ``category``,
   ``product``, and ``service`` fields that mirror the Sigma rule ``logsource`` block.
-* ``data`` — a flat ``dict[str, Any]`` containing the parsed event fields.
+* ``data`` — a ``dict[str, Any]`` containing the parsed event fields.
+
+Event data can contain nested objects and lists. A dotted field name in a rule, e.g.
+``process.name``, matches a top-level key with that name as well as nested objects
+(``{"process": {"name": ...}}``). If a field contains a list, a comparison matches if it matches
+one of the list elements, e.g. ``tags: admin`` matches ``{"tags": ["user", "admin"]}``. Lists of
+objects are searched as well: ``users.name: bob`` matches
+``{"users": [{"name": "alice"}, {"name": "bob"}]}``. Events without nested objects and lists are
+matched with a faster code path.
 
 An optional ``raw`` string can be supplied when keyword (field-less) detection items need to
 search the raw log text:

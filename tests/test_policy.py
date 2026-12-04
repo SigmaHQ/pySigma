@@ -7,7 +7,7 @@ import time
 import pytest
 
 import sigma
-from sigma.policy import SigmaPolicy, default_policy
+from sigma.policy import SigmaPolicy, default_policy, stricter_limit
 from sigma.policy.profiles import SafePolicy, TrustedPolicy
 from sigma.policy.regex_engine import PythonRegexEngine, RE2RegexEngine
 from sigma.exceptions import SigmaPolicyError
@@ -435,3 +435,175 @@ def test_re_modifier_default_policy_rejects_lookahead() -> None:
 
     with pytest.raises(SigmaRegularExpressionError):
         SigmaRule.from_yaml(lookahead_rule_yaml)
+
+
+@pytest.mark.parametrize(
+    "a, b, expected",
+    [(100, 500, 100), (500, 100, 100), (None, 500, 500), (500, None, 500), (None, None, None)],
+)
+def test_stricter_limit(a: int | None, b: int | None, expected: int | None) -> None:
+    assert stricter_limit(a, b) == expected
+
+
+def test_policy_limit_fields() -> None:
+    assert SigmaPolicy.limit_fields == ("max_query_size", "max_output_size")
+
+
+@pytest.mark.parametrize("name", ["max_query_size", "max_output_size"])
+@pytest.mark.parametrize(
+    "a, b, expected",
+    [(100, 500, 100), (500, 100, 100), (None, 500, 500), (500, None, 500), (None, None, None)],
+)
+def test_processing_pipeline_add_uses_stricter_limit(
+    name: str, a: int | None, b: int | None, expected: int | None
+) -> None:
+    from sigma.processing.pipeline import ProcessingPipeline
+
+    p1 = ProcessingPipeline(policy=SigmaPolicy(**{name: a}))
+    p2 = ProcessingPipeline(policy=SigmaPolicy(**{name: b}))
+    assert getattr((p1 + p2).policy, name) == expected
+    p1 = ProcessingPipeline(policy=SigmaPolicy(**{name: a}))
+    p2 = ProcessingPipeline(policy=SigmaPolicy(**{name: b}))
+    assert getattr((p2 + p1).policy, name) == expected
+
+
+def test_processing_pipeline_add_stricter_limits_are_independent() -> None:
+    from sigma.processing.pipeline import ProcessingPipeline
+
+    def pipelines() -> tuple[ProcessingPipeline, ProcessingPipeline]:
+        return (
+            ProcessingPipeline(policy=SigmaPolicy(max_query_size=100, max_output_size=5000)),
+            ProcessingPipeline(policy=SigmaPolicy(max_query_size=500, max_output_size=1000)),
+        )
+
+    p1, p2 = pipelines()
+    merged = p1 + p2
+    assert (merged.policy.max_query_size, merged.policy.max_output_size) == (100, 1000)
+    p1, p2 = pipelines()
+    merged = p2 + p1
+    assert (merged.policy.max_query_size, merged.policy.max_output_size) == (100, 1000)
+
+
+def test_processing_pipeline_add_equal_limits_unchanged() -> None:
+    from sigma.processing.pipeline import ProcessingPipeline
+
+    policy = SigmaPolicy(max_query_size=100, max_output_size=None)
+    merged = ProcessingPipeline(policy=policy) + ProcessingPipeline(
+        policy=SigmaPolicy(max_query_size=100, max_output_size=None)
+    )
+    assert merged.policy == policy
+
+
+def test_processing_pipeline_add_one_policy_none_keeps_limits() -> None:
+    from sigma.processing.pipeline import ProcessingPipeline
+
+    policy = SigmaPolicy(max_query_size=100, max_output_size=200)
+    assert (ProcessingPipeline(policy=policy) + ProcessingPipeline()).policy is policy
+    assert (ProcessingPipeline() + ProcessingPipeline(policy=policy)).policy is policy
+
+
+def test_processing_pipeline_add_does_not_modify_operand_policies() -> None:
+    from sigma.processing.pipeline import ProcessingPipeline
+
+    pol1 = SigmaPolicy(max_query_size=100)
+    pol2 = SigmaPolicy(max_query_size=500)
+    _ = ProcessingPipeline(policy=pol1) + ProcessingPipeline(policy=pol2)
+    assert pol1.max_query_size == 100
+    assert pol2.max_query_size == 500
+
+
+def test_processing_pipeline_add_stricter_limit_with_vars_allowed_paths() -> None:
+    from sigma.processing.pipeline import ProcessingPipeline
+
+    p1 = ProcessingPipeline(policy=SigmaPolicy(max_query_size=100, vars_allowed_paths=("/a",)))
+    p2 = ProcessingPipeline(policy=SigmaPolicy(max_query_size=None, vars_allowed_paths=("/b",)))
+    merged = p1 + p2
+    assert merged.policy.max_query_size == 100
+    assert set(merged.policy.vars_allowed_paths) == {"/a", "/b"}
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"allow_template_vars": True},
+        {"allow_external_sources": True},
+        {"regex_engine": PythonRegexEngine()},
+    ],
+)
+def test_processing_pipeline_add_other_policy_differences_still_raise_with_limits(
+    kwargs: dict,
+) -> None:
+    from sigma.processing.pipeline import ProcessingPipeline
+
+    p1 = ProcessingPipeline(policy=SigmaPolicy(max_query_size=100, **kwargs))
+    p2 = ProcessingPipeline(policy=SigmaPolicy(max_query_size=500))
+    with pytest.raises(SigmaPolicyError):
+        _ = p1 + p2
+    p1 = ProcessingPipeline(policy=SigmaPolicy(max_query_size=100, **kwargs))
+    p2 = ProcessingPipeline(policy=SigmaPolicy(max_query_size=500))
+    with pytest.raises(SigmaPolicyError):
+        _ = p2 + p1
+
+
+def _limit_collection():
+    from sigma.collection import SigmaCollection
+
+    return SigmaCollection.from_yaml("""
+title: Test Title
+status: test
+logsource:
+    category: test
+detection:
+    sel:
+        fieldA: value
+    condition: sel
+""")
+
+
+def _query_postprocessing_pipeline(policy: SigmaPolicy | None):
+    from sigma.processing.pipeline import ProcessingPipeline
+
+    return ProcessingPipeline.from_yaml(
+        "postprocessing:\n  - type: simple_template\n    template: '{query}{query}'\n",
+        policy=policy,
+    )
+
+
+def _convert(pipeline):
+    from sigma.backends.test import TextQueryTestBackend
+
+    return TextQueryTestBackend(pipeline).convert(_limit_collection())
+
+
+@pytest.mark.parametrize("smaller_first", [True, False])
+def test_merged_pipeline_enforces_smaller_max_query_size(smaller_first: bool) -> None:
+    from sigma.exceptions import SigmaTransformationError
+
+    # Query 'mappedA="value"' has 15 characters, doubled 30.
+    def pipelines():
+        return (
+            _query_postprocessing_pipeline(SigmaPolicy(max_query_size=20)),
+            _query_postprocessing_pipeline(SigmaPolicy(max_query_size=None)),
+        )
+
+    strict, lax = pipelines()
+    merged = strict + lax if smaller_first else lax + strict
+    with pytest.raises(SigmaTransformationError, match="size limit"):
+        _convert(merged)
+
+
+@pytest.mark.parametrize("smaller_first", [True, False])
+def test_merged_pipeline_enforces_smaller_max_output_size(smaller_first: bool) -> None:
+    from sigma.exceptions import SigmaTransformationError
+    from sigma.processing.pipeline import ProcessingPipeline
+
+    def pipeline(limit):
+        return ProcessingPipeline.from_yaml(
+            "finalizers:\n  - type: concat\n    prefix: '" + "x" * 50 + "'\n",
+            policy=SigmaPolicy(max_output_size=limit),
+        )
+
+    strict, lax = pipeline(20), pipeline(1000)
+    merged = strict + lax if smaller_first else lax + strict
+    with pytest.raises(SigmaTransformationError, match="size limit"):
+        _convert(merged)

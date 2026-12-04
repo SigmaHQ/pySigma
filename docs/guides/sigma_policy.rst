@@ -57,6 +57,38 @@ Settings
    Enables transformations that load data from local files, HTTP endpoints, or command output.
    These transformations are disabled by default.
 
+``max_query_size``
+   Maximum length in characters of a query that results from a query postprocessing item.
+   The size is checked after each postprocessing item, including nested items, ``template`` and
+   ``simple_template`` items. The output of ``replace`` items and the formatted fields of
+   ``simple_template`` items are checked while they are built. Defaults to 10,000,000. ``None``
+   disables the limit.
+
+``max_output_size``
+   Maximum length in characters of the output that results from a finalizer. The size is checked
+   after each finalizer, including nested finalizers and ``template`` finalizers. The ``concat``
+   finalizer checks the resulting size before it concatenates. Defaults to 100,000,000. ``None``
+   disables the limit.
+
+   If two pipelines with different policies are added, the stricter limit wins: the smaller
+   value is used for ``max_query_size`` and ``max_output_size`` independently, ``None`` (no
+   limit) counts as infinity, so ``None`` and 500 result in 500. Policy differences in other
+   settings are handled as before.
+
+The ``indent`` of the ``json`` finalizer must be an integer between 0 and 16 or a string of at
+most 16 characters. The width and precision of format specifications in simple templates and
+query expressions (e.g. ``{id:>1000}``) is limited to 1000.
+
+.. note::
+
+   The output size limits check the *result* of postprocessing items and finalizers. Where an
+   item can build its result incrementally (``replace``, ``simple_template``) the limit is
+   enforced while the result is built, otherwise after the result exists. In particular, the
+   limits do **not** restrict the memory and CPU time that a Jinja ``template`` or finalizer
+   uses while it is rendered (e.g. ``{{ 'x' * 1000000000 }}`` is only rejected after the string
+   was allocated), and they are no time limit. Do not run templates from untrusted pipelines
+   without additional resource limits of the process.
+
 Effective Policy Resolution
 ---------------------------
 

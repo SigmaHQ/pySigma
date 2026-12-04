@@ -5,6 +5,7 @@ from typing import Any, Iterable, Self
 
 from sigma.collection import SigmaCollection
 from sigma.correlations import SigmaCorrelationRule, SigmaExtendedCorrelationCondition
+from sigma.exceptions import SigmaConfigurationError
 from sigma.matching.compiler import MatchCompiler
 from sigma.matching.correlation_matcher import (
     SigmaCorrelationRuleMatcher,
@@ -14,10 +15,21 @@ from sigma.matching.correlation_matcher import (
 from sigma.matching.event import Event, EventLogSource
 from sigma.matching.match import SigmaMatch, SigmaMatchError
 from sigma.matching.rule_matcher import SigmaRuleMatcher
+from sigma.matching.state import CorrelationStateStatistics
 from sigma.policy import SigmaPolicy
 from sigma.processing.pipeline import ProcessingPipeline
 from sigma.rule.logsource import SigmaLogSource
 from sigma.rule.rule import SigmaRule
+
+
+def _check_limit(name: str, value: Any) -> None:
+    """Check that a limit is a positive integer or None (no limit)."""
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise SigmaConfigurationError(
+            f"{name} must be a positive integer or None (no limit), not {value!r}"
+        )
 
 
 class SigmaMatcher:
@@ -33,9 +45,10 @@ class SigmaMatcher:
         pipeline: ProcessingPipeline | None = None,
         max_workers: int | None = None,
         max_events_per_match: int | None = 100,
-        max_correlation_state: int | None = None,
+        max_correlation_state: int | None = 10_000,
         policy: SigmaPolicy | None = None,
         collect_errors: bool = False,
+        max_correlation_groups: int | None = 100_000,
     ) -> None:
         """
         Args:
@@ -44,6 +57,8 @@ class SigmaMatcher:
             max_workers: currently unused.
             max_events_per_match: maximum number of events stored in a correlation match.
             max_correlation_state: maximum number of entries in the correlation state per group.
+            max_correlation_groups: maximum number of groups (distinct group-by values) kept per
+                correlation rule.
             policy: Sigma policy with the regular expression engine (default: pipeline policy or
                 the global default policy).
             collect_errors: isolate errors per rule instead of raising them: rules that can't
@@ -51,6 +66,8 @@ class SigmaMatcher:
                 don't prevent the evaluation of the other rules. The errors are collected in
                 :attr:`errors`.
         """
+        _check_limit("max_correlation_state", max_correlation_state)
+        _check_limit("max_correlation_groups", max_correlation_groups)
         self.collect_errors = collect_errors
         self.errors: list[SigmaMatchError] = []
         """Errors collected in ``collect_errors`` mode."""
@@ -98,11 +115,16 @@ class SigmaMatcher:
                 )
                 self._dispatch[key].append(rm)
             elif isinstance(rule, SigmaCorrelationRule):
-                cm = SigmaCorrelationRuleMatcher(
-                    rule,
-                    max_state=max_correlation_state,
-                    max_events_per_match=max_events_per_match,
-                )
+                try:
+                    cm = SigmaCorrelationRuleMatcher(
+                        rule,
+                        max_state=max_correlation_state,
+                        max_events_per_match=max_events_per_match,
+                        max_groups=max_correlation_groups,
+                    )
+                except SigmaConfigurationError as error:
+                    self._handle_compile_error(rule, error)
+                    continue
                 self._correlation_matchers.append(cm)
                 references: list[str] = []
                 if rule.rules:
@@ -125,6 +147,18 @@ class SigmaMatcher:
         if id(rule) not in self._failed_rules:
             self._failed_rules.add(id(rule))
             self.errors.append(SigmaMatchError(rule=rule, error=error, phase="match"))
+
+    @property
+    def correlation_state_statistics(self) -> CorrelationStateStatistics:
+        """
+        Size of the correlation state and number of entries and groups removed because of the
+        limits ``max_correlation_state`` and ``max_correlation_groups``, summed over all
+        correlation rules.
+        """
+        total = CorrelationStateStatistics()
+        for cm in self._correlation_matchers:
+            total = total + cm._state.statistics
+        return total
 
     @property
     def rule_matchers(self) -> list[SigmaRuleMatcher]:

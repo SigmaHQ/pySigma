@@ -33,6 +33,10 @@ SigmaMatcher
    :undoc-members:
    :show-inheritance:
 
+.. autoclass:: sigma.matching.CorrelationStateStatistics
+   :members:
+   :undoc-members:
+
 SigmaMatch
 ----------
 

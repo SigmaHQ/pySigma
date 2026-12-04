@@ -17,9 +17,10 @@ from sigma.correlations import (
     SigmaExtendedCorrelationCondition,
     SigmaRuleReference,
 )
+from sigma.exceptions import SigmaConfigurationError
 from sigma.matching.event import Event
 from sigma.matching.match import SigmaMatch
-from sigma.matching.state import SlidingWindowState
+from sigma.matching.state import SlidingWindowState, normalize_timestamp
 
 
 def reference_key(reference: str) -> str:
@@ -47,6 +48,39 @@ def _fired_rules(matches: list[SigmaMatch]) -> set[str]:
     return {key for m in matches for key in rule_keys(m.rule)}
 
 
+def required_state_entries(rule: SigmaCorrelationRule) -> int:
+    """
+    Number of entries per group that the state must be able to hold so that the condition of a
+    correlation rule is evaluated correctly.
+
+    The state keeps at most ``max_state`` entries per group, so counts are capped. A condition
+    like ``gte: 5`` can only fire if at least 5 entries can be kept, and ``lte: 5`` or ``eq: 5``
+    can only be told apart from higher counts if at least 6 entries can be kept. Temporal rules
+    need one entry for each referenced rule. The result of value aggregations (sum, average etc.)
+    is not bound to a number of entries, they are evaluated on the entries that were kept and
+    return ``0`` here, like temporal rules with extended conditions.
+    """
+    condition = rule.condition
+    if rule.type in (SigmaCorrelationType.EVENT_COUNT, SigmaCorrelationType.VALUE_COUNT):
+        if not isinstance(condition, SigmaCorrelationCondition):
+            return 0
+        if condition.op in (
+            SigmaCorrelationConditionOperator.GTE,
+            SigmaCorrelationConditionOperator.LT,
+        ):
+            return int(condition.count)
+        return int(condition.count) + 1
+    if rule.type in (SigmaCorrelationType.TEMPORAL, SigmaCorrelationType.TEMPORAL_ORDERED):
+        if rule.rules:
+            return len({reference_key(ref.reference) for ref in rule.rules})
+    return 0
+
+
+def _match_timestamp(match: SigmaMatch) -> Any:
+    """Timestamp of a match for ordering, naive timestamps are treated as UTC."""
+    return normalize_timestamp(match.timestamp)
+
+
 class SigmaCorrelationRuleMatcher:
     """Evaluates a SigmaCorrelationRule by tracking matches from referenced base rules."""
 
@@ -57,6 +91,14 @@ class SigmaCorrelationRuleMatcher:
         max_events_per_match: int | None = 100,
         max_groups: int | None = None,
     ) -> None:
+        required = required_state_entries(rule)
+        if max_state is not None and required > max_state:
+            raise SigmaConfigurationError(
+                f"Correlation rule '{rule.name or rule.title}' (id {rule.id}) needs a state of at "
+                f"least {required} entries per group to evaluate its condition, but the limit "
+                f"max_correlation_state is {max_state}. The rule would never fire or return wrong "
+                "results. Increase the limit or use None to disable it."
+            )
         self.rule = rule
         self.max_events_per_match = max_events_per_match
         self._state = SlidingWindowState(
@@ -76,8 +118,7 @@ class SigmaCorrelationRuleMatcher:
     def receive_match(self, match: SigmaMatch, source_rule_name: str) -> list[SigmaMatch]:
         """Process an incoming match from a base rule and return correlation matches if any."""
         group_key = self._extract_group_key(match)
-        if not self._state.add(group_key, match):
-            return []
+        self._state.add(group_key, match)
 
         window_matches = self._state.get_window(group_key, match.timestamp)
         result = self._evaluate(window_matches, group_key, match.timestamp)
@@ -315,10 +356,10 @@ class SigmaCorrelationRuleMatcher:
         """All referenced rules must fire in order within the time window."""
         if isinstance(self.rule.condition, SigmaExtendedCorrelationCondition):
             rule_first_fire: dict[str, Any] = {}
-            for m in sorted(matches, key=lambda x: x.timestamp):
+            for m in sorted(matches, key=_match_timestamp):
                 for key in rule_keys(m.rule):
                     if key not in rule_first_fire:
-                        rule_first_fire[key] = m.timestamp
+                        rule_first_fire[key] = _match_timestamp(m)
             ok, _ = self._eval_ordered_extended_expr(self.rule.condition.parsed, rule_first_fire)
             if ok:
                 return [
@@ -335,7 +376,7 @@ class SigmaCorrelationRuleMatcher:
         expected_order = [reference_key(ref.reference) for ref in self.rule.rules]
         # Find first occurrence of each in order
         seen_idx = 0
-        for m in sorted(matches, key=lambda x: x.timestamp):
+        for m in sorted(matches, key=_match_timestamp):
             if expected_order[seen_idx] in rule_keys(m.rule):
                 seen_idx += 1
                 if seen_idx >= len(expected_order):

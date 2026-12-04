@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import warnings
-from bisect import bisect_left, bisect_right, insort
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from itertools import islice
 from typing import Any
@@ -14,16 +15,45 @@ def _timestamp(entry: tuple[datetime, SigmaMatch]) -> datetime:
     return entry[0]
 
 
+def normalize_timestamp(timestamp: datetime) -> datetime:
+    """Timestamps without time zone are treated as UTC, so they can be compared with others."""
+    if timestamp.tzinfo is None:
+        return timestamp.replace(tzinfo=timezone.utc)
+    return timestamp
+
+
+@dataclass(frozen=True)
+class CorrelationStateStatistics:
+    """Size of a correlation state and number of entries and groups removed because of limits."""
+
+    groups: int = 0
+    """Current number of groups."""
+    entries: int = 0
+    """Current number of entries in all groups."""
+    evicted_entries: int = 0
+    """Entries removed because a group exceeded ``max_correlation_state``."""
+    evicted_groups: int = 0
+    """Groups removed because the number of groups exceeded ``max_correlation_groups``."""
+    evicted_live_groups: int = 0
+    """Removed groups that still had entries within the time window (possibly lost detections)."""
+
+    def __add__(self, other: CorrelationStateStatistics) -> CorrelationStateStatistics:
+        return CorrelationStateStatistics(
+            self.groups + other.groups,
+            self.entries + other.entries,
+            self.evicted_entries + other.evicted_entries,
+            self.evicted_groups + other.evicted_groups,
+            self.evicted_live_groups + other.evicted_live_groups,
+        )
+
+
 class _Group:
     """Entries of a correlation group ordered by timestamp."""
 
-    __slots__ = ("entries", "rejected", "consecutive_rejected")
+    __slots__ = ("entries",)
 
     def __init__(self) -> None:
         self.entries: list[tuple[datetime, SigmaMatch]] = []
-        self.rejected = 0
-        """Number of matches of the group that were rejected as outliers."""
-        self.consecutive_rejected = 0
 
 
 class SlidingWindowState:
@@ -35,14 +65,13 @@ class SlidingWindowState:
     one group never remove entries of another group, except by the ``max_groups`` limit.
 
     The number of entries per group is limited by ``max_entries``. Before a match is added, the
-    entries before its time window are removed, so advancing time always frees space. If the group
-    is still full and the match is more than the time window after the newest entry of the group,
-    it is rejected as an outlier (counted in :attr:`dropped_entries` and per group), so a burst of
-    future timestamps can't push out the entries of the current window. After
-    ``max_consecutive_rejections`` consecutive rejections in a group, the next such match is
-    accepted as advanced time. Otherwise, if the group exceeds the limit, the entry farthest
-    outside of the window of the new match is removed (counted in :attr:`evicted_entries`);
-    entries within the window are only removed if no entry is outside of it.
+    entries before its time window are removed, so advancing time always frees space and every
+    match is evaluated, also after a pause longer than the time window. If the group still
+    exceeds the limit after adding the match, an entry other than the new one is removed (counted
+    in :attr:`evicted_entries`): the entry farthest after the end of the time window of the new
+    match, or else the oldest entry. This keeps the entries that are relevant for the current
+    match. A match with a timestamp far in the future removes the entries before its window like
+    in an unlimited state, the limits don't change that.
 
     The number of groups is limited by ``max_groups``. If a new group exceeds the limit, the least
     recently updated of the first ``expired_group_scan`` groups whose entries are all before the
@@ -55,7 +84,6 @@ class SlidingWindowState:
     """
 
     expired_group_scan = 8
-    max_consecutive_rejections = 3
 
     def __init__(
         self,
@@ -72,17 +100,22 @@ class SlidingWindowState:
         """Number of removed groups that still had entries within the time window."""
         self.evicted_entries = 0
         """Number of entries removed because the entries of a group exceeded ``max_entries``."""
-        self.dropped_entries = 0
-        """Number of matches not added because their timestamp was an outlier of a full group."""
         self._warned_entries = False
         # group_key -> group, ordered by last update
         self._state: OrderedDict[tuple[Any, ...], _Group] = OrderedDict()
 
-    @staticmethod
-    def _normalize(timestamp: datetime) -> datetime:
-        if timestamp.tzinfo is None:
-            return timestamp.replace(tzinfo=timezone.utc)
-        return timestamp
+    _normalize = staticmethod(normalize_timestamp)
+
+    @property
+    def statistics(self) -> CorrelationStateStatistics:
+        """Current size of the state and the numbers of removed entries and groups."""
+        return CorrelationStateStatistics(
+            groups=len(self._state),
+            entries=sum(len(group.entries) for group in self._state.values()),
+            evicted_entries=self.evicted_entries,
+            evicted_groups=self.evicted_groups,
+            evicted_live_groups=self.evicted_live_groups,
+        )
 
     def _window_start(self, now: datetime) -> datetime:
         try:
@@ -101,15 +134,13 @@ class SlidingWindowState:
             self._warned_entries = True
             warnings.warn(
                 f"Correlation state exceeded {self.max_entries} entries per group, entries are "
-                "removed or dropped.",
+                "removed.",
                 RuntimeWarning,
-                stacklevel=4,
+                stacklevel=5,
             )
 
-    def add(self, group_key: tuple[Any, ...], match: SigmaMatch) -> bool:
-        """
-        Add a match to the state for the given group key. Returns False if the match was dropped.
-        """
+    def add(self, group_key: tuple[Any, ...], match: SigmaMatch) -> None:
+        """Add a match to the state for the given group key."""
         now = self._normalize(match.timestamp)
         group = self._state.get(group_key)
         if group is None:
@@ -118,39 +149,23 @@ class SlidingWindowState:
         else:
             self._state.move_to_end(group_key)
         entries = group.entries
-        if (
-            self.max_entries is not None
-            and len(entries) >= self.max_entries
-            and now > self._window_end(entries[-1][0])
-            and group.consecutive_rejected < self.max_consecutive_rejections
-        ):
-            # Entries before the window of an outlier are not removed, all entries are earlier.
-            group.consecutive_rejected += 1
-            group.rejected += 1
-            self.dropped_entries += 1
-            self._warn_entries()
-            return False
-        group.consecutive_rejected = 0
+        # Expire first: entries before the window of the new match are not part of any window of
+        # it or later matches, so they must never count against the limit.
         expired = bisect_left(entries, self._window_start(now), key=_timestamp)
         if expired:
             del entries[:expired]
-        insort(entries, (now, match), key=_timestamp)
+        index = bisect_right(entries, now, key=_timestamp)
+        entries.insert(index, (now, match))
         if self.max_entries is not None and len(entries) > self.max_entries:
-            start = self._window_start(now)
-            end = self._window_end(now)
-            before = timedelta(0)
-            if entries[0][0] < start:
-                before = start - entries[0][0]
-            after = timedelta(0)
-            if entries[-1][0] > end:
-                after = entries[-1][0] - end
-            if after > before:
-                del entries[-1]
+            # All remaining entries are not before the window, so only entries after it are
+            # preferred for removal. The new entry is never removed.
+            last = -1 if index != len(entries) - 1 else -2
+            if entries[last][0] > self._window_end(now):
+                del entries[last]
             else:
-                del entries[0]
+                del entries[0 if index != 0 else 1]
             self.evicted_entries += 1
             self._warn_entries()
-        return True
 
     def _add_group(self, group_key: tuple[Any, ...], now: datetime) -> None:
         """Make room for a new group if the number of groups reached ``max_groups``."""
@@ -171,7 +186,7 @@ class SlidingWindowState:
                     f"Correlation state exceeded {self.max_groups} groups, {count} groups with "
                     "entries in the time window were removed.",
                     RuntimeWarning,
-                    stacklevel=4,
+                    stacklevel=5,
                 )
         del self._state[victim]
         self.evicted_groups += 1

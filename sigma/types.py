@@ -1186,6 +1186,7 @@ class SigmaFieldReference(NoPlainConversionMixin, SigmaType):
     field: str
     starts_with: bool = False
     ends_with: bool = False
+    cased: bool = False
 
 
 @dataclass

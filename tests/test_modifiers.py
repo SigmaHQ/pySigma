@@ -712,6 +712,13 @@ def test_fieldref(dummy_detection_item):
     ) == SigmaFieldReference("field")
 
 
+def test_fieldref_cased(dummy_detection_item):
+    val = SigmaCaseSensitiveModifier(dummy_detection_item, []).modify(SigmaString("field"))
+    assert SigmaFieldReferenceModifier(dummy_detection_item, []).modify(val) == SigmaFieldReference(
+        "field", cased=True
+    )
+
+
 def test_fieldref_contains(dummy_detection_item):
     fieldref = SigmaFieldReferenceModifier(dummy_detection_item, []).modify(SigmaString("field"))
     assert (

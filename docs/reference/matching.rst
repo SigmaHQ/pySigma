@@ -41,6 +41,11 @@ SigmaMatch
    :undoc-members:
    :show-inheritance:
 
+.. autoclass:: sigma.matching.SigmaMatchError
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 SigmaRuleMatcher
 ----------------
 

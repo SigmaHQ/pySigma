@@ -353,8 +353,10 @@ class SigmaPlugin:
             return compatible_version is not None
 
     def is_installed(self) -> bool:
+        # pip is started with -P (here and below) so that modules in the current working
+        # directory, such as a pip.py, are not imported instead of the installed pip.
         try:
-            subprocess.check_call([sys.executable, "-m", "pip", "-qqq", "show", self.package])
+            subprocess.check_call([sys.executable, "-P", "-m", "pip", "-qqq", "show", self.package])
             return True
         except Exception:
             return False
@@ -380,6 +382,7 @@ class SigmaPlugin:
             subprocess.check_call(
                 [
                     sys.executable,
+                    "-P",
                     "-m",
                     "pip",
                     "-q",
@@ -392,6 +395,7 @@ class SigmaPlugin:
             subprocess.check_call(
                 [
                     sys.executable,
+                    "-P",
                     "-m",
                     "pip",
                     "-q",
@@ -408,6 +412,7 @@ class SigmaPlugin:
             subprocess.check_call(
                 [
                     sys.executable,
+                    "-P",
                     "-m",
                     "pip",
                     "-q",
@@ -421,6 +426,7 @@ class SigmaPlugin:
             subprocess.check_call(
                 [
                     sys.executable,
+                    "-P",
                     "-m",
                     "pip",
                     "-q",
@@ -434,7 +440,9 @@ class SigmaPlugin:
 
     def uninstall(self) -> None:
         """Uninstall plugin with pip."""
-        subprocess.check_call([sys.executable, "-m", "pip", "-q", "uninstall", "-y", self.package])
+        subprocess.check_call(
+            [sys.executable, "-P", "-m", "pip", "-q", "uninstall", "-y", self.package]
+        )
 
     @staticmethod
     def _get_pypi_json(package: str, version: str | None = None) -> Any:

@@ -40,6 +40,14 @@ class SigmaYAMLLoader(yaml.CSafeLoader):
 # the structure as a tree, so a chain of aliases ("billion laughs") expands exponentially.
 MAX_ALIAS_EXPANSION = 10000
 
+# Strings weigh one node plus one node per this many characters, so that repeating a long anchored
+# string through many aliases counts against MAX_ALIAS_EXPANSION.
+ALIAS_EXPANSION_CHARS_PER_NODE = 100
+
+# Containers that the YAML safe loaders produce: mappings, sequences, !!pairs/!!omap (lists of
+# tuples) and !!set.
+_YAML_CONTAINER_TYPES = (dict, list, tuple, set, frozenset)
+
 
 METADATA_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1F\x7F-\x9F\u2028\u2029]")
 
@@ -70,48 +78,65 @@ def check_alias_expansion(
 ) -> int:
     """
     Raise error_class if the parsed YAML structure obj contains reference cycles or if expanding
-    shared (aliased) lists and mappings into a tree adds more than max_expansion nodes
-    (default: MAX_ALIAS_EXPANSION). Structures without shared references always pass. Runs in
-    time linear in the number of distinct containers.
+    shared (aliased) containers (mappings, lists, tuples and sets) and strings into a tree adds
+    more than max_expansion nodes (default: MAX_ALIAS_EXPANSION). A string weighs one node plus
+    one node per ALIAS_EXPANSION_CHARS_PER_NODE characters. Structures without shared references
+    always pass. Runs in time linear in the size of the parsed structure.
 
     Returns the number of nodes of obj expanded as a tree.
     """
     if max_expansion is None:
         max_expansion = MAX_ALIAS_EXPANSION
     expanded: dict[int, int] = {}  # id of container -> size of its expansion as a tree
-    unique = 0  # size of the structure counting every distinct container only once
+    unique = 0  # size of the structure counting every distinct container and string only once
+    seen_strings: set[int] = set()  # ids of strings counted in unique with their full weight
     on_stack: set[int] = set()
     stack: list[tuple[Any, bool]] = [(obj, False)]
     while stack:
         node, children_done = stack.pop()
-        if not isinstance(node, (dict, list)):
+        if not isinstance(node, _YAML_CONTAINER_TYPES):
+            continue
+        node_id = id(node)
+        if not children_done and node_id in expanded:
             continue
         children = list(node.values()) if isinstance(node, dict) else node
-        node_id = id(node)
         if children_done:
             size = 1
+            unique += 1
             for child in children:
-                size += expanded[id(child)] if isinstance(child, (dict, list)) else 1
+                if isinstance(child, _YAML_CONTAINER_TYPES):
+                    size += expanded[id(child)]
+                    continue
+                size += 1
+                unique += 1
+                if isinstance(child, (str, bytes)):
+                    weight = len(child) // ALIAS_EXPANSION_CHARS_PER_NODE
+                    size += weight
+                    if weight and id(child) not in seen_strings:
+                        seen_strings.add(id(child))
+                        unique += weight
             expanded[node_id] = size
             on_stack.discard(node_id)
-            unique += 1 + sum(1 for child in children if not isinstance(child, (dict, list)))
             if size - unique > max_expansion:
                 raise error_class(
                     "YAML aliases expand to too many nodes (possible 'billion laughs' attack)",
                     source=source,
                 )
-        elif node_id not in expanded:
+        else:
             if node_id in on_stack:
                 raise error_class("Recursive YAML structure is not supported", source=source)
             on_stack.add(node_id)
             stack.append((node, True))
+            pushed: set[int] = set()
             for child in children:
-                if isinstance(child, (dict, list)):
-                    if id(child) in on_stack:
+                if isinstance(child, _YAML_CONTAINER_TYPES):
+                    child_id = id(child)
+                    if child_id in on_stack:
                         raise error_class(
                             "Recursive YAML structure is not supported", source=source
                         )
-                    if id(child) not in expanded:
+                    if child_id not in expanded and child_id not in pushed:
+                        pushed.add(child_id)
                         stack.append((child, False))
     return expanded.get(id(obj), 1)
 
@@ -193,6 +218,28 @@ class SigmaRuleBase:
         ]
 
         self.custom_attributes = sanitize_metadata_value(self.custom_attributes)
+
+    @classmethod
+    def alias_expansion_error(
+        cls: type[Self],
+        rule: Any,
+        collect_errors: bool = False,
+        source: SigmaRuleLocation | None = None,
+        error_class: type[SigmaError] = sigma_exceptions.SigmaError,
+    ) -> SigmaError | None:
+        """
+        Check the whole parsed document with :func:`check_alias_expansion` before any part of it
+        is walked. Raise the error if collect_errors is False, else return it. The from_dict
+        methods return an object that only carries this error, because parsing the rest of the
+        document would expand the aliases.
+        """
+        try:
+            check_alias_expansion(rule, error_class, source)
+        except sigma_exceptions.SigmaError as e:
+            if not collect_errors:
+                raise
+            return e
+        return None
 
     @classmethod
     def from_dict_common_params(

@@ -27,6 +27,16 @@ class Event:
     data: dict[str, Any]
     raw: str | None = None
     _raw_cache: str | None = field(init=False, default=None, repr=False, compare=False)
+    _flat_cache: bool | None = field(init=False, default=None, repr=False, compare=False)
+
+    def is_flat(self) -> bool:
+        """Return if the event data contains no nested objects and lists.
+
+        The result is cached, the event data shouldn't be changed after the event was matched.
+        """
+        if self._flat_cache is None:
+            self._flat_cache = not any(type(value) in (dict, list) for value in self.data.values())
+        return self._flat_cache
 
     def get_raw(self) -> str:
         """Return raw log representation, falling back to JSON-serialized data."""

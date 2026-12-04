@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 from statistics import median
 from typing import Any
+from uuid import UUID
 
 from sigma.correlations import (
     CorrelationConditionAND,
@@ -19,6 +20,31 @@ from sigma.correlations import (
 from sigma.matching.event import Event
 from sigma.matching.match import SigmaMatch
 from sigma.matching.state import SlidingWindowState
+
+
+def reference_key(reference: str) -> str:
+    """Normalized key of a rule reference: rule ids in canonical form, names unchanged."""
+    try:
+        return str(UUID(reference))
+    except ValueError:
+        return reference
+
+
+def rule_keys(rule: Any) -> set[str]:
+    """Keys under which a rule can be referenced by correlation rules: its name and its id."""
+    keys: set[str] = set()
+    name = getattr(rule, "name", None)
+    if name:
+        keys.add(name)
+    rule_id = getattr(rule, "id", None)
+    if rule_id is not None:
+        keys.add(str(rule_id))
+    return keys
+
+
+def _fired_rules(matches: list[SigmaMatch]) -> set[str]:
+    """Keys (names and ids) of the rules of the matches."""
+    return {key for m in matches for key in rule_keys(m.rule)}
 
 
 class SigmaCorrelationRuleMatcher:
@@ -38,14 +64,14 @@ class SigmaCorrelationRuleMatcher:
             max_entries=max_state,
             max_groups=max_groups,
         )
-        # Track which base rule names are relevant
+        # Track which base rules are relevant (referenced by name or id)
         self._rule_names: set[str] = set()
         if rule.rules:
             for ref in rule.rules:
-                self._rule_names.add(ref.reference)
+                self._rule_names.add(reference_key(ref.reference))
         elif isinstance(rule.condition, SigmaExtendedCorrelationCondition):
             for name in rule.condition.get_referenced_rules():
-                self._rule_names.add(name)
+                self._rule_names.add(reference_key(name))
 
     def receive_match(self, match: SigmaMatch, source_rule_name: str) -> list[SigmaMatch]:
         """Process an incoming match from a base rule and return correlation matches if any."""
@@ -205,7 +231,7 @@ class SigmaCorrelationRuleMatcher:
     ) -> bool:
         """Recursively evaluate a boolean extended correlation condition expression."""
         if isinstance(node, SigmaRuleReference):
-            return node.reference in fired_rules
+            return reference_key(node.reference) in fired_rules
         elif isinstance(node, CorrelationConditionAND):
             return all(self._eval_extended_expr(arg, fired_rules) for arg in node.args)
         elif isinstance(node, CorrelationConditionOR):
@@ -226,7 +252,7 @@ class SigmaCorrelationRuleMatcher:
         For AND, each successive operand's first-fire timestamp must be >= previous operand's.
         """
         if isinstance(node, SigmaRuleReference):
-            ts = rule_first_fire.get(node.reference)
+            ts = rule_first_fire.get(reference_key(node.reference))
             return ts is not None, ts
         elif isinstance(node, CorrelationConditionAND):
             last_ts: Any = None
@@ -258,9 +284,7 @@ class SigmaCorrelationRuleMatcher:
     ) -> list[SigmaMatch]:
         """All referenced rules must fire within the time window."""
         if isinstance(self.rule.condition, SigmaExtendedCorrelationCondition):
-            fired_rules: set[str] = {
-                name for m in matches if (name := getattr(m.rule, "name", None))
-            }
+            fired_rules = _fired_rules(matches)
             if self._eval_extended_expr(self.rule.condition.parsed, fired_rules):
                 return [
                     SigmaMatch(
@@ -271,11 +295,7 @@ class SigmaCorrelationRuleMatcher:
                     )
                 ]
             return []
-        matched_rules: set[str] = set()
-        for m in matches:
-            if hasattr(m.rule, "name") and m.rule.name:
-                matched_rules.add(m.rule.name)
-        if self._rule_names and self._rule_names.issubset(matched_rules):
+        if self._rule_names and self._rule_names.issubset(_fired_rules(matches)):
             return [
                 SigmaMatch(
                     rule=self.rule,
@@ -296,9 +316,9 @@ class SigmaCorrelationRuleMatcher:
         if isinstance(self.rule.condition, SigmaExtendedCorrelationCondition):
             rule_first_fire: dict[str, Any] = {}
             for m in sorted(matches, key=lambda x: x.timestamp):
-                name = getattr(m.rule, "name", None)
-                if name and name not in rule_first_fire:
-                    rule_first_fire[name] = m.timestamp
+                for key in rule_keys(m.rule):
+                    if key not in rule_first_fire:
+                        rule_first_fire[key] = m.timestamp
             ok, _ = self._eval_ordered_extended_expr(self.rule.condition.parsed, rule_first_fire)
             if ok:
                 return [
@@ -312,11 +332,11 @@ class SigmaCorrelationRuleMatcher:
             return []
         if not self.rule.rules:
             return []
-        expected_order = [ref.reference for ref in self.rule.rules]
+        expected_order = [reference_key(ref.reference) for ref in self.rule.rules]
         # Find first occurrence of each in order
         seen_idx = 0
         for m in sorted(matches, key=lambda x: x.timestamp):
-            if hasattr(m.rule, "name") and m.rule.name == expected_order[seen_idx]:
+            if expected_order[seen_idx] in rule_keys(m.rule):
                 seen_idx += 1
                 if seen_idx >= len(expected_order):
                     return [

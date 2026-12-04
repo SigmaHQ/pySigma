@@ -82,7 +82,9 @@ class ProcessingPipelineResolver:
         * file paths containing processing pipeline YAML definitions or
         * directories containing processing pipelines YAML definitions
 
-        into a consolidated processing pipeline.
+        into a consolidated processing pipeline. A specifier that matches a registered pipeline
+        identifier always resolves to that pipeline, even if a file or directory of the same name
+        exists. Use a path form like ``./name`` to refer to such a file or directory.
 
         **Important:** Pipelines are merged in order of their priority value (lowest first),
         not in the order specified by *pipeline_specs*. This ensures pipelines are applied
@@ -99,6 +101,11 @@ class ProcessingPipelineResolver:
             return PipelineInfo(pipeline=pipeline, priority=pipeline.priority, path=spec)
 
         def resolve_spec(pipelines: list[PipelineInfo], spec: str) -> list[PipelineInfo]:
+            # Registered identifiers take precedence over file system paths of the same name.
+            if spec in self.pipelines:
+                pipelines.append(resolve_path(spec))
+                return pipelines
+
             spec_path = Path(spec.rstrip("/*"))
             if spec_path.is_dir():
                 pipelines.extend([resolve_path(str(path)) for path in spec_path.glob("**/*.yml")])

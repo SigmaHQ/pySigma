@@ -563,6 +563,11 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
         source: SigmaRuleLocation | None = None,
         policy: "SigmaPolicy | None" = None,
     ) -> Self:
+        alias_error = cls.alias_expansion_error(
+            rule, collect_errors, source, sigma_exceptions.SigmaCorrelationRuleError
+        )
+        if alias_error is not None:
+            return cls(rules=[], errors=[alias_error], source=source)
         kwargs, errors = super().from_dict_common_params(
             rule, collect_errors, source, policy=policy
         )

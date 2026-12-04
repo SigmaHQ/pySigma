@@ -1311,11 +1311,6 @@ class TextQueryBackend(Backend):
     #   such, e.g. by using the rule name or uuid.
     # * A joiner string that is put between each search_multi_rule_query_expression:
     correlation_search_multi_rule_query_expression_joiner: ClassVar[str | None] = None
-    # Maximum total length of the converted queries of the rules referenced by one correlation rule.
-    # Correlation rules can reference other correlation rules, whose queries are embedded into the
-    # referencing query, so the query size can double with each nesting level.
-    correlation_max_referenced_queries_length: ClassVar[int] = 1_000_000
-
     ## Correlation query typing phase (optional)
     # Event typing expression. In some query languages the initial search query only allows basic
     # boolean expressions without the possibility to mark the matched events with a type, which is
@@ -2501,19 +2496,25 @@ class TextQueryBackend(Backend):
     def check_correlation_referenced_queries_length(self, rule: SigmaCorrelationRule) -> None:
         """
         Raise a conversion error if the converted queries of the rules referenced by the
-        correlation rule exceed correlation_max_referenced_queries_length characters in total.
+        correlation rule exceed max_correlation_query_length characters in total. The limit is
+        taken from the policy of the processing pipeline of the backend. Correlation rules can
+        reference other correlation rules, whose queries are embedded into the referencing query,
+        so the query size can double with each nesting level.
         """
+        max_length = self.last_processing_pipeline.resolve_policy().max_correlation_query_length
+        if max_length is None:
+            return
         total_length = sum(
             len(str(query))
             for rule_reference in rule.referenced_rules
             for query in rule_reference.rule.get_conversion_result()
         )
-        if total_length > self.correlation_max_referenced_queries_length:
+        if total_length > max_length:
             raise SigmaConversionError(
                 rule,
                 rule.source,
                 f"Queries of the rules referenced by the correlation rule exceed the maximum total "
-                f"length of {self.correlation_max_referenced_queries_length} characters.",
+                f"length of {max_length} characters.",
             )
 
     # Implementation of the search phase of the correlation query.

@@ -4243,6 +4243,33 @@ def test_rule_growth_limit_merged_pipelines_with_equal_policy():
         p.apply(limits_rule())
 
 
+@pytest.mark.parametrize("order", [0, 1])
+def test_rule_growth_limit_merged_pipelines_enforce_stricter_limit(order):
+    # growth to 256 values is allowed by the generous policy alone, but not by the merged one
+    generous = SigmaPolicy(max_rule_elements=1000, max_rule_string_length=None)
+    strict = SigmaPolicy(max_rule_elements=100, max_rule_string_length=1000)
+    first = limits_pipeline("  - type: set_value\n    value: x\n", policy=(generous, strict)[order])
+    second = limits_pipeline(
+        limits_repeat("  - type: map_string\n    mapping:\n      x: [x, x, x, x]\n", 4),
+        policy=(strict, generous)[order],
+    )
+    merged = first + second
+    assert merged.policy == strict
+    with pytest.raises(SigmaTransformationError, match="limit"):
+        merged.apply(limits_rule())
+
+
+def test_rule_growth_limit_merged_pipeline_with_one_policy_none():
+    first = limits_pipeline("  - type: set_value\n    value: x\n", policy=None)
+    second = limits_pipeline(
+        limits_repeat("  - type: map_string\n    mapping:\n      x: [x, x, x, x]\n", 4)
+    )
+    merged = first + second
+    assert merged.policy == LIMITS_POLICY
+    with pytest.raises(SigmaTransformationError, match="limit"):
+        merged.apply(limits_rule())
+
+
 def test_rule_growth_limit_regular_expression_pattern_counted():
     rule = limits_rule()
     item = next(limits_leaves(rule.detection.detections["sel"]))

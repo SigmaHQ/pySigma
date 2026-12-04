@@ -1,9 +1,22 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from typing import Any, ClassVar
+from dataclasses import dataclass, field, replace
 
 from sigma.exceptions import SigmaPolicyError
 from sigma.policy.regex_engine import RE2RegexEngine, RegexEngine
+
+
+def stricter_limit(a: int | None, b: int | None) -> int | None:
+    """
+    Return the stricter one of two optional limits: the smaller value, where None (limit
+    disabled) counts as infinity.
+    """
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return min(a, b)
 
 
 @dataclass
@@ -26,8 +39,23 @@ class SigmaPolicy:
     max_rule_elements: int | None = 100_000
     max_rule_string_length: int | None = 1_000_000
 
+    #: Names of the numeric limit fields. If two policies are combined, the stricter (smaller)
+    #: value of each of these fields is used, see with_stricter_limits. Add new limit fields here.
+    limit_fields: ClassVar[tuple[str, ...]] = ("max_rule_elements", "max_rule_string_length")
+
+    def with_stricter_limits(self, other: SigmaPolicy) -> SigmaPolicy:
+        """
+        Return a copy of this policy where each limit (see limit_fields) is the stricter one of
+        the limits of this and the other policy. All other settings are taken from this policy.
+        """
+        limits: dict[str, Any] = {
+            name: stricter_limit(getattr(self, name), getattr(other, name))
+            for name in self.limit_fields
+        }
+        return replace(self, **limits)
+
     def __post_init__(self) -> None:
-        for name in ("max_rule_elements", "max_rule_string_length"):
+        for name in self.limit_fields:
             value = getattr(self, name)
             if value is not None and (
                 not isinstance(value, int) or isinstance(value, bool) or value <= 0

@@ -17,7 +17,8 @@ pipeline raises a ``SigmaTransformationError``:
 * ``max_rule_string_length`` (default 1000000) limits the total number of characters of the string
   values of a rule.
 
-Setting a limit to ``None`` in the policy disables it. The limits are settings of the policy that
+Setting a limit to ``None`` in the policy disables it. If pipelines with different limits are
+added, the stricter (smaller) limit of both applies, ``None`` means no limit. The limits are settings of the policy that
 an application passes to the pipeline (``SigmaPolicy(max_rule_elements=...)``). They can't be
 changed from a pipeline YAML file. Transformations without a pipeline and the transformations of
 nested pipelines use the policy of the (enclosing) pipeline or ``sigma.policy.default_policy``.

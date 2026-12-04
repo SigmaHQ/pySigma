@@ -69,7 +69,9 @@ Settings
    grow a rule to. Defaults to 1,000,000. ``None`` disables the limit. The value must be a
    positive integer or ``None``, otherwise a ``SigmaPolicyError`` is raised. Both limits are
    absolute limits for a whole rule, see :doc:`/reference/transformations` for the details.
-   Pipelines can only be merged if their policies have the same limits.
+   If two pipelines with different policies are added, the stricter limit wins: the smaller
+   value is used for each limit independently, ``None`` (no limit) counts as infinity, so
+   ``None`` and 500 result in 500. Policy differences in other settings are handled as before.
 
 Effective Policy Resolution
 ---------------------------

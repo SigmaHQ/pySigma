@@ -330,24 +330,60 @@ The correlation matcher maintains a sliding time window and emits a new
 Three constructor parameters control memory use for correlation state:
 
 * ``max_events_per_match`` (default ``100``) — caps the number of events stored per
-  correlation match to avoid unbounded memory growth on high-cardinality rules.
+  correlation match to avoid unbounded memory growth on high-cardinality rules. It only limits
+  the output, not the state.
 * ``max_correlation_state`` (default ``10000``) — limits the number of entries retained in the
   sliding window per group key. Entries before the time window of a new match are removed
-  first. If the group is still full and the match is more than the timespan after the newest
-  entry, it is rejected as an outlier, up to three times in a row, after which the time of the
-  group is considered advanced. Otherwise the entry farthest outside of the time window of the
-  new match is removed, entries within the window only if no other entry is left. Set it to
-  ``None`` for no limit.
+  first, so the limit is only applied to entries that are still relevant and every match is
+  evaluated, also after a pause longer than the timespan. If the group still exceeds the limit,
+  the entry farthest after the end of the time window of the new match is removed, otherwise the
+  oldest entry. The new entry is always kept. Set it to ``None`` for no limit.
 * ``max_correlation_groups`` (default ``100000``) — limits the number of group keys retained per
   correlation rule. When a new group exceeds the limit, a least recently updated group whose
   entries are all outside of the time window is removed, or, if there is none, the least recently
   updated group. Set it to ``None`` for no limit.
 
-The correlation state counts removals caused by these limits in ``evicted_entries``,
-``dropped_entries``, ``evicted_groups`` and ``evicted_live_groups`` (groups removed although they
-had entries within the time window). A ``RuntimeWarning`` is emitted when the entry limit is first
-reached and when groups with entries in the time window are removed.
+Both limits must be positive integers or ``None``, otherwise the constructor raises a
+:class:`~sigma.exceptions.SigmaConfigurationError`.
+
+A limit can make a rule unusable: ``gte: 1500`` can never fire if only 1000 entries are kept per
+group, and a condition like ``lte: 1500`` or ``eq: 1500`` can't be told apart from higher counts.
+The constructor therefore rejects correlation rules with ``event_count`` and ``value_count``
+conditions that need more entries than ``max_correlation_state`` (``gte: N`` and ``lt: N`` need
+``N`` entries, ``gt``, ``lte``, ``eq`` and ``neq`` need ``N + 1``) and ``temporal`` and
+``temporal_ordered`` rules that reference more rules than entries can be kept. With
+``collect_errors=True`` the rule is skipped and the error is collected. Increase the limit or set
+it to ``None`` for such rules. Value aggregations (``value_sum``, ``value_avg``,
+``value_median``, ``value_percentile``) and extended temporal conditions are not bound to a
+number of entries and are not checked: they are evaluated on the entries that were kept.
 
 Entries of a group that are outside of the time window are removed when the group receives a new
 match. A match never removes the state of another group, so groups that don't receive further
-matches are only removed by the ``max_correlation_groups`` limit.
+matches are only removed by the ``max_correlation_groups`` limit. Entries with a timestamp after
+the end of the time window of a match are not part of its window. Timestamps without time zone
+are treated as UTC, naive and aware timestamps can be mixed.
+
+The size of the state and the removals caused by the limits are available as
+``matcher.correlation_state_statistics`` (a :class:`~sigma.matching.CorrelationStateStatistics`
+with ``groups``, ``entries``, ``evicted_entries``, ``evicted_groups`` and ``evicted_live_groups``,
+the latter counting groups removed although they had entries within the time window). A
+``RuntimeWarning`` is emitted when the entry limit is first reached and when groups with entries
+in the time window are removed.
+
+.. warning::
+
+   The limits are a protection against resource exhaustion and have known trade-offs:
+
+   * **Detections can be suppressed by state eviction.** An attacker who can send events that
+     create many distinct group keys can evict the state of a group that is waiting for further
+     matches (e.g. a victim with 9 of 10 failed logons). With ``max_correlation_groups=100000``
+     and a timespan of 5 minutes about 333 events per second are enough to evict every group
+     with entries in the time window. Watch ``evicted_live_groups`` and the warning, size the
+     limits for the expected cardinality of the group-by fields, and choose group-by fields the
+     attacker can't choose freely where possible. The same applies to timestamps: an event with
+     a timestamp far in the future expires the entries of its group before its window, with or
+     without limits.
+   * **The memory bound is soft.** The state can hold ``max_correlation_groups`` ×
+     ``max_correlation_state`` entries per correlation rule, and each entry references the
+     matched event. The size of events isn't limited by the matcher, and
+     ``max_events_per_match`` only limits the output of a match.

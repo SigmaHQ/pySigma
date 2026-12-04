@@ -87,19 +87,34 @@ class PreprocessingTransformation(Transformation, ABC):
         self.processing_item_applied(rule)
 
 
+def _string_length(value: SigmaString) -> int:
+    """Number of characters of a string value, special characters count as one character."""
+    length = 0
+    for part in value.s:
+        length += len(part) if type(part) is str else 1
+    return length
+
+
 def _values_size(values: Iterable[SigmaType]) -> tuple[int, int]:
-    """Return the number of values and their total string length."""
+    """
+    Return the number of values and their total string length. Only the length of SigmaString
+    values is counted, other value types count as one element without length.
+    """
     elements = 0
     length = 0
     for value in values:
-        if isinstance(value, SigmaExpansion):
+        value_type = type(value)
+        if value_type is SigmaString:  # fast path for the most frequent case
+            elements += 1
+            length += _string_length(value)
+        elif isinstance(value, SigmaExpansion):
             e, l = _values_size(value.values)
             elements += e
             length += l
         else:
             elements += 1
             if isinstance(value, SigmaString):
-                length += len(value)
+                length += _string_length(value)
     return elements, length
 
 

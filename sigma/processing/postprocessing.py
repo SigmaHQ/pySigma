@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 import json
 from typing import Any, Type, TYPE_CHECKING
 from sigma.correlations import SigmaCorrelationRule
-from sigma.exceptions import SigmaConfigurationError
+from sigma.exceptions import SigmaConfigurationError, SigmaTransformationError
 from sigma.policy.regex_engine import RegexPattern
 import sigma.processing.postprocessing
 from sigma.processing.templates import TemplateBase, format_simple_template
@@ -43,6 +43,13 @@ class QueryPostprocessingTransformation(Transformation):
         """
         self.processing_item_applied(rule)
 
+    def _max_query_size(self) -> int | None:
+        """Query size limit of the effective policy."""
+        from sigma.policy import default_policy
+
+        policy = self._pipeline.resolve_policy() if self._pipeline is not None else default_policy
+        return policy.max_query_size
+
 
 @dataclass
 class EmbedQueryTransformation(QueryPostprocessingTransformation):
@@ -79,6 +86,7 @@ class QuerySimpleTemplateTransformation(QueryPostprocessingTransformation):
         super().apply(rule, query)
         return format_simple_template(
             self.template,
+            max_output_size=self._max_query_size(),
             query=query,
             rule=rule,
             pipeline=self._pipeline,
@@ -127,11 +135,29 @@ class EmbedQueryInJSONTransformation(QueryPostprocessingTransformation):
         else:
             return v
 
+    @classmethod
+    def _count_placeholders(cls, v: Any) -> int:
+        if isinstance(v, dict):
+            return sum(cls._count_placeholders(i) for i in v.values())
+        elif isinstance(v, list):
+            return sum(cls._count_placeholders(i) for i in v)
+        return int(isinstance(v, str) and v == "%QUERY%")
+
     def __post_init__(self) -> None:
         self.parsed_json = json.loads(self.json_template)
+        self.placeholder_count = self._count_placeholders(self.parsed_json)
 
     def apply(self, rule: SigmaRule | SigmaCorrelationRule, query: Any) -> Any:
         super().apply(rule, query)
+        max_query_size = self._max_query_size()
+        if (
+            max_query_size is not None
+            and isinstance(query, str)
+            and self.placeholder_count * len(query) > max_query_size
+        ):  # each placeholder is replaced by the whole query
+            raise SigmaTransformationError(
+                f"Query embedded into JSON exceeds the size limit of {max_query_size} characters."
+            )
         return json.dumps(self._replace_placeholder(self.parsed_json, query))
 
 
@@ -153,7 +179,25 @@ class ReplaceQueryTransformation(QueryPostprocessingTransformation):
 
     def apply(self, rule: SigmaRule | SigmaCorrelationRule, query: Any) -> Any:
         super().apply(rule, query)
-        return self.regex_sub(self.pattern, self.replacement, query)
+        max_query_size = self._max_query_size()
+        if max_query_size is None or not isinstance(query, str):
+            return self.regex_sub(self.pattern, self.replacement, query)
+
+        # Expand the replacement match by match and stop as soon as the result would exceed the
+        # size limit instead of building the whole result first.
+        size = len(query)
+
+        def replace(match: Any) -> str:
+            nonlocal size
+            replacement: str = match.expand(self.replacement)
+            size += len(replacement) - (match.end() - match.start())
+            if size > max_query_size:
+                raise SigmaTransformationError(
+                    f"Replaced query exceeds the size limit of {max_query_size} characters."
+                )
+            return replacement
+
+        return self.compile_regex(self.pattern).sub(replace, query)
 
 
 @dataclass
@@ -185,6 +229,8 @@ class NestedQueryPostprocessingTransformation(QueryPostprocessingTransformation)
 
     def apply(self, rule: SigmaRule | SigmaCorrelationRule, query: Any) -> Any:
         super().apply(rule, query)
+        if self._pipeline is not None:  # nested items are subject to the policy of the pipeline
+            self._nested_pipeline.policy = self._pipeline.policy
         query = self._nested_pipeline.postprocess_query(rule, query)
         if self._pipeline is not None:
             self._pipeline.applied_ids.update(self._nested_pipeline.applied_ids)

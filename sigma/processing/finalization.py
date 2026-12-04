@@ -3,7 +3,7 @@ from __future__ import annotations
 from abc import abstractmethod
 from dataclasses import dataclass, field
 import json
-from typing import Any, Type, TYPE_CHECKING
+from typing import Any, ClassVar, Type, TYPE_CHECKING
 
 import yaml
 from sigma.exceptions import SigmaConfigurationError, SigmaTransformationError
@@ -34,6 +34,13 @@ class Finalizer:
         else:
             raise SigmaTransformationError("Pipeline for finalizer was already set.")
 
+    def _max_output_size(self) -> int | None:
+        """Output size limit of the effective policy."""
+        from sigma.policy import default_policy
+
+        policy = self._pipeline.resolve_policy() if self._pipeline is not None else default_policy
+        return policy.max_output_size
+
     @abstractmethod
     def apply(self, queries: list[Any]) -> Any:
         """Finalize output by applying a transformation to the list of generated and postprocessed queries.
@@ -48,19 +55,52 @@ class Finalizer:
 @dataclass
 class ConcatenateQueriesFinalizer(Finalizer):
     """Concatenate queries with a given separator and embed result within a prefix or suffix
-    string."""
+    string. A single string (e.g. the output of a previous finalizer) is handled as one query."""
 
     separator: str = "\n"
     prefix: str = ""
     suffix: str = ""
 
-    def apply(self, queries: list[str]) -> str:
+    def apply(self, queries: list[str] | str) -> str:
+        if isinstance(queries, str):
+            queries = [queries]
+        max_output_size = self._max_output_size()
+        if max_output_size is not None:
+            size = (
+                len(self.prefix)
+                + len(self.suffix)
+                + sum(len(str(query)) for query in queries)
+                + len(self.separator) * max(len(queries) - 1, 0)
+            )
+            if size > max_output_size:
+                raise SigmaTransformationError(
+                    f"Concatenated output exceeds the size limit of {max_output_size} characters."
+                )
         return self.prefix + self.separator.join(queries) + self.suffix
 
 
 @dataclass
 class JSONFinalizer(Finalizer):
-    indent: int | None = None
+    """Serialize queries as JSON. *indent* is the number of spaces (at most 16) or the string
+    used for indentation of pretty-printed output."""
+
+    indent: int | str | None = None
+    max_indent: ClassVar[int] = 16
+
+    def __post_init__(self) -> None:
+        if not (
+            self.indent is None
+            or (
+                isinstance(self.indent, int)
+                and not isinstance(self.indent, bool)
+                and 0 <= self.indent <= self.max_indent
+            )
+            or (isinstance(self.indent, str) and len(self.indent) <= self.max_indent)
+        ):
+            raise SigmaConfigurationError(
+                f"JSON finalizer indent must be an integer between 0 and {self.max_indent} or a "
+                f"string of at most {self.max_indent} characters."
+            )
 
     def apply(self, queries: list[Any]) -> str:
         return json.dumps(queries, indent=self.indent)
@@ -150,6 +190,8 @@ class NestedFinalizer(Finalizer):
         return cls(finalizers=fs)
 
     def apply(self, queries: list[Any]) -> Any:
+        if self._pipeline is not None:  # nested finalizers are subject to the pipeline's policy
+            self._nested_pipeline.policy = self._pipeline.policy
         return self._nested_pipeline.finalize(queries)
 
 

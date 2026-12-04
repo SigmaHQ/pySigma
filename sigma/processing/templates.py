@@ -14,7 +14,11 @@ from jinja2 import Environment, FileSystemLoader, StrictUndefined, TemplateNotFo
 from jinja2.exceptions import SecurityError, UndefinedError
 from jinja2.runtime import Context as _JinjaContext
 
-from sigma.exceptions import SigmaConfigurationError, SigmaSecurityError
+from sigma.exceptions import (
+    SigmaConfigurationError,
+    SigmaSecurityError,
+    SigmaTransformationError,
+)
 
 if TYPE_CHECKING:
     from sigma.policy import SigmaPolicy
@@ -156,8 +160,10 @@ class _SigmaSimpleTemplateFormatter(SandboxedFormatter):
 
     max_format_spec_number = 1000
 
-    def __init__(self) -> None:
+    def __init__(self, max_output_size: int | None = None) -> None:
         super().__init__(SigmaSandboxedEnvironment(undefined=StrictUndefined))
+        self.max_output_size = max_output_size
+        self.output_size = 0
 
     def format_field(self, value: Any, format_spec: str) -> Any:
         if any(
@@ -167,13 +173,20 @@ class _SigmaSimpleTemplateFormatter(SandboxedFormatter):
                 f"Format specification '{format_spec}' exceeds the allowed size limit of "
                 f"{self.max_format_spec_number}."
             )
-        return super().format_field(value, format_spec)
+        result = super().format_field(value, format_spec)
+        self.output_size += len(result)
+        if self.max_output_size is not None and self.output_size > self.max_output_size:
+            raise SigmaTransformationError(
+                f"Formatted template exceeds the size limit of {self.max_output_size} characters."
+            )
+        return result
 
 
-def format_simple_template(template: str, **kwargs: Any) -> str:
-    """Render a str.format() template in a sandboxed way."""
+def format_simple_template(template: str, max_output_size: int | None = None, **kwargs: Any) -> str:
+    """Render a str.format() template in a sandboxed way. If *max_output_size* is given, the
+    formatted fields must not exceed this number of characters."""
     try:
-        return _SigmaSimpleTemplateFormatter().format(template, **kwargs)
+        return _SigmaSimpleTemplateFormatter(max_output_size).format(template, **kwargs)
     except SecurityError as e:
         raise SigmaSecurityError(f"Access denied in simple template: {e}") from e
     except UndefinedError as e:

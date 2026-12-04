@@ -25,6 +25,8 @@ The effective policy is used by:
 * Jinja template vars loading
 * template path restrictions for YAML or dictionary-defined templates
 * external source placeholder transformations
+* limits for the expansion of rules and collections during parsing, condition postprocessing and
+  correlation rule conversion
 
 API
 ---
@@ -57,12 +59,46 @@ Settings
    Enables transformations that load data from local files, HTTP endpoints, or command output.
    These transformations are disabled by default.
 
+``max_collection_expansion``
+   Maximum number of nodes that the ``global`` and ``repeat`` collection actions may add to a
+   collection by merging documents into the following rules. Defaults to 500,000 (about one
+   second of parse time). ``None`` disables the limit. The value must be a positive integer or
+   ``None``, otherwise a ``SigmaPolicyError`` is raised. Applies to ``SigmaCollection.from_dicts``,
+   ``from_yaml`` and ``load_ruleset`` called with this policy, see :doc:`/reference/collection`.
+
+``max_condition_nodes``
+   Maximum number of condition tree nodes that a rule may create by referencing detections
+   multiple times, in addition to one reference to each detection. Only multiple references
+   multiply the values of a detection, a single reference to a detection with many values doesn't
+   count. Defaults to 50,000. ``None`` disables the limit. The value must be a positive integer
+   or ``None``. Applies to the policy that the rule was parsed with, see
+   :doc:`/reference/rules`.
+
+``max_correlation_query_length``
+   Maximum total length in characters of the converted queries of the rules that a correlation
+   rule references. Defaults to 10,000,000. ``None`` disables the limit. The value must be a
+   positive integer or ``None``. The limit is applied by ``TextQueryBackend`` based backends
+   only. Backends that are not based on it must implement their own limit. It is read from the
+   policy of the processing pipeline of the backend, see :doc:`/reference/correlations`.
+
+``max_modifier_growth``
+   Maximum number of characters that the modifiers of a detection item may add to the total
+   length of its string values. Defaults to 100,000. ``None`` disables the limit. The value must
+   be a positive integer or ``None``. Applies to the policy that the rule was parsed with, see
+   :doc:`/reference/modifiers`.
+
+Pipelines can only be merged if their policies have the same ``max_collection_expansion``,
+``max_condition_nodes``, ``max_correlation_query_length`` and ``max_modifier_growth``.
+
 Effective Policy Resolution
 ---------------------------
 
 Processing components prefer the policy attached to the active
 ``ProcessingPipeline`` and fall back to ``sigma.policy.default_policy`` only when no explicit policy
-was provided.
+was provided. Parsing of rules and collections happens without a pipeline. These components use
+the ``policy`` parameter of ``SigmaCollection.from_dicts``, ``SigmaCollection.from_yaml``,
+``SigmaCollection.load_ruleset``, ``SigmaRule.from_yaml`` and ``SigmaRule.from_dict`` and fall
+back to ``sigma.policy.default_policy``.
 
 pySigma ships with these predefined profiles:
 

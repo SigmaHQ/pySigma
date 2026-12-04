@@ -1312,6 +1312,20 @@ def test_correlation_nested_query_length_limit_disabled():
     assert len(queries) == 2
 
 
+@pytest.mark.parametrize("order", [1, -1])
+def test_correlation_nested_query_length_limit_of_merged_pipelines(order):
+    pipelines = [
+        ProcessingPipeline(policy=SigmaPolicy(max_correlation_query_length=max_length))
+        for max_length in (None, 10000)
+    ][::order]
+    merged = pipelines[0] + pipelines[1]
+    assert merged.resolve_policy().max_correlation_query_length == 10000
+    backend = TextQueryTestBackend(processing_pipeline=merged)
+    with pytest.raises(SigmaConversionError, match="maximum total length of 10000 characters"):
+        backend.convert(nested_correlation_collection(10))
+    assert backend.last_processing_pipeline.resolve_policy().max_correlation_query_length == 10000
+
+
 def test_correlation_nested_query_length_default_limit():
     # Each nesting level doubles the query, the default limit stops this early.
     with pytest.raises(SigmaConversionError, match="maximum total length of 10000000 characters"):

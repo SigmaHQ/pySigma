@@ -87,8 +87,10 @@ Settings
    be a positive integer or ``None``. Applies to the policy that the rule was parsed with, see
    :doc:`/reference/modifiers`.
 
-Pipelines can only be merged if their policies have the same ``max_collection_expansion``,
-``max_condition_nodes``, ``max_correlation_query_length`` and ``max_modifier_growth``.
+If two pipelines with different policies are added, the stricter limit wins: the smaller value is
+used for each of the four limits above independently and ``None`` (no limit) counts as infinity, so
+``None`` and 500 result in 500 and 100 and 500 in 100. This doesn't depend on the order of the
+pipelines. Policy differences in other settings are handled as before.
 
 Effective Policy Resolution
 ---------------------------

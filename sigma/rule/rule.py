@@ -39,6 +39,20 @@ class SigmaRule(SigmaRuleBase, ProcessingItemTrackingMixin):
         if collect_errors is set to False exceptions are collected in the errors property of the resulting
         SigmaRule object. Else the first recognized error is raised as exception.
         """
+        # Expanding aliases in the detection keeps raising SigmaDetectionError as before.
+        alias_error = cls.alias_expansion_error(
+            rule.get("detection") if isinstance(rule, dict) else None,
+            collect_errors,
+            source,
+            sigma_exceptions.SigmaDetectionError,
+        ) or cls.alias_expansion_error(rule, collect_errors, source)
+        if alias_error is not None:
+            return cls(
+                logsource=EmptyLogSource(),
+                detection=EmptySigmaDetections(),
+                errors=[alias_error],
+                source=source,
+            )
         kwargs, errors = super().from_dict_common_params(
             rule, collect_errors, source, policy=policy
         )

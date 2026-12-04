@@ -16,12 +16,18 @@ class SigmaRuleMatcher:
 
     def __init__(self, rule: SigmaRule, compiler: MatchCompiler) -> None:
         self.rule = rule
-        self._matcher: CompiledMatcher = compiler.compile_rule(rule)
+        self._flat_matcher: CompiledMatcher
+        self._matcher: CompiledMatcher
+        self._flat_matcher, self._matcher = compiler.compile_rule_variants(rule)
 
     def matches(self, event: Event) -> SigmaMatch | None:
         """Return a SigmaMatch if the event matches this rule, else None."""
         raw = event.get_raw()
-        if self._matcher(event.data, raw):
+        flat = event._flat_cache  # avoid the method call for each rule
+        if flat is None:
+            flat = event.is_flat()
+        matcher = self._flat_matcher if flat else self._matcher
+        if matcher(event.data, raw):
             return SigmaMatch(
                 rule=self.rule,
                 events=[event],

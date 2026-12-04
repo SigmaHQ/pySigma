@@ -4,7 +4,7 @@ from abc import ABC, abstractmethod
 import dataclasses
 import types
 from typing import Any, ClassVar, Iterable, Union, get_type_hints, TYPE_CHECKING
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from sigma.conditions import ConditionOR
 from sigma.correlations import SigmaCorrelationCondition, SigmaCorrelationRule
 from sigma.processing.regex import ProcessingRegularExpressionMixin
@@ -412,7 +412,7 @@ class FieldMappingTransformationBase(DetectionItemTransformation):
             ):
                 new_values.extend(
                     (
-                        SigmaFieldReference(mapped_field, value.starts_with, value.ends_with)
+                        replace(value, field=mapped_field)
                         for mapped_field in self._apply_field_name(value.field)
                     )
                 )

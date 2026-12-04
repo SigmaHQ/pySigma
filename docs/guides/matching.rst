@@ -70,7 +70,15 @@ An :class:`~sigma.matching.Event` carries three required fields:
 * ``timestamp`` — a timezone-aware :class:`datetime` indicating when the event occurred.
 * ``logsource`` — an :class:`~sigma.matching.EventLogSource` with optional ``category``,
   ``product``, and ``service`` fields that mirror the Sigma rule ``logsource`` block.
-* ``data`` — a flat ``dict[str, Any]`` containing the parsed event fields.
+* ``data`` — a ``dict[str, Any]`` containing the parsed event fields.
+
+Event data can contain nested objects and lists. A dotted field name in a rule, e.g.
+``process.name``, matches a top-level key with that name as well as nested objects
+(``{"process": {"name": ...}}``). If a field contains a list, a comparison matches if it matches
+one of the list elements, e.g. ``tags: admin`` matches ``{"tags": ["user", "admin"]}``. Lists of
+objects are searched as well: ``users.name: bob`` matches
+``{"users": [{"name": "alice"}, {"name": "bob"}]}``. Events without nested objects and lists are
+matched with a faster code path.
 
 An optional ``raw`` string can be supplied when keyword (field-less) detection items need to
 search the raw log text:
@@ -84,8 +92,17 @@ search the raw log text:
         raw="...original log line...",
     )
 
+Field references (``fieldref`` modifier) only match if both fields exist and aren't ``None``.
+Like other values, the two fields are compared as strings and case-insensitively. Use
+``field|cased|fieldref: other`` for a case-sensitive comparison.
+
 If ``raw`` is omitted, the matcher falls back to a JSON serialisation of ``data`` for keyword
 searches.
+
+A field that is missing in ``data`` or has the value ``None`` doesn't match any value
+comparison: ``field: ''`` only matches an empty string, and string, regular expression and
+numeric comparisons don't match. Use ``field: null`` to match events without the field. Negated
+conditions (``not selection`` or the ``neq`` modifier) match events without the field.
 
 Logsource Routing
 -----------------
@@ -147,11 +164,19 @@ before matching:
 
     matches = matcher.match(event)
 
+Rules with placeholders (values with the ``expand`` modifier, e.g. ``User|expand: '%admins%'``)
+can only be matched after the placeholders were replaced by a processing pipeline, e.g. with the
+``value_placeholders`` transformation (values from the pipeline variables) or the
+``wildcard_placeholders`` transformation (match any value). Compiling a rule with unhandled
+placeholders raises a :class:`~sigma.exceptions.SigmaPlaceholderError`.
+
 Regular Expressions and Security Policy
 ---------------------------------------
 
 All regular expressions used during matching (``|re`` values as well as wildcard strings) are
-compiled with the regex engine of the active :class:`~sigma.policy.SigmaPolicy`. The policy is
+compiled with the regex engine of the active :class:`~sigma.policy.SigmaPolicy`. The wildcards
+``*`` and ``?`` in strings and keywords also match line breaks, while ``.`` in ``|re`` values only
+does so with the ``s`` sub-modifier. The policy is
 resolved in this order: the ``policy`` argument of :class:`~sigma.matching.SigmaMatcher`, the
 policy attached to the ``pipeline``, then the global default policy. By default this is
 ``SafePolicy``, which uses the linear-time RE2 engine. This protects matching workers against
@@ -168,6 +193,16 @@ the Python ``re`` engine can be selected explicitly:
     matcher = SigmaMatcher(collection, policy=TrustedPolicy)
 
 See :doc:`sigma_policy` for details.
+
+Unsupported Detection Items
+---------------------------
+
+Some detection items can't be evaluated by the matcher, e.g. timestamp part modifiers
+(``|minute``, ``|hour``, ...), query expressions created by processing pipelines or ``null`` as
+keyword. Instead of compiling them to expressions that never match, which would silently produce
+false negatives, :class:`~sigma.matching.SigmaMatcher` (and
+:class:`~sigma.matching.compiler.MatchCompiler`) raise a
+:class:`~sigma.exceptions.SigmaFeatureNotSupportedByBackendError` with the location of the rule.
 
 Bulk Matching
 -------------
@@ -214,6 +249,25 @@ Each :class:`~sigma.matching.SigmaMatch` exposes:
         if m.group_values:
             print(f"Group  : {m.group_values}")
 
+Error Handling
+--------------
+
+By default, errors are raised: a rule that can't be processed by the pipeline or compiled
+aborts the creation of the :class:`~sigma.matching.SigmaMatcher`, and an error raised while
+evaluating a rule (e.g. comparing a string event value with a number) aborts the matching of the
+event. With ``collect_errors=True``, errors are isolated per rule: rules that can't be compiled
+are skipped, and an error while evaluating a rule doesn't affect the other rules. The errors are
+collected as :class:`~sigma.matching.SigmaMatchError` objects in
+:attr:`~sigma.matching.SigmaMatcher.errors` (for errors while matching, only the first error of
+each rule is recorded):
+
+.. code-block:: python
+
+    matcher = SigmaMatcher(collection, collect_errors=True)
+    matches = matcher.match(event)
+    for error in matcher.errors:
+        print(f"{error.rule.title} ({error.phase}): {error.error}")
+
 Using as a Context Manager
 --------------------------
 
@@ -232,7 +286,8 @@ Correlation Rules
 
 Correlation rules are handled transparently. When a base rule fires, the resulting
 :class:`~sigma.matching.SigmaMatch` is forwarded internally to any
-:class:`~sigma.matching.SigmaCorrelationRuleMatcher` that references that base rule by name.
+:class:`~sigma.matching.SigmaCorrelationRuleMatcher` that references that base rule by name or
+by id.
 The correlation matcher maintains a sliding time window and emits a new
 :class:`~sigma.matching.SigmaMatch` whenever its condition is satisfied.
 

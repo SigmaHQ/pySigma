@@ -143,6 +143,176 @@ def test_match_string_condition_uses_pipeline_policy(monkeypatch: pytest.MonkeyP
     assert isinstance(compiled, re.Pattern)
 
 
+FIELD_NAME_CONDITION_PIPELINE = """
+name: field name condition
+priority: 10
+transformations:
+  - id: prefix
+    type: field_name_prefix
+    prefix: "x."
+    field_name_conditions:
+      - type: {condition_type}
+        mode: re
+        fields:
+          - 'a+b$'
+"""
+
+
+@pytest.mark.parametrize("condition_type", ["include_fields", "exclude_fields"])
+def test_field_name_condition_uses_pipeline_policy(
+    monkeypatch: pytest.MonkeyPatch, condition_type: str
+) -> None:
+    """Field name regexes must be matched with the pipeline's policy engine, not the global."""
+    from sigma.processing.pipeline import ProcessingPipeline
+
+    monkeypatch.setattr(sigma.policy, "default_policy", TrustedPolicy)
+    pipeline = ProcessingPipeline.from_yaml(
+        FIELD_NAME_CONDITION_PIPELINE.format(condition_type=condition_type), policy=SafePolicy
+    )
+    cond = pipeline.items[0].field_name_conditions[0]
+    assert cond.match_field_name("aab") is (condition_type == "include_fields")
+    assert cond.match_field_name("aac") is (condition_type == "exclude_fields")
+    assert cond.patterns
+    assert not any(isinstance(pattern, re.Pattern) for pattern in cond.patterns)
+
+
+def test_field_name_condition_uses_trusted_pipeline_policy() -> None:
+    """A pipeline with an explicit Python regex policy also governs field name regexes."""
+    from sigma.processing.pipeline import ProcessingPipeline
+
+    pipeline = ProcessingPipeline.from_yaml(
+        FIELD_NAME_CONDITION_PIPELINE.format(condition_type="include_fields"),
+        policy=TrustedPolicy,
+    )
+    cond = pipeline.items[0].field_name_conditions[0]
+    assert cond.match_field_name("aab")
+    assert all(isinstance(pattern, re.Pattern) for pattern in cond.patterns)
+
+
+def test_nested_pipeline_uses_enclosing_pipeline_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Items of a nested pipeline use the policy of the enclosing pipeline."""
+    from sigma.processing.pipeline import ProcessingPipeline
+
+    monkeypatch.setattr(sigma.policy, "default_policy", TrustedPolicy)
+    pipeline = ProcessingPipeline.from_yaml(
+        """
+name: nested field name condition
+priority: 10
+transformations:
+  - id: outer
+    type: nest
+    items:
+      - id: inner
+        type: field_name_prefix
+        prefix: "x."
+        field_name_conditions:
+          - type: include_fields
+            mode: re
+            fields:
+              - 'a+b$'
+""",
+        policy=SafePolicy,
+    )
+    nested_pipeline = pipeline.items[0].transformation._nested_pipeline
+    assert nested_pipeline.policy is SafePolicy
+    cond = nested_pipeline.items[0].field_name_conditions[0]
+    assert cond.match_field_name("aab")
+    assert not any(isinstance(pattern, re.Pattern) for pattern in cond.patterns)
+
+
+NESTED_TWICE_PIPELINE = """
+name: twice nested field name condition
+priority: 10
+transformations:
+  - id: outer
+    type: nest
+    items:
+      - id: middle
+        type: nest
+        items:
+          - id: inner
+            type: field_name_prefix
+            prefix: "x."
+            field_name_conditions:
+              - type: include_fields
+                mode: re
+                fields:
+                  - 'a+b$'
+"""
+
+
+def _innermost_field_name_condition(pipeline):
+    middle = pipeline.items[0].transformation._nested_pipeline
+    inner = middle.items[0].transformation._nested_pipeline
+    return inner, inner.items[0].field_name_conditions[0]
+
+
+def test_twice_nested_pipeline_uses_enclosing_pipeline_policy(
+    monkeypatch: pytest.MonkeyPatch, sigma_rule_aab
+) -> None:
+    """The enclosing pipeline's policy reaches pipelines nested at any depth."""
+    from sigma.processing.pipeline import ProcessingPipeline
+
+    monkeypatch.setattr(sigma.policy, "default_policy", TrustedPolicy)
+    pipeline = ProcessingPipeline.from_yaml(NESTED_TWICE_PIPELINE, policy=SafePolicy)
+    pipeline.apply(sigma_rule_aab)
+    inner, cond = _innermost_field_name_condition(pipeline)
+    assert inner.policy is SafePolicy
+    assert sigma_rule_aab.detection.detections["sel"].detection_items[0].field == "x.aab"
+    assert not any(isinstance(pattern, re.Pattern) for pattern in cond.patterns)
+
+
+def test_merged_pipeline_nested_uses_merged_policy(
+    monkeypatch: pytest.MonkeyPatch, sigma_rule_aab
+) -> None:
+    """A nest transformation keeps using the policy after pipelines are merged."""
+    from sigma.processing.pipeline import ProcessingPipeline
+
+    monkeypatch.setattr(sigma.policy, "default_policy", TrustedPolicy)
+    merged = ProcessingPipeline(policy=SafePolicy) + ProcessingPipeline.from_yaml(
+        NESTED_TWICE_PIPELINE, policy=SafePolicy
+    )
+    merged.apply(sigma_rule_aab)
+    inner, cond = _innermost_field_name_condition(merged)
+    assert inner.policy is SafePolicy
+    assert not any(isinstance(pattern, re.Pattern) for pattern in cond.patterns)
+
+
+@pytest.fixture
+def sigma_rule_aab():
+    from sigma.rule import SigmaRule
+
+    return SigmaRule.from_yaml("""
+title: Test
+status: test
+logsource:
+    category: test
+detection:
+    sel:
+        aab: value
+    condition: sel
+""")
+
+
+def test_field_name_condition_invalid_regex_for_pipeline_engine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A field name regex the pipeline's engine cannot compile raises a configuration error."""
+    from sigma.exceptions import SigmaConfigurationError
+    from sigma.processing.pipeline import ProcessingPipeline
+
+    monkeypatch.setattr(sigma.policy, "default_policy", TrustedPolicy)
+    pipeline = ProcessingPipeline.from_yaml(
+        FIELD_NAME_CONDITION_PIPELINE.format(condition_type="include_fields").replace(
+            "'a+b$'", "'(?=a)a+b$'"
+        ),
+        policy=SafePolicy,
+    )
+    cond = pipeline.items[0].field_name_conditions[0]
+    with pytest.raises(SigmaConfigurationError, match="field name condition is invalid"):
+        cond.match_field_name("aab")
+
+
 SIMPLE_RULE = """
 title: Test
 status: test

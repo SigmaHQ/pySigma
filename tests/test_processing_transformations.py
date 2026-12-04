@@ -45,6 +45,7 @@ from sigma.rule.detection import SigmaDetection, SigmaDetectionItem
 from sigma.rule.logsource import SigmaLogSource
 from sigma.rule.rule import SigmaRule
 from sigma.types import (
+    SigmaFieldReference,
     Placeholder,
     SigmaBool,
     SigmaExpansion,
@@ -294,6 +295,21 @@ def test_field_mapping(field_mapping_transformation_sigma_rule):
         "fieldC",
         "fieldD",
         "otherfield2",
+    ]
+
+
+def test_field_mapping_keeps_fieldref_attributes(dummy_pipeline):
+    transformation = FieldMappingTransformation({"field2": ["fieldA", "fieldB"]})
+    transformation.set_pipeline(dummy_pipeline)
+    detection_item = SigmaDetectionItem(
+        "field1", [], [SigmaFieldReference("field2", starts_with=True, cased=True)]
+    )
+
+    result = transformation.apply_detection_item(detection_item)
+
+    assert result.value == [
+        SigmaFieldReference("fieldA", starts_with=True, cased=True),
+        SigmaFieldReference("fieldB", starts_with=True, cased=True),
     ]
 
 

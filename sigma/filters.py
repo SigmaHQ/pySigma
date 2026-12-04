@@ -12,6 +12,7 @@ from typing import Self
 from sigma import exceptions as sigma_exceptions
 from sigma.correlations import SigmaCorrelationRule, SigmaRuleReference
 from sigma.rule import SigmaDetection, SigmaDetections, SigmaLogSource, SigmaRule, SigmaRuleBase
+from sigma.rule.base import check_alias_expansion
 from sigma.rule.logsource import EmptyLogSource
 
 if TYPE_CHECKING:
@@ -53,6 +54,7 @@ class SigmaGlobalFilter(SigmaDetections):
         :raises SigmaFilterRuleReferenceError: if the ``rules`` field is missing or invalid.
         :return: Parsed filter section.
         """
+        check_alias_expansion(detections, sigma_exceptions.SigmaFilterError, source)
         try:
             if isinstance(detections["condition"], str):
                 condition = [detections["condition"]]
@@ -181,6 +183,16 @@ class SigmaFilter(SigmaRuleBase):
         :raises SigmaFilterError: if the ``filter`` section is missing or isn't a map.
         :return: Parsed filter.
         """
+        alias_error = cls.alias_expansion_error(
+            sigma_filter, collect_errors, source, sigma_exceptions.SigmaFilterError
+        )
+        if alias_error is not None:
+            return cls(
+                logsource=EmptyLogSource(),
+                filter=EmptySigmaGlobalFilter(),
+                errors=[alias_error],
+                source=source,
+            )
         kwargs, errors = super().from_dict_common_params(
             sigma_filter, collect_errors, source, policy=policy
         )

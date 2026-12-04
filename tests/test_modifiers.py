@@ -1,4 +1,6 @@
 import re
+import time
+
 import pytest
 from base64 import b64encode
 from typing import Union, Sequence, List
@@ -56,6 +58,7 @@ from sigma.types import (
     SigmaTimestampPart,
 )
 from sigma.conditions import ConditionAND
+from sigma.policy import SigmaPolicy
 from sigma.exceptions import (
     SigmaModifiedError,
     SigmaModifierError,
@@ -859,21 +862,38 @@ def test_expanding_modifier_applied_twice(modifier):
 
 
 @pytest.mark.parametrize("modifier,count", [("wide", 12), ("utf16be", 12), ("base64", 30)])
-def test_modified_value_length_limit(modifier, count, monkeypatch):
-    monkeypatch.setattr(SigmaDetectionItem, "max_modified_value_length", 1000, raising=False)
+def test_modified_value_length_limit(modifier, count):
+    policy = SigmaPolicy(max_modifier_growth=1000)
     with pytest.raises(SigmaModifierError, match="grow the values by more than 1000 characters"):
-        SigmaDetectionItem.from_mapping("field" + f"|{modifier}" * count, "abc")
+        SigmaDetectionItem.from_mapping("field" + f"|{modifier}" * count, "abc", policy=policy)
 
 
 def test_modified_value_length_limit_default():
-    with pytest.raises(SigmaModifierError, match="grow the values by more than"):
+    with pytest.raises(SigmaModifierError, match="grow the values by more than 100000 characters"):
         SigmaDetectionItem.from_mapping("field" + "|wide" * 20, "abc")
 
 
-def test_modified_value_length_limit_long_values_accepted(monkeypatch):
+def test_modified_value_length_limit_disabled_by_policy():
+    detection_item = SigmaDetectionItem.from_mapping(
+        "field" + "|wide" * 20, "abc", policy=SigmaPolicy(max_modifier_growth=None)
+    )
+    assert len(detection_item.value) == 1
+
+
+def test_modified_value_length_limit_windash_many_values():
+    # Every value expands into 125 variants, 500 values would take about half a minute.
+    started = time.monotonic()
+    with pytest.raises(SigmaModifierError, match="grow the values by more than"):
+        SigmaDetectionItem.from_mapping("field|windash", ["-a -b -c"] * 500)
+    assert time.monotonic() - started < 15
+
+
+def test_modified_value_length_limit_long_values_accepted():
     # Long values that are not grown by much by the modifiers stay accepted.
-    monkeypatch.setattr(SigmaDetectionItem, "max_modified_value_length", 1000, raising=False)
-    detection_item = SigmaDetectionItem.from_mapping("field|contains", ["a" * 5000, "b" * 5000])
+    policy = SigmaPolicy(max_modifier_growth=1000)
+    detection_item = SigmaDetectionItem.from_mapping(
+        "field|contains", ["a" * 5000, "b" * 5000], policy=policy
+    )
     assert len(detection_item.value) == 2
 
 
@@ -882,3 +902,14 @@ def test_modified_value_length_limit_not_hit_by_single_modifiers():
         "field|windash|base64offset|contains", ["-a -b -c", "/x"]
     )
     assert len(detection_item.value) == 2
+
+
+def test_modified_value_length_limit_legitimate_rule_accepted():
+    # Typical use of windash and wide with a couple of dozen values.
+    values = [f"-param{i} -other{i} -x" for i in range(10)]
+    detection_item = SigmaDetectionItem.from_mapping("field|windash|contains", values)
+    assert len(detection_item.value) == 10
+    detection_item = SigmaDetectionItem.from_mapping(
+        "field|wide|base64offset|contains", ["abc"] * 50
+    )
+    assert len(detection_item.value) == 50

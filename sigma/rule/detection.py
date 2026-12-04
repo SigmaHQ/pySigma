@@ -3,7 +3,7 @@ from __future__ import annotations
 import dataclasses
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from typing import Self
 
@@ -78,11 +78,6 @@ class SigmaDetectionItem(ProcessingItemTrackingMixin, ParentChainMixin):
     auto_modifiers: bool = dataclasses.field(default=True, compare=False, repr=False)
     policy: "SigmaPolicy | None" = dataclasses.field(default=None, compare=False, repr=False)
 
-    # Maximum number of characters the modifier chain may add to the total length of the string
-    # values. Encoding and expansion modifiers grow the values on every application, so a long
-    # chain could otherwise exhaust memory.
-    max_modified_value_length: ClassVar[int] = 1_000_000
-
     def __post_init__(self: Self) -> None:
         if not isinstance(self.value, list) or not all(
             isinstance(val, SigmaType) for val in self.value
@@ -98,35 +93,51 @@ class SigmaDetectionItem(ProcessingItemTrackingMixin, ParentChainMixin):
         """
         Applies modifiers to detection and values
         """
+        from sigma.policy import default_policy
+
+        max_growth = (self.policy or default_policy).max_modifier_growth
         applied_modifiers: list[type[SigmaModifier[Any, Any]]] = list()
-        original_length = self._modified_value_length()
+        original_length = length = self._values_length(self.value)
+
+        def check_growth() -> None:
+            if max_growth is not None and length - original_length > max_growth:
+                raise sigma_exceptions.SigmaModifierError(
+                    f"Modifiers grow the values by more than {max_growth} characters",
+                    source=self.source,
+                )
+
         for modifier in self.modifiers:
             modifier_instance = modifier(self, applied_modifiers, self.source)
             if isinstance(
                 modifier_instance, SigmaValueModifier
             ):  # Value modifiers are applied to each value separately
-                self.value = [item for val in self.value for item in modifier_instance.apply(val)]
+                modified_values: list[SigmaType] = []
+                for val in self.value:
+                    new_values = modifier_instance.apply(val)
+                    modified_values.extend(new_values)
+                    if max_growth is not None:  # reject growth early, while modifying the values
+                        length += self._values_length(new_values) - self._values_length([val])
+                        check_growth()
+                self.value = modified_values
             elif isinstance(
                 modifier_instance, SigmaListModifier
             ):  # List modifiers are applied to the whole value list at once
                 self.value = modifier_instance.apply(self.value)
+                if max_growth is not None:
+                    length = self._values_length(self.value)
+                    check_growth()
             else:  # pragma: no cover
                 raise SigmaTypeError(
                     "Instance of SigmaValueModifier or SigmaListModifier was expected",
                     source=self.source,
                 )  # This should only happen if wrong mapping is defined, therefore no test for this case
             applied_modifiers.append(modifier)
-            if self._modified_value_length() - original_length > self.max_modified_value_length:
-                raise sigma_exceptions.SigmaModifierError(
-                    f"Modifiers grow the values by more than "
-                    f"{self.max_modified_value_length} characters",
-                    source=self.source,
-                )
 
-    def _modified_value_length(self: Self) -> int:
+    @staticmethod
+    def _values_length(values: list[SigmaType]) -> int:
         """Total length of all string values, including values of expansions."""
         total_length = 0
-        stack: list[SigmaType] = list(self.value)
+        stack: list[SigmaType] = list(values)
         while stack:
             val = stack.pop()
             if isinstance(val, SigmaExpansion):

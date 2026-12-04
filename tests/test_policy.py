@@ -435,3 +435,43 @@ def test_re_modifier_default_policy_rejects_lookahead() -> None:
 
     with pytest.raises(SigmaRegularExpressionError):
         SigmaRule.from_yaml(lookahead_rule_yaml)
+
+
+def test_rule_growth_limit_defaults_in_profiles() -> None:
+    for policy in (SigmaPolicy(), SafePolicy, TrustedPolicy, default_policy):
+        assert policy.max_rule_elements == 100_000
+        assert policy.max_rule_string_length == 1_000_000
+
+
+@pytest.mark.parametrize("value", [None, 1, 5_000_000])
+def test_rule_growth_limit_accepts_positive_integers_and_none(value: int | None) -> None:
+    policy = SigmaPolicy(max_rule_elements=value, max_rule_string_length=value)
+    assert policy.max_rule_elements == value
+    assert policy.max_rule_string_length == value
+
+
+@pytest.mark.parametrize("value", [0, -1, True, False, 1.5, "10"])
+@pytest.mark.parametrize("name", ["max_rule_elements", "max_rule_string_length"])
+def test_rule_growth_limit_rejects_invalid_values(name: str, value: object) -> None:
+    with pytest.raises(SigmaPolicyError, match=name):
+        SigmaPolicy(**{name: value})  # type: ignore[arg-type]
+
+
+def test_processing_pipeline_add_keeps_equal_rule_growth_limits() -> None:
+    from sigma.processing.pipeline import ProcessingPipeline
+
+    policy = SigmaPolicy(max_rule_elements=None, max_rule_string_length=10)
+    merged = ProcessingPipeline(policy=policy) + ProcessingPipeline(
+        policy=SigmaPolicy(max_rule_elements=None, max_rule_string_length=10)
+    )
+    assert merged.policy == policy
+    assert (ProcessingPipeline(policy=policy) + ProcessingPipeline()).policy == policy
+
+
+def test_processing_pipeline_add_raises_on_rule_growth_limit_mismatch() -> None:
+    from sigma.processing.pipeline import ProcessingPipeline
+
+    with pytest.raises(SigmaPolicyError):
+        ProcessingPipeline(policy=SigmaPolicy(max_rule_elements=10)) + ProcessingPipeline(
+            policy=SigmaPolicy(max_rule_elements=20)
+        )

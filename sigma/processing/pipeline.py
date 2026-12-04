@@ -1035,6 +1035,8 @@ class ProcessingPipeline:
                     p1.regex_engine == p2.regex_engine
                     and p1.allow_template_vars == p2.allow_template_vars
                     and p1.allow_external_sources == p2.allow_external_sources
+                    and p1.max_rule_elements == p2.max_rule_elements
+                    and p1.max_rule_string_length == p2.max_rule_string_length
                 ):
                     # Merge vars_allowed_paths: union of both (None means "no restriction").
                     if p1.vars_allowed_paths is None or p2.vars_allowed_paths is None:

@@ -2,8 +2,9 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import dataclasses
+import threading
 import types
-from typing import Any, ClassVar, Iterable, Union, get_type_hints, TYPE_CHECKING
+from typing import Any, Iterable, cast, Union, get_type_hints, TYPE_CHECKING
 from dataclasses import dataclass, field, replace
 from sigma.conditions import ConditionOR
 from sigma.correlations import SigmaCorrelationCondition, SigmaCorrelationRule
@@ -18,6 +19,7 @@ from sigma.types import (
     SigmaString,
     SigmaType,
     SigmaFieldReference,
+    SigmaRegularExpression,
     SpecialChars,
 )
 
@@ -97,8 +99,9 @@ def _string_length(value: SigmaString) -> int:
 
 def _values_size(values: Iterable[SigmaType]) -> tuple[int, int]:
     """
-    Return the number of values and their total string length. Only the length of SigmaString
-    values is counted, other value types count as one element without length.
+    Return the number of values and their total string length. The length of SigmaString values
+    and the pattern length of regular expressions is counted, other value types count as one
+    element without length.
     """
     elements = 0
     length = 0
@@ -106,7 +109,7 @@ def _values_size(values: Iterable[SigmaType]) -> tuple[int, int]:
         value_type = type(value)
         if value_type is SigmaString:  # fast path for the most frequent case
             elements += 1
-            length += _string_length(value)
+            length += _string_length(cast(SigmaString, value))
         elif isinstance(value, SigmaExpansion):
             e, l = _values_size(value.values)
             elements += e
@@ -115,6 +118,8 @@ def _values_size(values: Iterable[SigmaType]) -> tuple[int, int]:
             elements += 1
             if isinstance(value, SigmaString):
                 length += _string_length(value)
+            elif isinstance(value, SigmaRegularExpression):
+                length += _string_length(value.regexp)
     return elements, length
 
 
@@ -135,6 +140,11 @@ def _detection_size(detection: SigmaDetection | SigmaDetectionItem) -> tuple[int
     return e + 1, l
 
 
+# The budget of a transformation is kept per thread, so that threads that (unsupported, but
+# possible) share a transformation instance don't reset or use each other's budget.
+_active_budgets = threading.local()
+
+
 @dataclass
 class RuleGrowthBudget:
     """
@@ -145,12 +155,12 @@ class RuleGrowthBudget:
 
     elements: int
     string_length: int
-    max_elements: int
-    max_string_length: int
+    max_elements: int | None
+    max_string_length: int | None
 
     @classmethod
     def for_rule(
-        cls, rule: SigmaRule, max_elements: int, max_string_length: int
+        cls, rule: SigmaRule, max_elements: int | None, max_string_length: int | None
     ) -> "RuleGrowthBudget":
         elements = 0
         length = 0
@@ -158,16 +168,24 @@ class RuleGrowthBudget:
             e, l = _detection_size(detection)
             elements += e
             length += l
-        return cls(elements, length, max(max_elements, elements), max(max_string_length, length))
+        return cls(
+            elements,
+            length,
+            None if max_elements is None else max(max_elements, elements),
+            None if max_string_length is None else max(max_string_length, length),
+        )
 
     def check(self, elements: int = 0, string_length: int = 0) -> None:
         """Raise if growing the rule by the given amounts would exceed a limit."""
-        if self.elements + elements > self.max_elements:
+        if self.max_elements is not None and self.elements + elements > self.max_elements:
             raise SigmaTransformationError(
                 "Transformation grows rule beyond the limit of "
                 f"{self.max_elements} detection items and values"
             )
-        if self.string_length + string_length > self.max_string_length:
+        if (
+            self.max_string_length is not None
+            and self.string_length + string_length > self.max_string_length
+        ):
             raise SigmaTransformationError(
                 "Transformation grows rule beyond the limit of "
                 f"{self.max_string_length} characters in string values"
@@ -205,11 +223,29 @@ class DetectionItemTransformation(PreprocessingTransformation):
 
     processing_item: "ProcessingItem" | None = field(init=False, compare=False, default=None)
 
-    #: Limits for the number of detection items and values (max_rule_elements) and the total
-    #: length of string values (max_rule_string_length) a transformation may grow a rule to.
-    max_rule_elements: ClassVar[int] = 100000
-    max_rule_string_length: ClassVar[int] = 1000000
-    _budget: RuleGrowthBudget | None = field(init=False, compare=False, repr=False, default=None)
+    @property
+    def _budget(self) -> RuleGrowthBudget | None:
+        """Rule growth budget of the rule currently transformed by this thread, if any."""
+        budgets: dict[int, RuleGrowthBudget] | None = getattr(_active_budgets, "budgets", None)
+        return None if budgets is None else budgets.get(id(self))
+
+    @_budget.setter
+    def _budget(self, budget: RuleGrowthBudget | None) -> None:
+        budgets: dict[int, RuleGrowthBudget] = _active_budgets.__dict__.setdefault("budgets", {})
+        if budget is None:
+            budgets.pop(id(self), None)
+        else:
+            budgets[id(self)] = budget
+
+    def _growth_limits(self) -> tuple[int | None, int | None]:
+        """
+        Return the limits for the number of detection items and values and for the total length of
+        string values of a rule from the effective policy (None means unlimited).
+        """
+        from sigma.policy import default_policy
+
+        policy = default_policy if self._pipeline is None else self._pipeline.resolve_policy()
+        return policy.max_rule_elements, policy.max_rule_string_length
 
     @abstractmethod
     def apply_detection_item(
@@ -251,14 +287,18 @@ class DetectionItemTransformation(PreprocessingTransformation):
     def apply(self, rule: SigmaRule | SigmaCorrelationRule) -> None:
         super().apply(rule)
         if isinstance(rule, SigmaRule):
-            self._budget = RuleGrowthBudget.for_rule(
-                rule, self.max_rule_elements, self.max_rule_string_length
+            previous = self._budget
+            max_elements, max_string_length = self._growth_limits()
+            self._budget = (
+                None
+                if max_elements is None and max_string_length is None
+                else RuleGrowthBudget.for_rule(rule, max_elements, max_string_length)
             )
             try:
                 for detection in rule.detection.detections.values():
                     self.apply_detection(detection)
             finally:
-                self._budget = None
+                self._budget = previous
 
 
 @dataclass(kw_only=True)
@@ -350,16 +390,17 @@ class FieldMappingTransformationBase(DetectionItemTransformation):
     def _map_field_list(self, fields: list[str], keep: set[str] | None = None) -> list[str]:
         """
         Map a list of field names, keeping the names contained in keep. The result may not grow
-        beyond max_rule_elements entries.
+        beyond the max_rule_elements entries of the effective policy.
         """
-        limit = max(self.max_rule_elements, len(fields))
+        max_elements = self._growth_limits()[0]
+        limit = None if max_elements is None else max(max_elements, len(fields))
         result: list[str] = []
         for field in fields:
             if keep is not None and field in keep:
                 result.append(field)
             else:
                 result.extend(self._apply_field_name(field))
-            if len(result) > limit:
+            if limit is not None and len(result) > limit:
                 raise SigmaTransformationError(
                     f"Field name mapping grows field list beyond the limit of {limit} entries"
                 )

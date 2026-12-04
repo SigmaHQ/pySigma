@@ -1,4 +1,6 @@
+import dataclasses
 import inspect
+import threading
 from copy import deepcopy
 from dataclasses import dataclass
 
@@ -29,6 +31,7 @@ from sigma.processing.conditions import (
     RuleProcessingItemAppliedCondition,
     rule_conditions,
 )
+from sigma.policy import SigmaPolicy
 from sigma.processing.pipeline import ProcessingItem, ProcessingPipeline
 from sigma.processing.transformations import *
 from sigma.processing.transformations import (
@@ -3905,15 +3908,12 @@ correlation:
 """
 
 
-@pytest.fixture
-def small_rule_growth_limits(monkeypatch):
-    monkeypatch.setattr(DetectionItemTransformation, "max_rule_elements", 100, raising=False)
-    monkeypatch.setattr(DetectionItemTransformation, "max_rule_string_length", 1000, raising=False)
+LIMITS_POLICY = SigmaPolicy(max_rule_elements=100, max_rule_string_length=1000)
 
 
-def limits_pipeline(items: str) -> ProcessingPipeline:
+def limits_pipeline(items: str, policy: SigmaPolicy | None = LIMITS_POLICY) -> ProcessingPipeline:
     return ProcessingPipeline.from_yaml(
-        "name: Test\npriority: 10\ntransformations:\n" + items, policy=None
+        "name: Test\npriority: 10\ntransformations:\n" + items, policy=policy
     )
 
 
@@ -3933,7 +3933,7 @@ def limits_leaves(detection: SigmaDetection):
             yield item
 
 
-def test_chained_map_string_limited(small_rule_growth_limits):
+def test_chained_map_string_limited():
     p = limits_pipeline(
         "  - type: set_value\n    value: x\n"
         + limits_repeat("  - type: map_string\n    mapping:\n      x: [x, x, x, x]\n", 4)
@@ -3942,7 +3942,7 @@ def test_chained_map_string_limited(small_rule_growth_limits):
         p.apply(limits_rule())
 
 
-def test_map_string_limit_enforced_while_values_are_added(small_rule_growth_limits, monkeypatch):
+def test_map_string_limit_enforced_while_values_are_added(monkeypatch):
     calls = []
     apply_string_value = MapStringTransformation.apply_string_value
 
@@ -3963,7 +3963,7 @@ def test_map_string_limit_enforced_while_values_are_added(small_rule_growth_limi
     assert len(calls) == 1 + 2
 
 
-def test_chained_value_placeholders_limited(small_rule_growth_limits):
+def test_chained_value_placeholders_limited():
     p = limits_pipeline(
         "  - type: add_condition\n    conditions:\n      Z|expand: '%a%%b%%c%%d%'\n"
         "  - type: value_placeholders\n    include: [a]\n"
@@ -3976,7 +3976,7 @@ def test_chained_value_placeholders_limited(small_rule_growth_limits):
         p.apply(limits_rule())
 
 
-def test_chained_field_prefix_mapping_detection_items_limited(small_rule_growth_limits):
+def test_chained_field_prefix_mapping_detection_items_limited():
     p = limits_pipeline(
         limits_repeat(
             "  - type: field_name_prefix_mapping\n    mapping:\n      '': ['', '']\n",
@@ -3987,7 +3987,7 @@ def test_chained_field_prefix_mapping_detection_items_limited(small_rule_growth_
         p.apply(limits_rule())
 
 
-def test_chained_field_mapping_field_reference_values_limited(small_rule_growth_limits):
+def test_chained_field_mapping_field_reference_values_limited():
     p = limits_pipeline(
         "  - type: add_condition\n    conditions:\n      Y|fieldref: X\n"
         + limits_repeat("  - type: field_name_mapping\n    mapping:\n      X: [X, X]\n", 8)
@@ -3996,7 +3996,7 @@ def test_chained_field_mapping_field_reference_values_limited(small_rule_growth_
         p.apply(limits_rule())
 
 
-def test_chained_field_mapping_rule_fields_limited(small_rule_growth_limits):
+def test_chained_field_mapping_rule_fields_limited():
     p = limits_pipeline(
         limits_repeat("  - type: field_name_mapping\n    mapping:\n      X: [X, X]\n", 8)
     )
@@ -4004,7 +4004,7 @@ def test_chained_field_mapping_rule_fields_limited(small_rule_growth_limits):
         p.apply(limits_rule())
 
 
-def test_chained_field_mapping_group_by_limited(small_rule_growth_limits):
+def test_chained_field_mapping_group_by_limited():
     p = limits_pipeline(
         limits_repeat("  - type: field_name_mapping\n    mapping:\n      X: [X, X]\n", 8)
     )
@@ -4013,7 +4013,7 @@ def test_chained_field_mapping_group_by_limited(small_rule_growth_limits):
         p.apply(correlation)
 
 
-def test_chained_extract_fields_limited(small_rule_growth_limits):
+def test_chained_extract_fields_limited():
     p = limits_pipeline(
         limits_repeat("  - type: extract_fields\n    regex: '(?P<a>(?P<b>.*))'\n", 8)
     )
@@ -4022,7 +4022,7 @@ def test_chained_extract_fields_limited(small_rule_growth_limits):
 
 
 @pytest.mark.parametrize("skip_special", [False, True])
-def test_chained_replace_string_limited(small_rule_growth_limits, skip_special):
+def test_chained_replace_string_limited(skip_special):
     p = limits_pipeline(
         limits_repeat(
             "  - type: replace_string\n    regex: '.'\n    replacement: xx\n"
@@ -4034,7 +4034,7 @@ def test_chained_replace_string_limited(small_rule_growth_limits, skip_special):
         p.apply(limits_rule())
 
 
-def test_replace_string_limit_enforced_within_one_value(small_rule_growth_limits):
+def test_replace_string_limit_enforced_within_one_value():
     p = limits_pipeline(
         "  - type: replace_string\n    regex: '.'\n    replacement: '" + "x" * 500 + "'\n"
     )
@@ -4042,7 +4042,7 @@ def test_replace_string_limit_enforced_within_one_value(small_rule_growth_limits
         p.apply(limits_rule())
 
 
-def test_nested_pipeline_limited(small_rule_growth_limits):
+def test_nested_pipeline_limited():
     p = limits_pipeline(
         "  - type: nest\n    items:\n"
         "      - type: set_value\n        value: x\n"
@@ -4055,7 +4055,7 @@ def test_nested_pipeline_limited(small_rule_growth_limits):
         p.apply(limits_rule())
 
 
-def test_growth_below_limit_allowed(small_rule_growth_limits):
+def test_growth_below_limit_allowed():
     p = limits_pipeline(
         "  - type: set_value\n    value: x\n"
         + limits_repeat("  - type: map_string\n    mapping:\n      x: [x, x]\n", 5)
@@ -4065,7 +4065,7 @@ def test_growth_below_limit_allowed(small_rule_growth_limits):
     assert [len(item.value) for item in limits_leaves(r.detection.detections["sel"])] == [32, 32]
 
 
-def test_large_rule_without_growth_allowed(small_rule_growth_limits):
+def test_large_rule_without_growth_allowed():
     values = "\n".join(f"            - value{i}" for i in range(200))
     r = SigmaCollection.from_yaml(f"""
 title: Test
@@ -4093,7 +4093,7 @@ detection:
     assert len(r.fields) == 200
 
 
-def test_limit_error_collected_by_backend(small_rule_growth_limits):
+def test_limit_error_collected_by_backend():
     p = limits_pipeline(
         "  - type: set_value\n    value: x\n"
         + limits_repeat("  - type: map_string\n    mapping:\n      x: [x, x, x, x]\n", 4)
@@ -4102,3 +4102,229 @@ def test_limit_error_collected_by_backend(small_rule_growth_limits):
     collection = SigmaCollection.from_yaml(LIMITS_RULE)
     assert backend.convert(collection) == []
     assert isinstance(backend.errors[0][1], SigmaTransformationError)
+
+
+GROWING_ITEMS = "  - type: set_value\n    value: x\n" + limits_repeat(
+    "  - type: map_string\n    mapping:\n      x: [x, x, x, x]\n", 4
+)  # grows one value to 256 values
+
+
+def test_rule_growth_limit_defaults():
+    policy = SigmaPolicy()
+    assert policy.max_rule_elements == 100000
+    assert policy.max_rule_string_length == 1000000
+
+
+def test_rule_growth_limit_default_policy_rejects_unbounded_growth():
+    p = limits_pipeline(
+        "  - type: set_value\n    value: x\n"
+        + limits_repeat(
+            "  - type: map_string\n    mapping:\n      x: [x, x, x, x, x, x, x, x]\n", 8
+        ),
+        policy=None,
+    )
+    with pytest.raises(SigmaTransformationError, match="limit"):
+        p.apply(limits_rule())
+
+
+def test_rule_growth_raised_limit_allows_growth():
+    with pytest.raises(SigmaTransformationError, match="limit"):
+        limits_pipeline(GROWING_ITEMS).apply(limits_rule())
+    policy = SigmaPolicy(max_rule_elements=1000, max_rule_string_length=10000)
+    r = limits_pipeline(GROWING_ITEMS, policy=policy).apply(limits_rule())
+    assert len(next(limits_leaves(r.detection.detections["sel"])).value) == 256
+
+
+def test_rule_growth_lowered_limit_rejects_earlier():
+    policy = SigmaPolicy(max_rule_elements=10, max_rule_string_length=1000)
+    p = limits_pipeline(
+        "  - type: set_value\n    value: x\n"
+        + limits_repeat("  - type: map_string\n    mapping:\n      x: [x, x]\n", 4),
+        policy=policy,
+    )
+    with pytest.raises(SigmaTransformationError, match="10 detection items"):
+        p.apply(limits_rule())
+    # the same pipeline stays below the default limits of the small test policy
+    limits_pipeline(
+        "  - type: set_value\n    value: x\n"
+        + limits_repeat("  - type: map_string\n    mapping:\n      x: [x, x]\n", 4),
+    ).apply(limits_rule())
+
+
+def test_rule_string_length_limit_from_policy():
+    policy = SigmaPolicy(max_rule_elements=None, max_rule_string_length=50)
+    p = limits_pipeline(
+        "  - type: replace_string\n    regex: '.'\n    replacement: xx\n" * 6, policy=policy
+    )
+    with pytest.raises(SigmaTransformationError, match="50 characters"):
+        p.apply(limits_rule())
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        SigmaPolicy(max_rule_elements=None, max_rule_string_length=None),
+        SigmaPolicy(max_rule_elements=None, max_rule_string_length=10**9),
+    ],
+)
+def test_rule_growth_limit_none_disables_element_limit(policy):
+    r = limits_pipeline(GROWING_ITEMS, policy=policy).apply(limits_rule())
+    assert len(next(limits_leaves(r.detection.detections["sel"])).value) == 256
+
+
+def test_rule_growth_limit_none_disables_string_length_limit():
+    policy = SigmaPolicy(max_rule_elements=10**9, max_rule_string_length=None)
+    r = limits_pipeline(
+        "  - type: replace_string\n    regex: '.'\n    replacement: xxxxxxxxxx\n" * 3, policy=policy
+    ).apply(limits_rule())
+    assert len(str(next(limits_leaves(r.detection.detections["sel"])).value[0])) > 1000
+
+
+def test_rule_growth_limit_none_disables_field_list_limit():
+    items = limits_repeat("  - type: field_name_mapping\n    mapping:\n      X: [X, X]\n", 8)
+    with pytest.raises(SigmaTransformationError, match="limit"):
+        limits_pipeline(items).apply(limits_rule())
+    r = limits_pipeline(items, policy=SigmaPolicy(max_rule_elements=None)).apply(limits_rule())
+    assert len(r.fields) == 256
+    correlation = SigmaCollection.from_yaml(LIMITS_CORRELATION).rules[1]
+    limits_pipeline(items, policy=SigmaPolicy(max_rule_elements=None)).apply(correlation)
+    assert len(correlation.group_by) == 256
+
+
+def test_rule_growth_limit_field_list_from_policy():
+    items = limits_repeat("  - type: field_name_mapping\n    mapping:\n      X: [X, X]\n", 5)
+    limits_pipeline(items, policy=SigmaPolicy(max_rule_elements=100)).apply(limits_rule())
+    with pytest.raises(SigmaTransformationError, match="limit"):
+        limits_pipeline(items, policy=SigmaPolicy(max_rule_elements=16)).apply(limits_rule())
+
+
+def test_rule_growth_limit_without_pipeline_uses_default_policy(monkeypatch):
+    import sigma.policy
+
+    monkeypatch.setattr(sigma.policy, "default_policy", LIMITS_POLICY)
+    rule = limits_rule()
+    transformation = SetValueTransformation("x")
+    transformation.apply(rule)
+    item = next(limits_leaves(rule.detection.detections["sel"]))
+    item.value = [SigmaString("x")] * 99
+
+    class Grow(DetectionItemTransformation):
+        def apply_detection_item(self, detection_item):
+            return dataclasses.replace(detection_item, value=[SigmaString("y")] * 200)
+
+    with pytest.raises(SigmaTransformationError, match="limit"):
+        Grow().apply(rule)
+
+
+def test_rule_growth_limit_nested_pipeline_uses_enclosing_policy():
+    items = (
+        "  - type: nest\n    items:\n      - type: set_value\n        value: x\n"
+        + limits_repeat(
+            "      - type: map_string\n        mapping:\n          x: [x, x, x, x]\n", 4
+        )
+    )
+    with pytest.raises(SigmaTransformationError, match="limit"):
+        limits_pipeline(items).apply(limits_rule())
+    r = limits_pipeline(items, policy=SigmaPolicy(max_rule_elements=None)).apply(limits_rule())
+    assert len(next(limits_leaves(r.detection.detections["sel"])).value) == 256
+    # a policy of the nested pipeline definition is not taken from YAML, the enclosing one counts
+    with pytest.raises(SigmaTransformationError, match="limit"):
+        limits_pipeline(items.replace("type: nest", "type: nest\n    policy: {}")).apply(
+            limits_rule()
+        )
+
+
+def test_rule_growth_limit_merged_pipelines_with_equal_policy():
+    p = limits_pipeline("  - type: set_value\n    value: x\n") + limits_pipeline(
+        limits_repeat("  - type: map_string\n    mapping:\n      x: [x, x, x, x]\n", 4)
+    )
+    assert p.policy == LIMITS_POLICY
+    with pytest.raises(SigmaTransformationError, match="limit"):
+        p.apply(limits_rule())
+
+
+def test_rule_growth_limit_regular_expression_pattern_counted():
+    rule = limits_rule()
+    item = next(limits_leaves(rule.detection.detections["sel"]))
+    item.value = [SigmaRegularExpression("a" * 2000)]
+    with pytest.raises(SigmaTransformationError, match="characters"):
+        # growth by the replacement of a value by a longer regular expression
+        class Grow(DetectionItemTransformation):
+            def apply_detection_item(self, detection_item):
+                return dataclasses.replace(
+                    detection_item, value=[SigmaRegularExpression("a" * 4000)]
+                )
+
+        policy = SigmaPolicy(max_rule_string_length=3000)
+        pipeline = ProcessingPipeline(items=[ProcessingItem(Grow())], policy=policy)
+        pipeline.apply(rule)
+
+
+class GrowSynchronized(DetectionItemTransformation):
+    """Transformation applied by two threads. The growing thread transforms its rule only after
+    the other thread has finished applying the same transformation instance."""
+
+    def __init__(self):
+        super().__init__()
+        self.growing_started = threading.Event()
+        self.other_done = threading.Event()
+        self.budgets: list = []
+
+    def apply_detection_item(self, detection_item):
+        if detection_item.value and str(detection_item.value[0]) == "grow":
+            self.growing_started.set()
+            assert self.other_done.wait(10)
+            self.budgets.append(self._budget)
+            return dataclasses.replace(detection_item, value=[SigmaString("y")] * 500)
+        return None
+
+
+def test_rule_growth_budget_is_not_shared_between_threads(monkeypatch):
+    import sigma.policy
+
+    monkeypatch.setattr(sigma.policy, "default_policy", LIMITS_POLICY)
+    transformation = GrowSynchronized()
+    growing_rule = limits_rule()
+    next(limits_leaves(growing_rule.detection.detections["sel"])).value = [SigmaString("grow")]
+    other_rule = limits_rule()
+    errors: list[Exception] = []
+
+    def grow():
+        try:
+            transformation.apply(growing_rule)
+        except Exception as e:
+            errors.append(e)
+
+    def other():
+        assert transformation.growing_started.wait(10)
+        transformation.apply(other_rule)
+        transformation.other_done.set()
+
+    threads = [threading.Thread(target=grow), threading.Thread(target=other)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    assert [type(e) for e in errors] == [SigmaTransformationError]
+    assert transformation.budgets[0] is not None
+    assert transformation._budget is None
+
+
+def test_rule_growth_budget_restored_after_nested_apply(monkeypatch):
+    import sigma.policy
+
+    monkeypatch.setattr(sigma.policy, "default_policy", LIMITS_POLICY)
+    seen = []
+
+    class Reentrant(DetectionItemTransformation):
+        def apply_detection_item(self, detection_item):
+            outer = self._budget
+            if not seen:
+                seen.append(outer)
+                self.apply(limits_rule())
+                seen.append(self._budget is outer)
+            return None
+
+    Reentrant().apply(limits_rule())
+    assert seen[0] is not None
+    assert seen[1] is True

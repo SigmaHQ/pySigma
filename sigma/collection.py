@@ -365,6 +365,7 @@ class SigmaCollection:
         on_load: Callable[[Path, SigmaCollection], SigmaCollection | None] | None = None,
         recursion_pattern: str = "**/*.yml",
         resolve_references: bool = True,
+        policy: "SigmaPolicy | None" = None,
     ) -> Self:
         """
         Load a ruleset from a list of files or directories and construct a :class:`SigmaCollection`
@@ -382,6 +383,8 @@ class SigmaCollection:
         function and it is expected to return a :class:`SigmaCollection` object that is merged in
         the collection of the ruleset or ``None`` if the generated collection should be skipped.
         :param recursion_pattern: Pattern used to recurse into directories, defaults to ``**/*.yml``.
+        :param policy: :class:`sigma.policy.SigmaPolicy` used for parsing the rules, defaults to
+        ``sigma.policy.default_policy``.
 
         :return: :class:`SigmaCollection` of all sigma rules contained in given paths.
 
@@ -411,6 +414,7 @@ class SigmaCollection:
                         source=SigmaRuleLocation(result_path),
                         collect_filters=True,
                         resolve_references=False,
+                        policy=policy,
                     )
                 if (
                     on_load is not None

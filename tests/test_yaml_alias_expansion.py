@@ -331,3 +331,11 @@ def test_collection_repeat_legitimate_use_accepted():
     )
     collection = SigmaCollection.from_yaml(yaml_str)
     assert len(collection.rules) == 151
+
+
+def test_load_ruleset_passes_policy(tmp_path):
+    rule_file = tmp_path / "rules.yml"
+    rule_file.write_text(global_collection_yaml("".join(f"k{i}: v\n" for i in range(20)), 10))
+    assert len(SigmaCollection.load_ruleset([rule_file]).rules) == 10
+    with pytest.raises(SigmaCollectionError, match=EXPANSION_ERROR):
+        SigmaCollection.load_ruleset([rule_file], policy=SigmaPolicy(max_collection_expansion=100))

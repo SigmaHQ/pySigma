@@ -435,3 +435,54 @@ def test_re_modifier_default_policy_rejects_lookahead() -> None:
 
     with pytest.raises(SigmaRegularExpressionError):
         SigmaRule.from_yaml(lookahead_rule_yaml)
+
+
+RULE_EXPANSION_LIMITS = (
+    "max_collection_expansion",
+    "max_condition_nodes",
+    "max_correlation_query_length",
+    "max_modifier_growth",
+)
+
+
+def test_rule_expansion_limit_defaults_in_profiles() -> None:
+    for policy in (SigmaPolicy(), SafePolicy, TrustedPolicy, default_policy):
+        assert policy.max_collection_expansion == 1_000_000
+        assert policy.max_condition_nodes == 100_000
+        assert policy.max_correlation_query_length == 1_000_000
+        assert policy.max_modifier_growth == 100_000
+
+
+@pytest.mark.parametrize("value", [None, 1, 5_000_000])
+def test_rule_expansion_limit_accepts_positive_integers_and_none(value: int | None) -> None:
+    policy = SigmaPolicy(**{name: value for name in RULE_EXPANSION_LIMITS})  # type: ignore[arg-type]
+    for name in RULE_EXPANSION_LIMITS:
+        assert getattr(policy, name) == value
+
+
+@pytest.mark.parametrize("value", [0, -1, True, False, 1.5, "10"])
+@pytest.mark.parametrize("name", RULE_EXPANSION_LIMITS)
+def test_rule_expansion_limit_rejects_invalid_values(name: str, value: object) -> None:
+    with pytest.raises(SigmaPolicyError, match=name):
+        SigmaPolicy(**{name: value})  # type: ignore[arg-type]
+
+
+def test_processing_pipeline_add_keeps_equal_rule_expansion_limits() -> None:
+    from sigma.processing.pipeline import ProcessingPipeline
+
+    policy = SigmaPolicy(max_collection_expansion=None, max_modifier_growth=10)
+    merged = ProcessingPipeline(policy=policy) + ProcessingPipeline(
+        policy=SigmaPolicy(max_collection_expansion=None, max_modifier_growth=10)
+    )
+    assert merged.policy == policy
+    assert (ProcessingPipeline(policy=policy) + ProcessingPipeline()).policy == policy
+
+
+@pytest.mark.parametrize("name", RULE_EXPANSION_LIMITS)
+def test_processing_pipeline_add_raises_on_rule_expansion_limit_mismatch(name: str) -> None:
+    from sigma.processing.pipeline import ProcessingPipeline
+
+    with pytest.raises(SigmaPolicyError):
+        ProcessingPipeline(policy=SigmaPolicy(**{name: 10})) + ProcessingPipeline(  # type: ignore[arg-type]
+            policy=SigmaPolicy(**{name: 20})  # type: ignore[arg-type]
+        )

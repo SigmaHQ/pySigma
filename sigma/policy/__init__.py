@@ -26,7 +26,7 @@ class SigmaPolicy:
     vars_allowed_paths: tuple[str, ...] | None = None
     allow_external_sources: bool = False
     max_collection_expansion: int | None = 500_000
-    max_condition_nodes: int | None = 100_000
+    max_condition_nodes: int | None = 50_000
     max_correlation_query_length: int | None = 1_000_000
     max_modifier_growth: int | None = 100_000
 

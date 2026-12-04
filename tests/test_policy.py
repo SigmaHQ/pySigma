@@ -447,7 +447,7 @@ RULE_EXPANSION_LIMITS = (
 
 def test_rule_expansion_limit_defaults_in_profiles() -> None:
     for policy in (SigmaPolicy(), SafePolicy, TrustedPolicy, default_policy):
-        assert policy.max_collection_expansion == 1_000_000
+        assert policy.max_collection_expansion == 500_000
         assert policy.max_condition_nodes == 100_000
         assert policy.max_correlation_query_length == 1_000_000
         assert policy.max_modifier_growth == 100_000

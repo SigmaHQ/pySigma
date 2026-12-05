@@ -180,13 +180,24 @@ class SigmaDetectionItem(ProcessingItemTrackingMixin, ParentChainMixin):
         else:
             val_list = val
 
+        # Regular expressions are kept as raw strings, so they must be strings in the rule. Other
+        # types are rejected instead of converted because the conversion would be lossy, e.g. YAML
+        # true would become "True" and 1.50 would become "1.5".
+        if SigmaRegularExpressionModifier in modifiers:
+            for v in val_list:
+                if not isinstance(v, str):
+                    raise sigma_exceptions.SigmaTypeError(
+                        "Regular expression modifier requires a string value, got "
+                        + f"{type(v).__name__} value '{v}'. Quote the value to use it as "
+                        + "regular expression.",
+                        source=source,
+                    )
+
         # Map Python types to Sigma typing classes
         sigma_val = [
             (
-                SigmaString.from_str(
-                    cast("str", v),
-                )  # The string type is ensured previously by the 're' modifier.
-                if SigmaRegularExpressionModifier in modifiers
+                SigmaString.from_str(v)
+                if SigmaRegularExpressionModifier in modifiers and isinstance(v, str)
                 else sigma_type(v)
             )
             for v in val_list

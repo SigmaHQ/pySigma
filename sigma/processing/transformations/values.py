@@ -16,6 +16,7 @@ from sigma.processing.transformations.base import (
     DetectionItemTransformation,
     StringValueTransformation,
     ValueTransformation,
+    _detection_size,
 )
 from sigma.rule import SigmaDetection, SigmaDetectionItem
 from sigma.exceptions import (
@@ -239,15 +240,29 @@ class ReplaceStringTransformation(StringValueTransformation):
     def apply_string_value(self, field: str | None, val: SigmaString) -> SigmaString:
         if isinstance(val, SigmaString):
             if self.skip_special:
+                grown = 0
+
+                def replace_part(s: str) -> str:
+                    nonlocal grown
+                    for match in self.regex_finditer(self.regex, s):
+                        grown += len(match.expand(self.replacement)) - (match.end() - match.start())
+                        self._check_growth(grown)
+                    return self.regex_sub(self.regex, self.replacement, s)
+
                 return val.map_parts(
-                    lambda s: self.regex_sub(
-                        self.regex, self.replacement, cast(str, s)
+                    lambda s: replace_part(
+                        cast(str, s)
                     ),  # filter function in second parameter ensures str type.
                     lambda p: isinstance(p, str),
                     self.interpret_special,
                 )
             else:
                 return self._replace_plain(val)
+
+    def _check_growth(self, grown: int) -> None:
+        """Check the growth of a replaced value against the rule growth budget."""
+        if self._budget is not None:
+            self._budget.check(string_length=grown)
 
     def _parse_plain(self, plain: str, placeholders: bool) -> list[SigmaStringPartType]:
         """
@@ -286,30 +301,41 @@ class ReplaceStringTransformation(StringValueTransformation):
 
         placeholders = val.contains_placeholder()
         result: list[SigmaStringPartType] = []
-        pending = ""  # replaced plain text that still has to be parsed
+        pending: list[str] = []  # replaced plain text that still has to be parsed
+        first_span = 0  # spans before this index end before the current position
 
         def flush_pending() -> None:
-            nonlocal pending
-            if pending:
-                result.extend(self._parse_plain(pending, placeholders))
-                pending = ""
+            text = "".join(pending)
+            pending.clear()
+            if text:
+                result.extend(self._parse_plain(text, placeholders))
 
         def keep_original(start: int, end: int) -> None:
             """Take over the original parts between the plain string positions start and end."""
-            nonlocal pending
-            for span_start, span_end, part in spans:
-                if span_end <= start or span_start >= end:
+            nonlocal first_span
+            # Positions only increase, so spans that end before start are never needed again.
+            while first_span < len(spans) and spans[first_span][1] <= start:
+                first_span += 1
+            for i in range(first_span, len(spans)):
+                span_start, span_end, part = spans[i]
+                if span_start >= end:
+                    break
+                if span_end <= start:
                     continue
                 if span_start >= start and span_end <= end:
                     flush_pending()
                     result.append(part)
                 else:  # part only partially outside of a match: parse with the replaced text
-                    pending += plain[max(span_start, start) : min(span_end, end)]
+                    pending.append(plain[max(span_start, start) : min(span_end, end)])
 
         pos = 0
+        grown = 0
         for match in self.regex_finditer(self.regex, plain):
             keep_original(pos, match.start())
-            pending += match.expand(self.replacement)
+            replacement = match.expand(self.replacement)
+            grown += len(replacement) - (match.end() - match.start())
+            self._check_growth(grown)
+            pending.append(replacement)
             pos = match.end()
         keep_original(pos, len(plain))
         flush_pending()
@@ -616,6 +642,9 @@ class ExtractFieldsTransformation(DetectionItemTransformation):
             return None
 
         value_detections: list[SigmaDetectionItem | SigmaDetection] = []
+        before = _detection_size(detection_item)
+        grown_elements = -before[0]
+        grown_length = -before[1]
 
         for val in detection_item.value:
             plain = val.to_plain()
@@ -651,9 +680,13 @@ class ExtractFieldsTransformation(DetectionItemTransformation):
                 )
 
             if items:
-                value_detections.append(
-                    SigmaDetection(detection_items=items, item_linking=ConditionAND)
-                )
+                value_detection = SigmaDetection(detection_items=items, item_linking=ConditionAND)
+                value_detections.append(value_detection)
+                if self._budget is not None:
+                    elements, length = _detection_size(value_detection)
+                    grown_elements += elements
+                    grown_length += length
+                    self._budget.check(grown_elements, grown_length)
 
         if not value_detections:
             return None

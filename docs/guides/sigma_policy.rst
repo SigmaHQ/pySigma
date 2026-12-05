@@ -25,6 +25,7 @@ The effective policy is used by:
 * Jinja template vars loading
 * template path restrictions for YAML or dictionary-defined templates
 * external source placeholder transformations
+* growth limits for rules transformed by detection item transformations
 * limits for the expansion of rules and collections during parsing, condition postprocessing and
   correlation rule conversion
 
@@ -59,6 +60,18 @@ Settings
    Enables transformations that load data from local files, HTTP endpoints, or command output.
    These transformations are disabled by default.
 
+``max_rule_elements``
+   Maximum number of detection items and values a detection item transformation may grow a rule
+   to. It is also the maximum number of entries of the ``fields`` and ``group-by`` lists after
+   field name mappings. Defaults to 100,000. ``None`` disables the limit. The value must be a
+   positive integer or ``None``, otherwise a ``SigmaPolicyError`` is raised.
+
+``max_rule_string_length``
+   Maximum total length in characters of the string values a detection item transformation may
+   grow a rule to. Defaults to 1,000,000. ``None`` disables the limit. The value must be a
+   positive integer or ``None``, otherwise a ``SigmaPolicyError`` is raised. Both limits are
+   absolute limits for a whole rule, see :doc:`/reference/transformations` for the details.
+
 ``max_collection_expansion``
    Maximum number of nodes that the ``global`` and ``repeat`` collection actions may add to a
    collection by merging documents into the following rules. Defaults to 500,000 (about one
@@ -88,8 +101,8 @@ Settings
    :doc:`/reference/modifiers`.
 
 If two pipelines with different policies are added, the stricter limit wins: the smaller value is
-used for each of the four limits above independently and ``None`` (no limit) counts as infinity, so
-``None`` and 500 result in 500 and 100 and 500 in 100. This doesn't depend on the order of the
+used for each of the six limits above independently and ``None`` (no limit) counts as infinity,
+so ``None`` and 500 result in 500 and 100 and 500 in 100. This doesn't depend on the order of the
 pipelines. Policy differences in other settings are handled as before.
 
 Effective Policy Resolution

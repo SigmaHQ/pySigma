@@ -186,6 +186,49 @@ def test_string_placeholders_replace_max_expansion():
         )
 
 
+def test_string_placeholders_replace_each_result_built_once(monkeypatch):
+    calls = {"callback": 0, "merge": 0}
+    merge_strs = SigmaString._merge_strs
+
+    def counting_merge_strs(self):
+        calls["merge"] += 1
+        return merge_strs(self)
+
+    def callback(p):
+        calls["callback"] += 1
+        if p.name == "a":
+            yield p  # keep placeholder for later processing
+        else:
+            yield from ["0", "1"]
+
+    s = SigmaString("%a%" * 100 + "x*" * 100 + "%b%").insert_placeholders()
+    monkeypatch.setattr(SigmaString, "_merge_strs", counting_merge_strs)
+    results = s.replace_placeholders(callback)
+    assert len(results) == 2
+    assert results[0].s[:100] == [Placeholder("a")] * 100
+    assert results[0].s[-2:] == [SpecialChars.WILDCARD_MULTI, "0"]
+    assert calls == {"callback": 101, "merge": 2}
+
+
+def test_string_placeholders_replace_no_values():
+    assert (
+        SigmaString("%a%%b%")
+        .insert_placeholders()
+        .replace_placeholders(lambda p: iter([] if p.name == "b" else ["0"] * 300))
+        == []
+    )
+
+
+def test_string_placeholders_replace_max_expansion_before_building(monkeypatch):
+    def fail_merge_strs(self):
+        raise AssertionError("result built before expansion limit was checked")
+
+    s = SigmaString("%a%%b%").insert_placeholders()
+    monkeypatch.setattr(SigmaString, "_merge_strs", fail_merge_strs)
+    with pytest.raises(SigmaValueError, match="Placeholder expansion exceeds maximum of 200 items"):
+        s.replace_placeholders(lambda p: iter([str(i) for i in range(15)]))
+
+
 def test_string_placeholders_escape():
     # Backslashes before % signs are kept as literal characters; the placeholder %var%
     # is still found because it has no backslash before its closing %.

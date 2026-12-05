@@ -53,6 +53,7 @@ from sigma.exceptions import (
 )
 import yaml
 
+from sigma.policy import check_output_size
 from sigma.types import SigmaFieldReference, SigmaType
 
 if TYPE_CHECKING:
@@ -974,16 +975,23 @@ class ProcessingPipeline:
         return rule
 
     def postprocess_query(self, rule: SigmaRule | SigmaCorrelationRule, query: Any) -> Any:
-        """Post-process queries with postprocessing_items."""
+        """Post-process queries with postprocessing_items. The query resulting from each item is
+        limited to the max_query_size of the pipeline's policy."""
+        max_query_size = self.resolve_policy().max_query_size
         for item in self.postprocessing_items:
             query, applied = item.apply(rule, query)
+            check_output_size(query, max_query_size, "Postprocessed query")
             if applied and (itid := item.identifier):
                 self.applied_ids.add(itid)
         return query
 
     def finalize(self, output: Any) -> Any:
+        """Finalize output with finalizers. The output resulting from each finalizer is limited to
+        the max_output_size of the pipeline's policy."""
+        max_output_size = self.resolve_policy().max_output_size
         for finalizer in self.finalizers:
             output = finalizer.apply(output)
+            check_output_size(output, max_output_size, "Finalized output")
         return output
 
     def track_field_processing_items(

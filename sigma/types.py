@@ -1238,7 +1238,11 @@ class SigmaQueryExpression(NoPlainConversionMixin, SigmaType):
             raise SigmaValueError(
                 f"Query expression '{ self.expr }' has a field placeholder but no field was given in finalization"
             )
-        return self.expr.format(field=field, id=self.id)
+        # The expression can originate from a processing pipeline. It is formatted in a sandboxed
+        # way that refuses format specifications with large widths or precisions.
+        from sigma.processing.templates import format_simple_template
+
+        return format_simple_template(self.expr, field=field, id=self.id)
 
 
 @dataclass

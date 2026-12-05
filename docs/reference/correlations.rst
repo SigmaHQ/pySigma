@@ -4,6 +4,17 @@ Correlations
 The correlations module handles Sigma correlation rules that combine multiple detection
 rules with temporal or statistical conditions.
 
+Query Length Limit
+------------------
+
+A correlation rule can reference other correlation rules and their queries are embedded into the
+query of the referencing rule, so the query size can double with each nesting level. The total
+length of the converted queries of the rules that a correlation rule references is limited by
+``max_correlation_query_length`` of the policy of the processing pipeline of the backend (default
+10,000,000 characters, ``None`` disables the limit). Exceeding it raises a
+``SigmaConversionError`` during conversion. The limit is applied by backends that are based on
+``TextQueryBackend`` only, other backends have to implement their own limit.
+
 SigmaCorrelationRule
 --------------------
 

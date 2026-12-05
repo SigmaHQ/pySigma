@@ -237,7 +237,8 @@ class MatchCompiler:
             for flag in value.flags:
                 flags |= value.sigma_to_python_flags[flag]
             closures[var_name] = self._engine.compile(str(value.regexp), flags)
-            return _present(field_name, f"{var_name}.search(str(data[{field_name!r}])) is not None")
+            closures["_search"] = _search
+            return _present(field_name, f"_search({var_name}, data[{field_name!r}])")
 
         elif isinstance(value, SigmaTimestampPart):
             # Must be checked before SigmaNumber (subclass): the number is a part of a
@@ -288,9 +289,8 @@ class MatchCompiler:
             var_name = f"_pat_{len(closures)}"
             closures[var_name] = self._engine.compile(regex_str, flags)
             # fullmatch, because "$" also matches before a trailing newline in Python's re
-            return _present(
-                field_name, f"{var_name}.fullmatch(str(data[{field_name!r}])) is not None"
-            )
+            closures["_search"] = _search
+            return _present(field_name, f"_search({var_name}, data[{field_name!r}], True)")
 
     @staticmethod
     def _check_placeholders(value: SigmaString) -> None:
@@ -340,14 +340,16 @@ class MatchCompiler:
                 regex_str = self._sigma_string_to_regex(value, anchored=False)
                 var_name = f"_kw_{len(closures)}"
                 closures[var_name] = self._engine.compile(regex_str, re.IGNORECASE | re.DOTALL)
-                return f"({var_name}.search(raw or '') is not None)"
+                closures["_search"] = _search
+                return f"_search({var_name}, raw or '')"
         elif isinstance(value, SigmaRegularExpression):
             var_name = f"_kw_{len(closures)}"
             flags = 0
             for flag in value.flags:
                 flags |= value.sigma_to_python_flags[flag]
             closures[var_name] = self._engine.compile(str(value.regexp), flags)
-            return f"({var_name}.search(raw or '') is not None)"
+            closures["_search"] = _search
+            return f"_search({var_name}, raw or '')"
         elif isinstance(value, SigmaExpansion):
             sub_parts = []
             for sub_val in value.values:
@@ -424,6 +426,23 @@ def _match_values(
     else:
         return predicate(data)
     return any(predicate({**data, field_name: item}) for item in values)
+
+
+def _search(pattern: Any, value: Any, full: bool = False) -> bool:
+    """
+    Search (or fully match, if ``full`` is set) the regular expression in the string representation
+    of an event value.
+
+    RE2 only accepts strings that can be encoded as UTF-8. Lone surrogates, as decoded from JSON
+    escapes like ``\\udc00`` or from invalid UTF-8 with the ``surrogateescape`` error handler,
+    are replaced by U+FFFD so the remaining value is still matched.
+    """
+    text = str(value)
+    try:
+        return (pattern.fullmatch(text) if full else pattern.search(text)) is not None
+    except UnicodeEncodeError:
+        text = text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+        return (pattern.fullmatch(text) if full else pattern.search(text)) is not None
 
 
 def _try_cidr(value: Any, network: Any) -> bool:

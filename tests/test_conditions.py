@@ -1,4 +1,5 @@
 import pytest
+from sigma.policy import SigmaPolicy
 from pyparsing import ParseResults
 from sigma.conditions import (
     ConditionItem,
@@ -704,3 +705,126 @@ def test_selector_no_wildcard_exact_match_no_prefix_collision():
     from sigma.conditions import ConditionOR
 
     assert not isinstance(parsed, ConditionOR)
+
+
+def condition_size_rule(values: int, references: int, policy: SigmaPolicy | None = None):
+    value_list = ", ".join(["a"] * values)
+    condition = " or ".join(["sel"] * references)
+    return SigmaRule.from_yaml(
+        f"""
+title: Test
+logsource:
+    category: test
+detection:
+    sel:
+        field: [{value_list}]
+    condition: {condition}
+""",
+        policy=policy,
+    )
+
+
+def test_condition_tree_size_limit():
+    # The advisory case: many references to a detection with many values.
+    rule = condition_size_rule(1000, 300)
+    with pytest.raises(SigmaConditionError, match="more than 50000 condition nodes"):
+        rule.detection.parsed_condition[0].parsed
+    rule = condition_size_rule(1000, 100)
+    with pytest.raises(SigmaConditionError, match="more than 50000 condition nodes"):
+        rule.detection.parsed_condition[0].parsed
+
+
+def test_condition_tree_size_limit_from_policy():
+    rule = condition_size_rule(100, 20, SigmaPolicy(max_condition_nodes=1000))
+    with pytest.raises(SigmaConditionError, match="more than 1000 condition nodes"):
+        rule.detection.parsed_condition[0].parsed
+
+
+def test_condition_tree_size_limit_disabled_by_policy():
+    rule = condition_size_rule(1000, 300, SigmaPolicy(max_condition_nodes=None))
+    assert isinstance(rule.detection.parsed_condition[0].parsed, ConditionOR)
+
+
+def test_condition_tree_size_limit_condition_list():
+    # The limit applies to all conditions of a rule together.
+    rule = SigmaRule.from_yaml(
+        """
+title: Test
+logsource:
+    category: test
+detection:
+    sel:
+        field: [%s]
+    condition:
+        - sel or sel or sel
+        - sel or sel or sel
+        - sel or sel or sel
+        - sel or sel or sel
+""" % ", ".join(["a"] * 100),
+        policy=SigmaPolicy(max_condition_nodes=1000),
+    )
+    with pytest.raises(SigmaConditionError, match="more than 1000 condition nodes"):
+        rule.detection.parsed_condition[0].parsed
+
+
+def test_condition_tree_size_limit_selector():
+    rule = SigmaRule.from_yaml(
+        """
+title: Test
+logsource:
+    category: test
+detection:
+    sel1:
+        field: [a, b, c, d, e, f, g, h, i, j]
+    sel2:
+        field: [a, b, c, d, e, f, g, h, i, j]
+    sel3:
+        field: [a, b, c, d, e, f, g, h, i, j]
+    condition: 1 of sel* and all of sel* and sel1 and sel2
+""",
+        policy=SigmaPolicy(max_condition_nodes=50),
+    )
+    with pytest.raises(SigmaConditionError, match="more than 50 condition nodes"):
+        rule.detection.parsed_condition[0].parsed
+
+
+def test_condition_tree_size_below_limit():
+    rule = condition_size_rule(100, 10)
+    assert isinstance(rule.detection.parsed_condition[0].parsed, ConditionOR)
+
+
+def test_condition_tree_size_single_reference_to_large_detection():
+    # A single reference doesn't multiply the values of a detection, e.g. a large list of IOCs.
+    rule = condition_size_rule(120_000, 1)
+    assert rule.detection.parsed_condition[0].parsed is not None
+
+
+def test_condition_tree_size_distinct_large_detections():
+    # Referencing different detections doesn't multiply anything, also with a selector.
+    values = ", ".join(["a"] * 60_000)
+    rule = SigmaRule.from_yaml(f"""
+title: Test
+logsource:
+    category: test
+detection:
+    sel1:
+        field: [{values}]
+    sel2:
+        field: [{values}]
+    sel3:
+        field: [a, b]
+    condition: 1 of sel* or not sel3
+""")
+    assert rule.detection.parsed_condition[0].parsed is not None
+
+
+def test_condition_tree_size_many_conditions():
+    # Accounting all conditions of a rule must not take quadratic time.
+    count = 1500
+    detections = "".join(f"    sel{i}:\n        field: v{i}\n" for i in range(count))
+    conditions = "".join(f"        - sel{i}\n" for i in range(count))
+    rule = SigmaRule.from_yaml(
+        f"title: Test\nlogsource:\n    category: test\ndetection:\n{detections}"
+        f"    condition:\n{conditions}"
+    )
+    assert all(condition.parsed is not None for condition in rule.detection.parsed_condition)

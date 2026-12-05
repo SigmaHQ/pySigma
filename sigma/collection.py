@@ -20,6 +20,8 @@ from sigma.exceptions import (
 from sigma.filters import SigmaFilter
 from sigma.rule import SigmaRule, SigmaRuleBase
 from sigma.rule.base import check_alias_expansion
+from sigma.rule.detection import EmptySigmaDetections
+from sigma.rule.logsource import EmptyLogSource
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -171,6 +173,43 @@ class SigmaCollection:
         parsed_rules: list[SigmaRule | SigmaCorrelationRule | SigmaFilter] = list()
         prev_rule = dict()
         global_rule: NestedDict = dict()
+        from sigma.policy import default_policy
+
+        max_expansion = (policy or default_policy).max_collection_expansion
+        expansion = 0  # nodes added to the collection by merging global and repeat documents
+        global_size = 0  # number of nodes of the global document expanded as tree
+        prev_size = 0  # upper bound of the nodes of the document that 'repeat' merges into
+
+        def expansion_exceeded(added_nodes: int) -> bool:
+            """
+            Account nodes that merging adds to the collection. The merged document is not
+            traversed: merging adds at most the nodes of the merged-in document, which is known
+            from the alias expansion check of the input documents. Returns True if the limit
+            max_collection_expansion of the policy is exceeded and raises the error unless
+            collect_errors is set. The (error-carrying) rule is parsed from the unmerged document
+            then, so that the collection contains a rule for every document.
+            """
+            nonlocal expansion
+            expansion += added_nodes
+            if max_expansion is None or expansion <= max_expansion:
+                return False
+            expansion_error = SigmaCollectionError(
+                "Collection actions 'global' and 'repeat' expand the collection to too many "
+                "nodes",
+                source=source,
+            )
+            if not collect_errors:
+                raise expansion_error
+            errors.append(expansion_error)
+            parsed_rules.append(
+                SigmaRule(
+                    logsource=EmptyLogSource(),
+                    detection=EmptySigmaDetections(),
+                    errors=[expansion_error],
+                    source=source,
+                )
+            )
+            return True
 
         for i, rule in zip(range(1, len(rules) + 1), rules):
             if rule is None:  # empty YAML document, e.g. from a trailing '---'
@@ -191,7 +230,7 @@ class SigmaCollection:
                     raise not_a_mapping
             else:
                 try:  # reject alias bombs before global/repeat merging walks the document
-                    check_alias_expansion(rule, SigmaCollectionError, source)
+                    rule_size = check_alias_expansion(rule, SigmaCollectionError, source)
                 except SigmaCollectionError as expansion_error:
                     if collect_errors:
                         errors.append(expansion_error)
@@ -219,8 +258,11 @@ class SigmaCollection:
                         parsed_rules.append(parsed_filter_rule)
                         errors.extend(parsed_filter_rule.errors)  # Propagate errors from rule
                     else:  # merge with global rule and parse as simple rule
+                        if global_rule and expansion_exceeded(global_size):
+                            continue
+                        merged_rule = deep_dict_update(rule, global_rule)
                         parsed_merged_rule = SigmaRule.from_dict(
-                            deep_dict_update(rule, global_rule),
+                            merged_rule,
                             collect_errors,
                             source,
                             policy=policy,
@@ -228,16 +270,25 @@ class SigmaCollection:
                         parsed_rules.append(parsed_merged_rule)
                         errors.extend(parsed_merged_rule.errors)  # Propagate errors from rule
                         prev_rule = rule
+                        prev_size = rule_size + global_size
                 elif action == "global":  # set global rule template
                     del rule["action"]
                     global_rule = rule
+                    global_size = rule_size
                     prev_rule = global_rule
+                    prev_size = global_size
                 elif action == "reset":  # remove global rule
                     global_rule = dict()
+                    global_size = 0
                 elif (
                     action == "repeat"
                 ):  # add content of current rule to previous rule and parse it
+                    if expansion_exceeded(prev_size):
+                        continue
+                    if prev_rule is global_rule:  # repeat directly after global modifies global
+                        global_size += rule_size
                     prev_rule = deep_dict_update(prev_rule, rule)
+                    prev_size += rule_size
                     parsed_rule = SigmaRule.from_dict(
                         prev_rule, collect_errors, source, policy=policy
                     )
@@ -314,6 +365,7 @@ class SigmaCollection:
         on_load: Callable[[Path, SigmaCollection], SigmaCollection | None] | None = None,
         recursion_pattern: str = "**/*.yml",
         resolve_references: bool = True,
+        policy: "SigmaPolicy | None" = None,
     ) -> Self:
         """
         Load a ruleset from a list of files or directories and construct a :class:`SigmaCollection`
@@ -331,6 +383,8 @@ class SigmaCollection:
         function and it is expected to return a :class:`SigmaCollection` object that is merged in
         the collection of the ruleset or ``None`` if the generated collection should be skipped.
         :param recursion_pattern: Pattern used to recurse into directories, defaults to ``**/*.yml``.
+        :param policy: :class:`sigma.policy.SigmaPolicy` used for parsing the rules, defaults to
+        ``sigma.policy.default_policy``.
 
         :return: :class:`SigmaCollection` of all sigma rules contained in given paths.
 
@@ -360,6 +414,7 @@ class SigmaCollection:
                         source=SigmaRuleLocation(result_path),
                         collect_filters=True,
                         resolve_references=False,
+                        policy=policy,
                     )
                 if (
                     on_load is not None

@@ -2,8 +2,9 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import dataclasses
+import threading
 import types
-from typing import Any, Iterable, Union, get_type_hints, TYPE_CHECKING
+from typing import Any, Iterable, cast, Union, get_type_hints, TYPE_CHECKING
 from dataclasses import dataclass, field, replace
 from sigma.conditions import ConditionOR
 from sigma.correlations import SigmaCorrelationCondition, SigmaCorrelationRule
@@ -14,9 +15,11 @@ from sigma.exceptions import (
     SigmaTransformationError,
 )
 from sigma.types import (
+    SigmaExpansion,
     SigmaString,
     SigmaType,
     SigmaFieldReference,
+    SigmaRegularExpression,
     SpecialChars,
 )
 
@@ -86,6 +89,120 @@ class PreprocessingTransformation(Transformation, ABC):
         self.processing_item_applied(rule)
 
 
+def _string_length(value: SigmaString) -> int:
+    """Number of characters of a string value, special characters count as one character."""
+    length = 0
+    for part in value.s:
+        length += len(part) if type(part) is str else 1
+    return length
+
+
+def _values_size(values: Iterable[SigmaType]) -> tuple[int, int]:
+    """
+    Return the number of values and their total string length. The length of SigmaString values
+    and the pattern length of regular expressions is counted, other value types count as one
+    element without length.
+    """
+    elements = 0
+    length = 0
+    for value in values:
+        value_type = type(value)
+        if value_type is SigmaString:  # fast path for the most frequent case
+            elements += 1
+            length += _string_length(cast(SigmaString, value))
+        elif isinstance(value, SigmaExpansion):
+            e, l = _values_size(value.values)
+            elements += e
+            length += l
+        else:
+            elements += 1
+            if isinstance(value, SigmaString):
+                length += _string_length(value)
+            elif isinstance(value, SigmaRegularExpression):
+                length += _string_length(value.regexp)
+    return elements, length
+
+
+def _detection_size(detection: SigmaDetection | SigmaDetectionItem) -> tuple[int, int]:
+    """
+    Return the size of a detection or detection item as number of elements (detection items and
+    values) and total string length of its values.
+    """
+    if isinstance(detection, SigmaDetection):
+        elements = 0
+        length = 0
+        for item in detection.detection_items:
+            e, l = _detection_size(item)
+            elements += e
+            length += l
+        return elements, length
+    e, l = _values_size(detection.value)
+    return e + 1, l
+
+
+# The budget of a transformation is kept per thread, so that threads that (unsupported, but
+# possible) share a transformation instance don't reset or use each other's budget.
+_active_budgets = threading.local()
+
+
+@dataclass
+class RuleGrowthBudget:
+    """
+    Tracks the size of a rule while a transformation is applied to it and raises a
+    SigmaTransformationError if the transformation grows it beyond the given limits. A rule that
+    is already larger than a limit may keep its size but not grow further.
+    """
+
+    elements: int
+    string_length: int
+    max_elements: int | None
+    max_string_length: int | None
+
+    @classmethod
+    def for_rule(
+        cls, rule: SigmaRule, max_elements: int | None, max_string_length: int | None
+    ) -> "RuleGrowthBudget":
+        elements = 0
+        length = 0
+        for detection in rule.detection.detections.values():
+            e, l = _detection_size(detection)
+            elements += e
+            length += l
+        return cls(
+            elements,
+            length,
+            None if max_elements is None else max(max_elements, elements),
+            None if max_string_length is None else max(max_string_length, length),
+        )
+
+    def check(self, elements: int = 0, string_length: int = 0) -> None:
+        """Raise if growing the rule by the given amounts would exceed a limit."""
+        if self.max_elements is not None and self.elements + elements > self.max_elements:
+            raise SigmaTransformationError(
+                "Transformation grows rule beyond the limit of "
+                f"{self.max_elements} detection items and values"
+            )
+        if (
+            self.max_string_length is not None
+            and self.string_length + string_length > self.max_string_length
+        ):
+            raise SigmaTransformationError(
+                "Transformation grows rule beyond the limit of "
+                f"{self.max_string_length} characters in string values"
+            )
+
+    def update(
+        self,
+        before: tuple[int, int],
+        after: SigmaDetection | SigmaDetectionItem,
+    ) -> None:
+        """Account the change of a detection item from size before to the detection after."""
+        elements, length = _detection_size(after)
+        self.check(elements - before[0], length - before[1])
+        self.elements += elements - before[0]
+        self.string_length += length - before[1]
+
+
 @dataclass
 class DetectionItemTransformation(PreprocessingTransformation):
     """
@@ -106,31 +223,82 @@ class DetectionItemTransformation(PreprocessingTransformation):
 
     processing_item: "ProcessingItem" | None = field(init=False, compare=False, default=None)
 
+    @property
+    def _budget(self) -> RuleGrowthBudget | None:
+        """Rule growth budget of the rule currently transformed by this thread, if any."""
+        budgets: dict[int, RuleGrowthBudget] | None = getattr(_active_budgets, "budgets", None)
+        return None if budgets is None else budgets.get(id(self))
+
+    @_budget.setter
+    def _budget(self, budget: RuleGrowthBudget | None) -> None:
+        budgets: dict[int, RuleGrowthBudget] = _active_budgets.__dict__.setdefault("budgets", {})
+        if budget is None:
+            budgets.pop(id(self), None)
+        else:
+            budgets[id(self)] = budget
+
+    def _growth_limits(self) -> tuple[int | None, int | None]:
+        """
+        Return the limits for the number of detection items and values and for the total length of
+        string values of a rule from the effective policy (None means unlimited).
+        """
+        from sigma.policy import default_policy
+
+        policy = default_policy if self._pipeline is None else self._pipeline.resolve_policy()
+        return policy.max_rule_elements, policy.max_rule_string_length
+
     @abstractmethod
     def apply_detection_item(
         self, detection_item: SigmaDetectionItem
     ) -> (SigmaDetection | SigmaDetectionItem) | None:
         """Apply transformation on detection item."""
 
+    def _size_before(self, detection_item: SigmaDetectionItem) -> tuple[int, int] | None:
+        """Size of a detection item before the transformation if the rule growth is tracked."""
+        if self._budget is None:
+            return None
+        return _detection_size(detection_item)
+
+    def _track_growth(
+        self,
+        before: tuple[int, int] | None,
+        after: SigmaDetection | SigmaDetectionItem,
+    ) -> None:
+        """Account the growth of a transformed detection item in the rule growth budget."""
+        if self._budget is not None and before is not None:
+            self._budget.update(before, after)
+
     def apply_detection(self, detection: SigmaDetection) -> None:
         for i, detection_item in enumerate(detection.detection_items):
             if isinstance(detection_item, SigmaDetection):  # recurse into nested detection items
                 self.apply_detection(detection_item)
             else:
-                if (
-                    self.processing_item is None
-                    or self.processing_item.match_detection_item(detection_item)
-                ) and (r := self.apply_detection_item(detection_item)) is not None:
-                    if isinstance(r, SigmaDetectionItem):
-                        r.disable_conversion_to_plain()
-                    detection.detection_items[i] = r
-                    self.processing_item_applied(r)
+                if self.processing_item is None or self.processing_item.match_detection_item(
+                    detection_item
+                ):
+                    before = self._size_before(detection_item)
+                    if (r := self.apply_detection_item(detection_item)) is not None:
+                        if isinstance(r, SigmaDetectionItem):
+                            r.disable_conversion_to_plain()
+                        detection.detection_items[i] = r
+                        self.processing_item_applied(r)
+                    self._track_growth(before, detection.detection_items[i])
 
     def apply(self, rule: SigmaRule | SigmaCorrelationRule) -> None:
         super().apply(rule)
         if isinstance(rule, SigmaRule):
-            for detection in rule.detection.detections.values():
-                self.apply_detection(detection)
+            previous = self._budget
+            max_elements, max_string_length = self._growth_limits()
+            self._budget = (
+                None
+                if max_elements is None and max_string_length is None
+                else RuleGrowthBudget.for_rule(rule, max_elements, max_string_length)
+            )
+            try:
+                for detection in rule.detection.detections.values():
+                    self.apply_detection(detection)
+            finally:
+                self._budget = previous
 
 
 @dataclass(kw_only=True)
@@ -205,26 +373,45 @@ class FieldMappingTransformationBase(DetectionItemTransformation):
                 # (e.g. keyword-to-field mapping that adds wildcards, field-reference remapping)
                 # always assign a new list to detection_item.value.
                 value_before = detection_item.value
-                if (
-                    self.processing_item is None
-                    or self.processing_item.match_detection_item(detection_item)
-                ) and (r := self.apply_detection_item(detection_item)) is not None:
-                    if isinstance(r, SigmaDetectionItem) and r.value is not value_before:
-                        # The value list was replaced, so original_value is no longer in sync
-                        # with the current values. Disable conversion to prevent to_plain()
-                        # from producing stale output.
-                        r.disable_conversion_to_plain()
-                    detection.detection_items[i] = r
-                    self.processing_item_applied(r)
+                if self.processing_item is None or self.processing_item.match_detection_item(
+                    detection_item
+                ):
+                    before = self._size_before(detection_item)
+                    if (r := self.apply_detection_item(detection_item)) is not None:
+                        if isinstance(r, SigmaDetectionItem) and r.value is not value_before:
+                            # The value list was replaced, so original_value is no longer in sync
+                            # with the current values. Disable conversion to prevent to_plain()
+                            # from producing stale output.
+                            r.disable_conversion_to_plain()
+                        detection.detection_items[i] = r
+                        self.processing_item_applied(r)
+                    self._track_growth(before, detection.detection_items[i])
+
+    def _map_field_list(self, fields: list[str], keep: set[str] | None = None) -> list[str]:
+        """
+        Map a list of field names, keeping the names contained in keep. The result may not grow
+        beyond the max_rule_elements entries of the effective policy.
+        """
+        max_elements = self._growth_limits()[0]
+        limit = None if max_elements is None else max(max_elements, len(fields))
+        result: list[str] = []
+        for field in fields:
+            if keep is not None and field in keep:
+                result.append(field)
+            else:
+                result.extend(self._apply_field_name(field))
+            if limit is not None and len(result) > limit:
+                raise SigmaTransformationError(
+                    f"Field name mapping grows field list beyond the limit of {limit} entries"
+                )
+        return result
 
     def apply(
         self,
         rule: SigmaRule | SigmaCorrelationRule,
     ) -> None:
         """Apply field name transformations to Sigma rule field names listed in 'fields' attribute."""
-        rule.fields = [
-            item for mapping in map(self._apply_field_name, rule.fields) for item in mapping
-        ]
+        rule.fields = self._map_field_list(rule.fields)
         if isinstance(rule, SigmaCorrelationRule):
             if rule.group_by is not None:
                 # first iterate over aliases, map the field names contained in them and keep track
@@ -241,15 +428,7 @@ class FieldMappingTransformationBase(DetectionItemTransformation):
                         alias.mapping[rule_reference] = mapped_field_name[0]
 
                 # now iterate over grouping list and map field names if not contained in aliases
-                rule.group_by = [
-                    item
-                    for field_name in rule.group_by
-                    for item in (
-                        self._apply_field_name(field_name)
-                        if field_name not in aliases
-                        else [field_name]
-                    )
-                ]
+                rule.group_by = self._map_field_list(rule.group_by, aliases)
 
             # finally map the field name in the condition
             if (
@@ -294,6 +473,8 @@ class FieldMappingTransformationBase(DetectionItemTransformation):
                     )
                 )
                 fieldref_match = True
+                if self._budget is not None:
+                    self._budget.check(len(new_values) - len(detection_item.value))
             else:
                 new_values.append(value)
 
@@ -323,6 +504,9 @@ class FieldMappingTransformationBase(DetectionItemTransformation):
                 self.processing_item_applied(detection_item)
                 result = detection_item
             else:
+                if self._budget is not None:
+                    elements, length = _detection_size(detection_item)
+                    self._budget.check(elements * (len(mapping) - 1), length * (len(mapping) - 1))
                 result = SigmaDetection(
                     [
                         dataclasses.replace(detection_item, field=field, auto_modifiers=False)
@@ -367,6 +551,8 @@ class ValueTransformation(DetectionItemTransformation):
         """Call apply_value for each value and integrate results into value list."""
         results = []
         modified = False
+        grown_elements = 0  # growth of the value list so far, checked against the rule budget
+        grown_length = 0
         for value in detection_item.value:
             if self.value_types is None or isinstance(
                 value, self.value_types
@@ -374,12 +560,21 @@ class ValueTransformation(DetectionItemTransformation):
                 res = self.apply_value(detection_item.field, value)
                 if res is None:  # no value returned: drop value
                     results.append(value)
+                    continue
                 elif isinstance(res, Iterable) and not isinstance(res, SigmaType):
+                    res = list(res)
                     results.extend(res)
                     modified = True
                 else:
-                    results.append(res)
+                    res = [res]
+                    results.append(res[0])
                     modified = True
+                if self._budget is not None:
+                    new_elements, new_length = _values_size(res)
+                    old_elements, old_length = _values_size([value])
+                    grown_elements += new_elements - old_elements
+                    grown_length += new_length - old_length
+                    self._budget.check(grown_elements, grown_length)
             else:  # pass original value if type doesn't matches to apply_value argument type annotation
                 results.append(value)
         if modified:
@@ -392,19 +587,22 @@ class ValueTransformation(DetectionItemTransformation):
             if isinstance(detection_item, SigmaDetection):  # recurse into nested detection items
                 self.apply_detection(detection_item)
             else:
-                if (
-                    self.processing_item is None
-                    or self.processing_item.match_detection_item(detection_item)
-                ) and (r := self.apply_detection_item(detection_item)) is not None:
-                    if isinstance(r, SigmaDetectionItem):
-                        # Update original_value to stay in sync with the new transformed values
-                        # so that to_plain() / to_dict() can still serialize this detection item.
-                        # Unlike FieldMappingTransformation (which may add wildcards to values
-                        # making round-tripping incorrect), ValueTransformation operates on the
-                        # values directly and the new values serve as the serializable original.
-                        r.original_value = r.value.copy()
-                    detection.detection_items[i] = r
-                    self.processing_item_applied(r)
+                if self.processing_item is None or self.processing_item.match_detection_item(
+                    detection_item
+                ):
+                    before = self._size_before(detection_item)
+                    if (r := self.apply_detection_item(detection_item)) is not None:
+                        if isinstance(r, SigmaDetectionItem):
+                            # Update original_value to stay in sync with the new transformed
+                            # values so that to_plain() / to_dict() can still serialize this
+                            # detection item. Unlike FieldMappingTransformation (which may add
+                            # wildcards to values making round-tripping incorrect),
+                            # ValueTransformation operates on the values directly and the new
+                            # values serve as the serializable original.
+                            r.original_value = r.value.copy()
+                        detection.detection_items[i] = r
+                        self.processing_item_applied(r)
+                    self._track_growth(before, detection.detection_items[i])
 
     @abstractmethod
     def apply_value(

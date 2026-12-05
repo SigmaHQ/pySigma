@@ -29,7 +29,7 @@ from sigma.modifiers import (
 )
 from sigma.processing.tracking import ProcessingItemTrackingMixin
 from sigma.rule.base import check_alias_expansion
-from sigma.types import SigmaNull, SigmaString, SigmaType, sigma_type
+from sigma.types import SigmaExpansion, SigmaNull, SigmaString, SigmaType, sigma_type
 
 if TYPE_CHECKING:
     from sigma.processing.pipeline import ProcessingItemBase
@@ -93,23 +93,58 @@ class SigmaDetectionItem(ProcessingItemTrackingMixin, ParentChainMixin):
         """
         Applies modifiers to detection and values
         """
+        from sigma.policy import default_policy
+
+        max_growth = (self.policy or default_policy).max_modifier_growth
         applied_modifiers: list[type[SigmaModifier[Any, Any]]] = list()
+        original_length = length = self._values_length(self.value)
+
+        def check_growth() -> None:
+            if max_growth is not None and length - original_length > max_growth:
+                raise sigma_exceptions.SigmaModifierError(
+                    f"Modifiers grow the values by more than {max_growth} characters",
+                    source=self.source,
+                )
+
         for modifier in self.modifiers:
             modifier_instance = modifier(self, applied_modifiers, self.source)
             if isinstance(
                 modifier_instance, SigmaValueModifier
             ):  # Value modifiers are applied to each value separately
-                self.value = [item for val in self.value for item in modifier_instance.apply(val)]
+                modified_values: list[SigmaType] = []
+                for val in self.value:
+                    new_values = modifier_instance.apply(val)
+                    modified_values.extend(new_values)
+                    if max_growth is not None:  # reject growth early, while modifying the values
+                        length += self._values_length(new_values) - self._values_length([val])
+                        check_growth()
+                self.value = modified_values
             elif isinstance(
                 modifier_instance, SigmaListModifier
             ):  # List modifiers are applied to the whole value list at once
                 self.value = modifier_instance.apply(self.value)
+                if max_growth is not None:
+                    length = self._values_length(self.value)
+                    check_growth()
             else:  # pragma: no cover
                 raise SigmaTypeError(
                     "Instance of SigmaValueModifier or SigmaListModifier was expected",
                     source=self.source,
                 )  # This should only happen if wrong mapping is defined, therefore no test for this case
             applied_modifiers.append(modifier)
+
+    @staticmethod
+    def _values_length(values: list[SigmaType]) -> int:
+        """Total length of all string values, including values of expansions."""
+        total_length = 0
+        stack: list[SigmaType] = list(values)
+        while stack:
+            val = stack.pop()
+            if isinstance(val, SigmaExpansion):
+                stack.extend(val.values)
+            elif isinstance(val, SigmaString):
+                total_length += len(val)
+        return total_length
 
     @classmethod
     def from_mapping(

@@ -355,6 +355,99 @@ class SigmaCondition(ProcessingItemTrackingMixin):
     detections: "SigmaDetections"
     source: SigmaRuleLocation | None = field(default=None, compare=False)
 
+    def _detection_size(self, identifier: str) -> int:
+        """Number of condition tree nodes created by one reference to a detection."""
+        try:
+            detection = self.detections[identifier]
+        except KeyError:  # reported as error by postprocessing
+            return 0
+        size = 0
+        stack: list[SigmaDetection | SigmaDetectionItem] = [detection]
+        while stack:
+            item = stack.pop()
+            size += 1
+            if hasattr(item, "detection_items"):  # SigmaDetection
+                stack.extend(item.detection_items)
+            else:  # SigmaDetectionItem: one node per value
+                size += len(item.value)
+        return size
+
+    def _condition_tree_excess(
+        self,
+        parsed: ConditionItem,
+        detection_sizes: dict[str, int],
+        referenced: set[str],
+        limit: int,
+    ) -> int:
+        """
+        Number of condition tree nodes that postprocessing of the parse tree creates in addition to
+        one reference to each of the referenced detections, which is the baseline of a rule
+        without multiple references. The identifiers of the referenced detections are collected in
+        referenced. Stops counting after more than limit nodes.
+        """
+
+        def reference(identifier: str) -> int:
+            if identifier not in detection_sizes:
+                detection_sizes[identifier] = self._detection_size(identifier)
+            if identifier in referenced:  # multiplies the nodes of the detection
+                return detection_sizes[identifier]
+            referenced.add(identifier)
+            return 0
+
+        excess = 0
+        stack: list[object] = [parsed]
+        while stack and excess <= limit:
+            node = stack.pop()
+            if isinstance(node, ConditionIdentifier):
+                excess += reference(node.identifier)
+            elif isinstance(node, ConditionSelector):
+                excess += 1 + sum(
+                    reference(identifier.identifier)
+                    for identifier in node.resolve_referenced_detections(self.detections)
+                )
+            elif isinstance(node, ConditionItem):
+                excess += 1
+                stack.extend(node.args)
+        return excess
+
+    def check_condition_tree_size(self, parsed: ConditionItem) -> None:
+        """
+        Raise an error if postprocessing the conditions of the rule would create more than
+        max_condition_nodes (limit of the policy of the rule) condition nodes in addition to
+        one reference to each referenced detection. A single reference to a detection, however
+        large it is, doesn't count, because only multiple references multiply its nodes.
+        """
+        from sigma.policy import default_policy
+
+        limit = (self.detections.policy or default_policy).max_condition_nodes
+        if limit is None:
+            return
+        detection_sizes: dict[str, int] = {}
+        referenced: set[str] = set()
+        # The first condition of a rule accounts all conditions of the rule, every other one only
+        # itself, so that parsing all conditions doesn't take quadratic time.
+        conditions = getattr(self.detections, "parsed_condition", None) or [self]
+        if conditions[0] is not self:
+            conditions = [self]
+        excess = 0
+        for condition in conditions:
+            if condition is self:
+                tree: ConditionItem | None = parsed
+            else:
+                try:
+                    tree = _parse_condition_string(condition.condition)
+                except ParseException:  # reported when this condition is parsed
+                    tree = None
+            if tree is not None:
+                excess += self._condition_tree_excess(tree, detection_sizes, referenced, limit)
+            if excess > limit:
+                raise SigmaConditionError(
+                    f"Conditions create more than {limit} condition nodes by referencing "
+                    "detections multiple times, reduce the number of references to detections "
+                    "with many values",
+                    source=self.source,
+                )
+
     def parse(
         self, postprocess: bool = True
     ) -> ConditionItem | ConditionFieldEqualsValueExpression | ConditionValueExpression | None:
@@ -374,6 +467,7 @@ class SigmaCondition(ProcessingItemTrackingMixin):
             # Use cached parse result, deep-copied since postprocessing mutates the tree
             parsed = copy.deepcopy(_parse_condition_string(self.condition))
             if postprocess:
+                self.check_condition_tree_size(parsed)
                 return parsed.postprocess(self.detections, source=self.source)
             else:
                 return parsed

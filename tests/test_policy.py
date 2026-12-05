@@ -437,10 +437,28 @@ def test_re_modifier_default_policy_rejects_lookahead() -> None:
         SigmaRule.from_yaml(lookahead_rule_yaml)
 
 
+RULE_GROWTH_LIMITS = ("max_rule_elements", "max_rule_string_length")
+RULE_EXPANSION_LIMITS = (
+    "max_collection_expansion",
+    "max_condition_nodes",
+    "max_correlation_query_length",
+    "max_modifier_growth",
+)
+ALL_LIMITS = RULE_GROWTH_LIMITS + RULE_EXPANSION_LIMITS
+
+
 def test_rule_growth_limit_defaults_in_profiles() -> None:
     for policy in (SigmaPolicy(), SafePolicy, TrustedPolicy, default_policy):
         assert policy.max_rule_elements == 100_000
         assert policy.max_rule_string_length == 1_000_000
+
+
+def test_rule_expansion_limit_defaults_in_profiles() -> None:
+    for policy in (SigmaPolicy(), SafePolicy, TrustedPolicy, default_policy):
+        assert policy.max_collection_expansion == 500_000
+        assert policy.max_condition_nodes == 50_000
+        assert policy.max_correlation_query_length == 10_000_000
+        assert policy.max_modifier_growth == 100_000
 
 
 @pytest.mark.parametrize("value", [None, 1, 5_000_000])
@@ -450,9 +468,16 @@ def test_rule_growth_limit_accepts_positive_integers_and_none(value: int | None)
     assert policy.max_rule_string_length == value
 
 
+@pytest.mark.parametrize("value", [None, 1, 5_000_000])
+def test_rule_expansion_limit_accepts_positive_integers_and_none(value: int | None) -> None:
+    policy = SigmaPolicy(**{name: value for name in RULE_EXPANSION_LIMITS})  # type: ignore[arg-type]
+    for name in RULE_EXPANSION_LIMITS:
+        assert getattr(policy, name) == value
+
+
 @pytest.mark.parametrize("value", [0, -1, True, False, 1.5, "10"])
-@pytest.mark.parametrize("name", ["max_rule_elements", "max_rule_string_length"])
-def test_rule_growth_limit_rejects_invalid_values(name: str, value: object) -> None:
+@pytest.mark.parametrize("name", ALL_LIMITS)
+def test_limit_rejects_invalid_values(name: str, value: object) -> None:
     with pytest.raises(SigmaPolicyError, match=name):
         SigmaPolicy(**{name: value})  # type: ignore[arg-type]
 
@@ -468,6 +493,17 @@ def test_processing_pipeline_add_keeps_equal_rule_growth_limits() -> None:
     assert (ProcessingPipeline(policy=policy) + ProcessingPipeline()).policy == policy
 
 
+def test_processing_pipeline_add_keeps_equal_rule_expansion_limits() -> None:
+    from sigma.processing.pipeline import ProcessingPipeline
+
+    policy = SigmaPolicy(max_collection_expansion=None, max_modifier_growth=10)
+    merged = ProcessingPipeline(policy=policy) + ProcessingPipeline(
+        policy=SigmaPolicy(max_collection_expansion=None, max_modifier_growth=10)
+    )
+    assert merged.policy == policy
+    assert (ProcessingPipeline(policy=policy) + ProcessingPipeline()).policy == policy
+
+
 @pytest.mark.parametrize(
     "a,b,expected",
     [(None, None, None), (None, 500, 500), (500, None, 500), (100, 500, 100), (500, 100, 100)],
@@ -476,12 +512,17 @@ def test_stricter_limit(a: int | None, b: int | None, expected: int | None) -> N
     assert stricter_limit(a, b) == expected
 
 
+def test_policy_limit_fields() -> None:
+    assert SigmaPolicy.limit_fields == ALL_LIMITS
+    assert len(set(SigmaPolicy.limit_fields)) == 6
+
+
 @pytest.mark.parametrize(
     "a,b,expected",
     [(None, None, None), (None, 500, 500), (100, None, 100), (100, 500, 100), (7, 7, 7)],
 )
-@pytest.mark.parametrize("name", ["max_rule_elements", "max_rule_string_length"])
-def test_processing_pipeline_add_uses_stricter_rule_growth_limit(
+@pytest.mark.parametrize("name", ALL_LIMITS)
+def test_processing_pipeline_add_uses_stricter_limit(
     name: str, a: int | None, b: int | None, expected: int | None
 ) -> None:
     from sigma.processing.pipeline import ProcessingPipeline
@@ -490,6 +531,8 @@ def test_processing_pipeline_add_uses_stricter_rule_growth_limit(
     p2 = ProcessingPipeline(policy=SigmaPolicy(**{name: b}))  # type: ignore[arg-type]
     for merged in (p1 + p2, p2 + p1):  # independent of the order
         assert getattr(merged.policy, name) == expected
+        for other in set(ALL_LIMITS) - {name}:  # other limits keep their defaults
+            assert getattr(merged.policy, other) == getattr(SigmaPolicy(), other)
 
 
 def test_processing_pipeline_add_stricter_limits_are_independent() -> None:
@@ -502,15 +545,102 @@ def test_processing_pipeline_add_stricter_limits_are_independent() -> None:
         assert merged.policy.regex_engine == p1.policy.regex_engine  # type: ignore[union-attr]
 
 
+def test_processing_pipeline_add_stricter_rule_expansion_limits_are_independent() -> None:
+    from sigma.processing.pipeline import ProcessingPipeline
+
+    p1 = ProcessingPipeline(
+        policy=SigmaPolicy(
+            max_collection_expansion=10,
+            max_condition_nodes=None,
+            max_correlation_query_length=30,
+            max_modifier_growth=None,
+        )
+    )
+    p2 = ProcessingPipeline(
+        policy=SigmaPolicy(
+            max_collection_expansion=None,
+            max_condition_nodes=20,
+            max_correlation_query_length=40,
+            max_modifier_growth=50,
+        )
+    )
+    expected = SigmaPolicy(
+        max_collection_expansion=10,
+        max_condition_nodes=20,
+        max_correlation_query_length=30,
+        max_modifier_growth=50,
+    )
+    for merged in (p1 + p2, p2 + p1):
+        assert merged.policy == expected
+
+
+def test_processing_pipeline_add_stricter_limits_of_all_groups_are_independent() -> None:
+    from sigma.processing.pipeline import ProcessingPipeline
+
+    p1 = ProcessingPipeline(
+        policy=SigmaPolicy(
+            max_rule_elements=10,
+            max_rule_string_length=None,
+            max_collection_expansion=None,
+            max_condition_nodes=30,
+            max_correlation_query_length=40,
+            max_modifier_growth=None,
+        )
+    )
+    p2 = ProcessingPipeline(
+        policy=SigmaPolicy(
+            max_rule_elements=None,
+            max_rule_string_length=20,
+            max_collection_expansion=50,
+            max_condition_nodes=300,
+            max_correlation_query_length=None,
+            max_modifier_growth=60,
+        )
+    )
+    expected = SigmaPolicy(
+        max_rule_elements=10,
+        max_rule_string_length=20,
+        max_collection_expansion=50,
+        max_condition_nodes=30,
+        max_correlation_query_length=40,
+        max_modifier_growth=60,
+    )
+    for merged in (p1 + p2, p2 + p1):
+        assert merged.policy == expected
+
+
+def test_processing_pipeline_add_stricter_limit_with_one_policy_none() -> None:
+    from sigma.processing.pipeline import ProcessingPipeline
+
+    policy = SigmaPolicy(max_condition_nodes=10)
+    assert (ProcessingPipeline(policy=policy) + ProcessingPipeline()).policy == policy
+    assert (ProcessingPipeline() + ProcessingPipeline(policy=policy)).policy == policy
+
+
 def test_processing_pipeline_add_stricter_limit_with_vars_allowed_paths() -> None:
     from sigma.processing.pipeline import ProcessingPipeline
 
-    p1 = ProcessingPipeline(policy=SigmaPolicy(max_rule_elements=10, vars_allowed_paths=("/a",)))
-    p2 = ProcessingPipeline(policy=SigmaPolicy(max_rule_elements=20, vars_allowed_paths=("/b",)))
+    p1 = ProcessingPipeline(
+        policy=SigmaPolicy(max_rule_elements=10, max_condition_nodes=10, vars_allowed_paths=("/a",))
+    )
+    p2 = ProcessingPipeline(
+        policy=SigmaPolicy(max_rule_elements=20, max_condition_nodes=20, vars_allowed_paths=("/b",))
+    )
     merged = (p1 + p2).policy
     assert merged is not None
     assert merged.max_rule_elements == 10
+    assert merged.max_condition_nodes == 10
     assert merged.vars_allowed_paths == ("/a", "/b")
+
+
+def test_processing_pipeline_add_does_not_change_operand_policies() -> None:
+    from sigma.processing.pipeline import ProcessingPipeline
+
+    policy1 = SigmaPolicy(max_modifier_growth=10)
+    policy2 = SigmaPolicy(max_modifier_growth=20)
+    _ = ProcessingPipeline(policy=policy1) + ProcessingPipeline(policy=policy2)
+    assert policy1.max_modifier_growth == 10
+    assert policy2.max_modifier_growth == 20
 
 
 def test_processing_pipeline_add_other_policy_differences_still_raise_with_limits() -> None:
@@ -521,6 +651,14 @@ def test_processing_pipeline_add_other_policy_differences_still_raise_with_limit
             policy=SigmaPolicy(allow_external_sources=True, max_rule_elements=10)
         ) + ProcessingPipeline(policy=SigmaPolicy(max_rule_elements=20))
     with pytest.raises(SigmaPolicyError):
+        ProcessingPipeline(
+            policy=SigmaPolicy(allow_external_sources=True, max_condition_nodes=10)
+        ) + ProcessingPipeline(policy=SigmaPolicy(max_condition_nodes=20))
+    with pytest.raises(SigmaPolicyError):
         _ = ProcessingPipeline(policy=TrustedPolicy) + ProcessingPipeline(
             policy=SigmaPolicy(max_rule_elements=20)
+        )
+    with pytest.raises(SigmaPolicyError):
+        _ = ProcessingPipeline(policy=TrustedPolicy) + ProcessingPipeline(
+            policy=SigmaPolicy(max_condition_nodes=20)
         )

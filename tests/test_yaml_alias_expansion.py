@@ -10,6 +10,7 @@ from sigma.exceptions import (
     SigmaFilterError,
 )
 from sigma.filters import SigmaFilter, SigmaGlobalFilter
+from sigma.policy import SigmaPolicy
 from sigma.processing.pipeline import ProcessingPipeline
 from sigma.rule import SigmaRule
 from sigma.rule.base import check_alias_expansion
@@ -209,3 +210,132 @@ def test_aliased_mapping_values_copied_once():
     shared = CountingDict(a=1, b=2, c=3)
     check_alias_expansion([shared] * 1000)
     assert CountingDict.calls <= 2
+
+
+ALIAS_BLOCK = """  l0: &l0 [a, a, a, a, a, a, a, a, a]
+  l1: &l1 [*l0, *l0, *l0, *l0, *l0, *l0, *l0, *l0, *l0]
+  l2: &l2 [*l1, *l1, *l1, *l1, *l1, *l1, *l1, *l1, *l1]
+  l3: &l3 [*l2, *l2, *l2, *l2, *l2, *l2, *l2, *l2, *l2]
+"""
+
+EXPANSION_ERROR = "expand the collection to too many nodes"
+
+
+def global_collection_yaml(global_lines: str, documents: int) -> str:
+    return (
+        "action: global\ntitle: t\nlogsource: {product: x}\n"
+        "detection: {s: {f: v}, condition: s}\n" + global_lines + "---\n{}\n" * documents
+    )
+
+
+def test_collection_global_expansion_budget():
+    # Each document stays below the alias limit, but the global document is merged into and
+    # parsed for every following document.
+    yaml_str = global_collection_yaml("x:\n" + ALIAS_BLOCK, 100)
+    with pytest.raises(SigmaCollectionError, match=EXPANSION_ERROR):
+        SigmaCollection.from_yaml(yaml_str)
+    collection = SigmaCollection.from_yaml(yaml_str, collect_errors=True)
+    assert len(collection.rules) == 100  # the collection contains a rule for every document
+    assert 0 < len(collection.errors) < 100
+    assert collection.rules[0].errors == []
+    assert collection.rules[-1].errors == [collection.errors[-1]]
+    assert isinstance(collection.errors[-1], SigmaCollectionError)
+
+
+def test_collection_global_many_keys_rejected():
+    # 2000 keys merged into 300 documents is rejected by the default limit.
+    yaml_str = global_collection_yaml("".join(f"k{i}: v\n" for i in range(2000)), 300)
+    with pytest.raises(SigmaCollectionError, match=EXPANSION_ERROR):
+        SigmaCollection.from_yaml(yaml_str)
+
+
+def test_collection_expansion_limit_from_policy():
+    yaml_str = global_collection_yaml("".join(f"k{i}: v\n" for i in range(20)), 10)
+    with pytest.raises(SigmaCollectionError, match=EXPANSION_ERROR):
+        SigmaCollection.from_yaml(yaml_str, policy=SigmaPolicy(max_collection_expansion=100))
+    assert len(SigmaCollection.from_yaml(yaml_str).rules) == 10
+    assert len(SigmaCollection.from_dicts(list(yaml.safe_load_all(yaml_str))).rules) == 10
+    policy = SigmaPolicy(max_collection_expansion=None)
+    big_yaml_str = global_collection_yaml("".join(f"k{i}: v\n" for i in range(2000)), 300)
+    assert len(SigmaCollection.from_yaml(big_yaml_str, policy=policy).rules) == 300
+
+
+def test_collection_expansion_error_keeps_rule_with_collect_errors():
+    # Regression test: the collection contains an error-carrying rule for every document, also if
+    # the expansion limit is exceeded.
+    yaml_str = global_collection_yaml("".join(f"k{i}: v\n" for i in range(20)), 10)
+    policy = SigmaPolicy(max_collection_expansion=100)
+    collection = SigmaCollection.from_yaml(yaml_str, collect_errors=True, policy=policy)
+    assert len(collection.rules) == 10
+    rejected = [rule for rule in collection.rules if rule.errors]
+    assert len(rejected) == len(collection.errors) > 0
+    for rule in rejected:
+        assert isinstance(rule.errors[0], SigmaCollectionError)
+        assert EXPANSION_ERROR in str(rule.errors[0])
+        assert rule.custom_attributes == {}
+    assert collection.rules[0].errors == []
+
+
+def test_collection_repeat_expansion_budget():
+    # Repeat documents accumulate in the previous rule that is parsed again for every one of them.
+    yaml_str = (
+        "title: t\nlogsource: {product: x}\ndetection: {s: {f: [%s]}, condition: s}\n"
+        % (", ".join(["v"] * 1000))
+        + "---\naction: repeat\n" * 1500
+    )
+    with pytest.raises(SigmaCollectionError, match=EXPANSION_ERROR):
+        SigmaCollection.from_yaml(yaml_str)
+    collection = SigmaCollection.from_yaml(yaml_str, collect_errors=True)
+    assert len(collection.rules) == 1501
+    assert collection.rules[-1].errors
+
+
+def test_collection_repeat_merged_alias_limit():
+    # Repeat documents accumulate in the previous rule, the merged rule is checked again.
+    yaml_str = (
+        "title: t\nlogsource: {product: x}\ndetection: {s: {f: v}, condition: s}\n"
+        + "".join(f"---\naction: repeat\nk{i}:\n" + ALIAS_BLOCK for i in range(2))
+    )
+    with pytest.raises(SigmaError, match="YAML aliases expand"):
+        SigmaCollection.from_yaml(yaml_str)
+
+
+def test_collection_global_moderate_use_accepted():
+    yaml_str = (
+        "action: global\nlogsource: {product: x}\ndetection: {s: {f: [a, b, c]}, condition: s}\n"
+        + "".join(f"---\ntitle: t{i}\n" for i in range(50))
+    )
+    assert len(SigmaCollection.from_yaml(yaml_str).rules) == 50
+
+
+@pytest.mark.parametrize(
+    "global_lines, documents",
+    [
+        ("level: high\nstatus: test\n", 2000),  # small global block applied to many rules
+        ("tags: [" + ", ".join(f"attack.t{i}" for i in range(5)) + "]\n", 1000),
+        ("tags: [" + ", ".join(f"attack.t{i}" for i in range(30)) + "]\n", 300),
+    ],
+)
+def test_collection_global_legitimate_use_accepted(global_lines: str, documents: int):
+    collection = SigmaCollection.from_yaml(global_collection_yaml(global_lines, documents))
+    assert len(collection.rules) == documents
+    assert collection.errors == []
+
+
+def test_collection_repeat_legitimate_use_accepted():
+    yaml_str = (
+        "title: t\nlogsource: {product: x}\ndetection: {s: {f: [a, b, c]}, condition: s}\n"
+        + "".join(
+            f"---\naction: repeat\ntitle: t{i}\ndetection: {{s: {{f: v{i}}}}}\n" for i in range(150)
+        )
+    )
+    collection = SigmaCollection.from_yaml(yaml_str)
+    assert len(collection.rules) == 151
+
+
+def test_load_ruleset_passes_policy(tmp_path):
+    rule_file = tmp_path / "rules.yml"
+    rule_file.write_text(global_collection_yaml("".join(f"k{i}: v\n" for i in range(20)), 10))
+    assert len(SigmaCollection.load_ruleset([rule_file]).rules) == 10
+    with pytest.raises(SigmaCollectionError, match=EXPANSION_ERROR):
+        SigmaCollection.load_ruleset([rule_file], policy=SigmaPolicy(max_collection_expansion=100))

@@ -40,7 +40,13 @@ from sigma.types import (
     TimestampPart,
     SigmaStringPartType,
 )
-from sigma.exceptions import SigmaModifiedError, SigmaRuleLocation, SigmaTypeError, SigmaValueError
+from sigma.exceptions import (
+    SigmaModifiedError,
+    SigmaModifierError,
+    SigmaRuleLocation,
+    SigmaTypeError,
+    SigmaValueError,
+)
 
 if TYPE_CHECKING:
     from .rule import SigmaDetectionItem
@@ -103,6 +109,18 @@ class SigmaModifier(ABC, Generic[T, R]):
     @abstractmethod
     def modify(self, val: T) -> R:
         """This method should be overridden with the modifier implementation."""
+
+    def check_not_applied_before(self) -> None:
+        """
+        Raise an error if this modifier was already applied earlier in the modifier chain. Used
+        by modifiers that expand one value into multiple values, because applying them again
+        multiplies the expansion on every repetition.
+        """
+        if type(self) in self.applied_modifiers:
+            raise SigmaModifierError(
+                f"Modifier {self.__class__.__name__} can only be applied once to a value",
+                source=self.source,
+            )
 
     def apply(self, val: T) -> list[T]:
         """
@@ -320,6 +338,7 @@ class SigmaBase64OffsetModifier(SigmaValueModifier[SigmaString, SigmaExpansion])
     end_offsets = (None, -3, -2)
 
     def modify(self, val: SigmaString) -> SigmaExpansion:
+        self.check_not_applied_before()
         if val.contains_special():
             raise SigmaValueError(
                 "Base64 encoding of strings with wildcards is not allowed",
@@ -421,6 +440,8 @@ class SigmaWindowsDashModifier(SigmaValueModifier[SigmaString, SigmaExpansion]):
     max_expanded_dashes = 3
 
     def modify(self, val: SigmaString) -> SigmaExpansion:
+        self.check_not_applied_before()
+
         def callback(p: Placeholder) -> Iterator[str | Placeholder]:
             if p.name == "_windash":
                 yield from ("-", "/", self.en_dash, self.em_dash, self.horizontal_bar)

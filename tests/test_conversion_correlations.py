@@ -2,6 +2,7 @@ import pytest
 from sigma.backends.test import TextQueryTestBackend
 from sigma.collection import SigmaCollection
 from sigma.exceptions import SigmaBackendError, SigmaConversionError
+from sigma.policy import SigmaPolicy
 from sigma.processing.pipeline import ProcessingPipeline, QueryPostprocessingItem
 from sigma.processing.postprocessing import EmbedQueryTransformation
 from .test_conversion_base import test_backend
@@ -1260,3 +1261,72 @@ correlation:
 
     # Verify no results were returned (both rule and correlation skipped)
     assert len(result) == 0
+
+
+def nested_correlation_collection(levels: int) -> SigmaCollection:
+    """Two correlation rules per level, each referencing both rules of the level below."""
+    documents = [f"""title: base {name}
+name: {name}0
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+""" for name in ("a", "b")]
+    for level in range(1, levels + 1):
+        for name in ("a", "b"):
+            documents.append(f"""title: level {level} {name}
+name: {name}{level}
+correlation:
+    type: event_count
+    rules:
+        - a{level - 1}
+        - b{level - 1}
+    group-by:
+        - User
+    timespan: 1m
+    condition:
+        gte: 1
+""")
+    return SigmaCollection.from_yaml("---\n".join(documents))
+
+
+def small_query_backend(max_length: int | None = 10000) -> TextQueryTestBackend:
+    pipeline = ProcessingPipeline(policy=SigmaPolicy(max_correlation_query_length=max_length))
+    return TextQueryTestBackend(processing_pipeline=pipeline)
+
+
+def test_correlation_nested_query_length_limit():
+    with pytest.raises(SigmaConversionError, match="maximum total length of 10000 characters"):
+        small_query_backend().convert(nested_correlation_collection(10))
+
+
+def test_correlation_nested_query_length_below_limit():
+    queries = small_query_backend().convert(nested_correlation_collection(3))
+    assert len(queries) == 2
+
+
+def test_correlation_nested_query_length_limit_disabled():
+    queries = small_query_backend(None).convert(nested_correlation_collection(10))
+    assert len(queries) == 2
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_correlation_nested_query_length_limit_of_merged_pipelines(order):
+    pipelines = [
+        ProcessingPipeline(policy=SigmaPolicy(max_correlation_query_length=max_length))
+        for max_length in (None, 10000)
+    ][::order]
+    merged = pipelines[0] + pipelines[1]
+    assert merged.resolve_policy().max_correlation_query_length == 10000
+    backend = TextQueryTestBackend(processing_pipeline=merged)
+    with pytest.raises(SigmaConversionError, match="maximum total length of 10000 characters"):
+        backend.convert(nested_correlation_collection(10))
+    assert backend.last_processing_pipeline.resolve_policy().max_correlation_query_length == 10000
+
+
+def test_correlation_nested_query_length_default_limit():
+    # Each nesting level doubles the query, the default limit stops this early.
+    with pytest.raises(SigmaConversionError, match="maximum total length of 10000000 characters"):
+        TextQueryTestBackend().convert(nested_correlation_collection(40))

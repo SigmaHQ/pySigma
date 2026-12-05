@@ -1027,10 +1027,12 @@ class ProcessingPipeline:
             if self.policy == other.policy:
                 merged_policy = self.policy
             else:
-                # Allow merging when the only difference is vars_allowed_paths; combine the paths.
+                # Allow merging when the only differences are the limits (the stricter limit of
+                # both policies wins) and vars_allowed_paths (the paths are combined).
                 import dataclasses
 
-                p1, p2 = self.policy, other.policy
+                p1 = self.policy.with_stricter_limits(other.policy)
+                p2 = other.policy.with_stricter_limits(self.policy)
                 if (
                     p1.regex_engine == p2.regex_engine
                     and p1.allow_template_vars == p2.allow_template_vars

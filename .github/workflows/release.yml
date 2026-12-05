@@ -1,4 +1,18 @@
 name: Release to PyPI
+
+# Staged release, same structure as sigma-mcp-server:
+#
+# 1. build:            verify the version, lint, test and build the package once.
+# 2. publish-testpypi: pushing a tag v<version> publishes the build to TestPyPI.
+# 3. publish-pypi:     publishing a GitHub release for that tag publishes it to PyPI.
+#
+# Both publish jobs download the artifact of the build job, so the uploaded files are identical.
+# Uploads use trusted publishing with the environments "testpypi" and "pypi". One-time setup:
+# add trusted publishers on test.pypi.org (environment "testpypi") and pypi.org (environment
+# "pypi") for this repository and the workflow "release.yml", and create both environments in the
+# repository settings.
+# Repository-specific checks (e.g. black, service containers) belong in the build job.
+
 on:
   release:
     types: [published]
@@ -6,12 +20,13 @@ on:
     tags:
       - v*.*.*
 
+permissions:
+  contents: read
+
 jobs:
-  build-and-publish:
+  build:
+    name: Test and build
     runs-on: ubuntu-latest
-    environment: release
-    permissions:
-      id-token: write
     steps:
       - uses: actions/checkout@v7
       - name: Install Poetry
@@ -19,7 +34,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: 3.13
+          python-version: '3.13'
           cache: poetry
       - name: Verify versioning
         run: |
@@ -32,11 +47,43 @@ jobs:
         run: poetry run pytest
       - name: Build packages
         run: poetry build
-      - name: Publish to test PyPI
-        if: ${{ github.event_name == 'push' }}
-        uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish-testpypi:
+    name: Publish to TestPyPI
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           repository-url: https://test.pypi.org/legacy/
-      - name: Publish to PyPI
-        if: ${{ github.event_name == 'release' }}
-        uses: pypa/gh-action-pypi-publish@release/v1
+
+  publish-pypi:
+    name: Publish to PyPI
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:

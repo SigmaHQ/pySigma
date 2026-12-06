@@ -1465,7 +1465,7 @@ class TextQueryBackend(Backend):
         SigmaCorrelationConditionOperator.NEQ: "!=",
     }
 
-    def __new__(cls: type[Self], *args: Any, **kwargs: dict[str, Any]) -> Self:
+    def __new__(cls: type[Self], *args: Any, **kwargs: Any) -> Self:
         c = super().__new__(cls)
         cls.explicit_not_exists_expression = cls.field_not_exists_expression is not None
         return c

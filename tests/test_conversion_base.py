@@ -1925,6 +1925,85 @@ def test_convert_invalid_unbound_cidr(test_backend):
             """))
 
 
+def test_convert_keyword_windash(test_backend):
+    assert test_backend.convert(SigmaCollection.from_yaml("""
+                title: Test
+                status: test
+                logsource:
+                    category: test_category
+                    product: test_product
+                detection:
+                    sel:
+                       "|windash": "-foo"
+                    condition: sel
+            """)) == ['_="-foo" or _="/foo" or _="–foo" or _="—foo" or _="―foo"']
+
+
+def test_convert_keyword_list_windash_contains(test_backend):
+    assert (
+        test_backend.convert(SigmaCollection.from_yaml("""
+                title: Test
+                status: test
+                logsource:
+                    category: test_category
+                    product: test_product
+                detection:
+                    sel:
+                       "|windash|contains": ["-foo", "-bar"]
+                    condition: sel
+            """))
+        == [
+            '_="*-foo*" or _="*/foo*" or _="*–foo*" or _="*—foo*" or _="*―foo*" or '
+            + '_="*-bar*" or _="*/bar*" or _="*–bar*" or _="*—bar*" or _="*―bar*"'
+        ]
+    )
+
+
+def test_convert_keyword_expansion_and_linked(test_backend):
+    assert (
+        test_backend.convert(SigmaCollection.from_yaml("""
+                title: Test
+                status: test
+                logsource:
+                    category: test_category
+                    product: test_product
+                detection:
+                    sel:
+                       "|windash|all": ["-foo", "-bar"]
+                    condition: sel
+            """))
+        == [
+            '(_="-foo" or _="/foo" or _="–foo" or _="—foo" or _="―foo") and '
+            + '(_="-bar" or _="/bar" or _="–bar" or _="—bar" or _="―bar")'
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    "keyword,value_type",
+    [
+        ('"|lt": 5', "SigmaCompareExpression"),
+        ('"|fieldref": fieldA', "SigmaFieldReference"),
+    ],
+)
+def test_convert_invalid_unbound_value_type(test_backend, keyword, value_type):
+    with pytest.raises(
+        SigmaValueError,
+        match=f"Values of type {value_type} can't appear as standalone value without a field name",
+    ):
+        test_backend.convert(SigmaCollection.from_yaml(f"""
+                title: Test
+                status: test
+                logsource:
+                    category: test_category
+                    product: test_product
+                detection:
+                    sel:
+                       {keyword}
+                    condition: sel
+            """))
+
+
 def test_convert_and(test_backend):
     assert test_backend.convert(SigmaCollection.from_yaml("""
                     title: Test

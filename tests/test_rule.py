@@ -1174,6 +1174,13 @@ def test_sigmarule_bad_name():
         SigmaRule.from_dict({"name": 123}, source=sigma_exceptions.SigmaRuleLocation("test.yml"))
 
 
+@pytest.mark.parametrize("name", [123, ["a"], {"a": "b"}])
+def test_sigmarule_bad_name_collect_errors(name):
+    rule = SigmaRule.from_dict({"name": name}, collect_errors=True)
+    assert any(isinstance(e, sigma_exceptions.SigmaTypeError) for e in rule.errors)
+    assert rule.name is None
+
+
 def test_sigmarule_empty_name():
     with pytest.raises(sigma_exceptions.SigmaNameError, match="must not be empty.*test.yml"):
         SigmaRule.from_dict({"name": ""}, source=sigma_exceptions.SigmaRuleLocation("test.yml"))

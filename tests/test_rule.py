@@ -1169,6 +1169,55 @@ def test_sigmarule_bad_uuid():
         )
 
 
+@pytest.mark.parametrize("rule_id", [5, ["a"], date(2024, 1, 2)])
+def test_sigmarule_non_string_id_raises(rule_id):
+    """Non-string rule ids must raise SigmaIdentifierError, not AttributeError or TypeError."""
+    with pytest.raises(sigma_exceptions.SigmaIdentifierError, match="must be an UUID"):
+        SigmaRule.from_dict({"id": rule_id})
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        """
+    title: Test
+    id: 5
+    logsource:
+        product: windows
+    detection:
+        selection_1:
+            fieldA: valueA
+        condition: selection_1
+    """,
+        """
+    title: Test
+    id: [a]
+    logsource:
+        product: windows
+    detection:
+        selection_1:
+            fieldA: valueA
+        condition: selection_1
+    """,
+        """
+    title: Test
+    id: 2024-01-02
+    logsource:
+        product: windows
+    detection:
+        selection_1:
+            fieldA: valueA
+        condition: selection_1
+    """,
+    ],
+)
+def test_sigmarule_non_string_id_collected(rule):
+    """Non-string rule ids must be collected as SigmaIdentifierError with collect_errors."""
+    parsed = SigmaRule.from_yaml(rule, collect_errors=True)
+    assert sigma_exceptions.SigmaIdentifierError in {error.__class__ for error in parsed.errors}
+    assert parsed.id is None
+
+
 def test_sigmarule_bad_name():
     with pytest.raises(sigma_exceptions.SigmaTypeError, match="must be a string.*test.yml"):
         SigmaRule.from_dict({"name": 123}, source=sigma_exceptions.SigmaRuleLocation("test.yml"))

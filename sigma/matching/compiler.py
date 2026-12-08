@@ -155,6 +155,9 @@ class MatchCompiler:
         the comparison matches if it matches one of these values.
         """
         expression = self._compile_field_value(field_name, value, closures)
+        # References must resolve both paths before a source candidate overlays the event.
+        if isinstance(value, (SigmaFieldReference, SigmaExpansion)):
+            return expression
         predicate = f"_field_{len(closures)}"
         closures[predicate] = _compile_predicate(expression, closures)
         closures["_match_values"] = _match_values
@@ -201,10 +204,16 @@ class MatchCompiler:
                 comparison = f"{field_str}.endswith({ref_str})"
             else:
                 comparison = f"{field_str} == {ref_str}"
-            return (
+            expression = (
                 f"(data.get({field_name!r}) is not None"
                 f" and data.get({ref_field!r}) is not None and {comparison})"
             )
+            predicate = f"_reference_{len(closures)}"
+            closures[predicate] = _compile_predicate(expression, closures)
+            closures["_match_field_reference"] = _match_field_reference
+            wrapped = f"_match_field_reference(data, {field_name!r}, {ref_field!r}, {predicate})"
+            closures["_wrapped"].append((wrapped, expression))
+            return wrapped
 
         elif isinstance(value, SigmaCompareExpression):
             num_val = value.number.number
@@ -228,7 +237,7 @@ class MatchCompiler:
             # OR over all expansion values
             sub_parts = []
             for sub_val in value.values:
-                sub_parts.append(self._compile_field_value(field_name, sub_val, closures))
+                sub_parts.append(self._compile_field_item(field_name, sub_val, closures))
             return "(" + " or ".join(sub_parts) + ")"
 
         elif isinstance(value, SigmaRegularExpression):
@@ -406,6 +415,28 @@ def _nested_values(value: Any, parts: list[str]) -> list[Any]:
         if key in value:
             values.extend(_nested_values(value[key], parts[i:]))
     return values
+
+
+def _match_field_reference(
+    data: dict[str, Any],
+    field_name: str,
+    ref_field: str,
+    predicate: Callable[[dict[str, Any]], bool],
+) -> bool:
+    """Resolve both fields on the original event before comparing their values."""
+    values: list[list[Any]] = []
+    for name in (field_name, ref_field):
+        value = data.get(name, _MISSING)
+        values.append(
+            _nested_values(data, name.split("."))
+            if value is _MISSING
+            else _nested_values(value, [])
+        )
+    return any(
+        predicate({**data, field_name: source, ref_field: target})
+        for source in values[0]
+        for target in values[1]
+    )
 
 
 def _match_values(

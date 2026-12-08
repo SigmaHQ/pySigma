@@ -99,6 +99,19 @@ Like other values, the two fields are compared as strings and case-insensitively
 If ``raw`` is omitted, the matcher falls back to a JSON serialisation of ``data`` for keyword
 searches.
 
+Keyword searches are case-insensitive by default. Use a field-less ``|cased`` item to search
+case-sensitively, including when the value contains wildcards:
+
+.. code-block:: yaml
+
+    detection:
+        selection:
+            '|cased': 'Sensitive*Label'
+        condition: selection
+
+This matches ``prefix SensitiveLabel suffix`` but not ``prefix sensitivelabel suffix``. The
+same case-sensitivity applies to keyword searches in the JSON fallback when ``raw`` is omitted.
+
 A field that is missing in ``data`` or has the value ``None`` doesn't match any value
 comparison: ``field: ''`` only matches an empty string, and string, regular expression and
 numeric comparisons don't match. Use ``field: null`` to match events without the field. Negated

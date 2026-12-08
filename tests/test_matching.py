@@ -149,6 +149,118 @@ detection:
         assert self._matches(detection, {"names": ["alice", "bob"], "user": "bob"})
         assert not self._matches(detection, {"names": ["alice"], "user": "bob"})
 
+    @pytest.mark.parametrize(
+        "data, expected",
+        [
+            ({"actor.name": "alice", "target.name": "alice"}, True),
+            ({"actor.name": "alice", "target": {"name": "alice"}}, True),
+            ({"actor": {"name": "alice"}, "target": {"name": "alice"}}, True),
+            ({"actor": {"name": "alice"}, "target.name": "alice"}, True),
+            ({"actor.name": "alice", "target.name": ["bob", "alice"]}, True),
+            ({"actor.name": ["bob", "alice"], "target.name": ["carol", "alice"]}, True),
+            ({"actor.name": "alice", "target": [{"name": "bob"}, {"name": "alice"}]}, True),
+            ({"actor": [{"name": "alice"}], "target": [{"name": "alice"}]}, True),
+            ({"actor": {"name": "alice"}, "target": {"name": "bob"}}, False),
+            ({"actor.name": ["alice"], "target.name": ["bob"]}, False),
+            ({"actor.name": "alice", "target": {"name": []}}, False),
+            ({"actor.name": "alice", "target": {"name": None}}, False),
+            ({"actor.name": "alice", "target": {}}, False),
+            ({"actor": {}, "target": {"name": "alice"}}, False),
+            ({"actor": {"name": None}, "target": {"name": None}}, False),
+            (
+                {"actor.name": "alice", "target.name": "bob", "target": {"name": "alice"}},
+                False,
+            ),
+            (
+                {"actor.name": "alice", "target.name": "alice", "target": {"name": "bob"}},
+                True,
+            ),
+        ],
+    )
+    def test_field_reference_target(self, data, expected):
+        from copy import deepcopy
+
+        original = deepcopy(data)
+        item = "actor.name|fieldref: target.name"
+        assert self._matches(self._selection(item), data) is expected
+        assert self._matches(self._selection(item, "not selection"), data) is not expected
+        assert data == original
+
+    @pytest.mark.parametrize(
+        "modifiers, value",
+        [
+            ("fieldref", "ALICE"),
+            ("fieldref|contains", "prefix ALICE suffix"),
+            ("fieldref|startswith", "ALICE suffix"),
+            ("fieldref|endswith", "prefix ALICE"),
+        ],
+    )
+    @pytest.mark.parametrize("cased", [False, True])
+    def test_nested_reference_modifiers(self, modifiers, value, cased):
+        prefix = "cased|" if cased else ""
+        detection = self._selection(f"actor.name|{prefix}{modifiers}: target.name")
+        assert (
+            self._matches(detection, {"actor": {"name": value}, "target": {"name": "alice"}})
+            is not cased
+        )
+        assert self._matches(detection, {"actor": {"name": value}, "target": {"name": "ALICE"}})
+        assert not self._matches(detection, {"actor": {"name": value}, "target": {"name": "bob"}})
+
+    @pytest.mark.parametrize(
+        "data, expected",
+        [
+            ({"actor.name": "alice", "target.user": {"name": "alice"}}, True),
+            ({"actor.name": "alice", "target": {"user.name": "alice"}}, True),
+            ({"actor": {"name": ["bob", "alice"]}}, True),
+            ({"actor": {"name": [None]}}, False),
+        ],
+    )
+    def test_reference_target_dotted_keys_or_self(self, data, expected):
+        target = "target.user.name" if "target" in data or "target.user" in data else "actor.name"
+        assert self._matches(self._selection(f"actor.name|fieldref: {target}"), data) is expected
+
+    @pytest.mark.parametrize("source, target", [("items", "items.name"), ("items.name", "items")])
+    @pytest.mark.parametrize(
+        "data, expected",
+        [
+            ({"items": ["alice", {"name": "alice"}]}, True),
+            ({"items": ["bob", {"name": "alice"}]}, False),
+            ({"items": [None, {"name": None}]}, False),
+            ({"items": []}, False),
+        ],
+    )
+    def test_reference_overlapping_paths(self, source, target, data, expected):
+        item = f"{source}|fieldref: {target}"
+        assert self._matches(self._selection(item), data) is expected
+        assert self._matches(self._selection(item, "not selection"), data) is not expected
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_expanded_field_references(self, nested):
+        from sigma.matching.compiler import MatchCompiler
+        from sigma.rule import SigmaRule
+        from sigma.types import SigmaExpansion, SigmaFieldReference
+
+        rule = SigmaRule.from_dict(
+            {
+                "title": "Expanded references",
+                "logsource": {"product": "test"},
+                "detection": {"selection": {"actor.name": "placeholder"}, "condition": "selection"},
+            }
+        )
+        rule.detection["selection"].detection_items[0].value = [
+            SigmaExpansion([SigmaFieldReference("target.name"), SigmaFieldReference("other.name")])
+        ]
+        matcher = SigmaRuleMatcher(rule, MatchCompiler())
+        data = (
+            {"actor": {"name": "alice"}, "target": {"name": "bob"}, "other": {"name": "alice"}}
+            if nested
+            else {"actor.name": "alice", "target.name": "bob", "other.name": "alice"}
+        )
+        event = Event(
+            datetime(2026, 1, 1, tzinfo=timezone.utc), EventLogSource(product="test"), data
+        )
+        assert matcher.matches(event) is not None
+
     def test_list_and_nested_in_one_rule(self):
         detection = """    selection:
         process.name: cmd.exe

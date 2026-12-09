@@ -1113,6 +1113,64 @@ def test_processingpipeline_fromyaml_invalid(
             """)
 
 
+@pytest.mark.parametrize(
+    "pipeline_yaml",
+    [
+        "name: 'unterminated",
+        "name: test\n\tpriority: 10",
+        "name: !!python/object:os.system test",
+    ],
+    ids=["scanner-error", "tab-indentation", "unknown-tag"],
+)
+def test_processingpipeline_fromyaml_invalid_yaml(pipeline_yaml):
+    with pytest.raises(
+        SigmaPipelineParsingError, match="Error in parsing of a Sigma processing pipeline"
+    ):
+        ProcessingPipeline.from_yaml(pipeline_yaml)
+
+
+@pytest.mark.parametrize(
+    "pipeline_yaml", ["", "- name: test", "test"], ids=["empty", "list", "string"]
+)
+def test_processingpipeline_fromyaml_not_a_mapping(pipeline_yaml):
+    with pytest.raises(SigmaConfigurationError, match="Processing pipeline must be a mapping"):
+        ProcessingPipeline.from_yaml(pipeline_yaml)
+
+
+@pytest.mark.parametrize("section", ["transformations", "postprocessing", "finalizers"])
+@pytest.mark.parametrize("value", [None, "test", {"type": "test"}], ids=["null", "string", "map"])
+def test_processingpipeline_fromdict_section_not_a_list(section, value):
+    with pytest.raises(
+        SigmaConfigurationError, match=f"Processing pipeline {section} must be a list"
+    ):
+        ProcessingPipeline.from_dict({section: value})
+
+
+@pytest.mark.parametrize("section", ["transformations", "postprocessing"])
+@pytest.mark.parametrize(
+    "item", [None, "drop_detection_item", ["x"]], ids=["null", "string", "list"]
+)
+def test_processingpipeline_fromdict_item_not_a_mapping(section, item):
+    with pytest.raises(
+        SigmaConfigurationError,
+        match="Error in processing rule 1: Processing item must be a mapping",
+    ):
+        ProcessingPipeline.from_dict({section: [item]})
+
+
+def test_processingpipeline_fromdict_nested_item_not_a_mapping():
+    with pytest.raises(
+        SigmaConfigurationError,
+        match="Error in transformation: Processing item must be a mapping",
+    ):
+        ProcessingPipeline.from_dict({"transformations": [{"type": "nest", "items": ["x"]}]})
+
+
+def test_processingpipeline_fromdict_finalizer_not_a_mapping():
+    with pytest.raises(SigmaConfigurationError, match="Finalizer must be a mapping"):
+        ProcessingPipeline.from_dict({"finalizers": ["concat"]})
+
+
 def test_processingpipeline_fromyaml_unknown(
     processing_item_dict, processing_item, postprocessing_item, processing_pipeline_vars
 ):

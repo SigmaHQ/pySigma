@@ -157,8 +157,17 @@ class NestedFinalizer(Finalizer):
     ) -> "NestedFinalizer":
         if "finalizers" not in d:
             raise SigmaConfigurationError("Nested finalizer requires a 'finalizers' key.")
+        if not isinstance(d["finalizers"], list):
+            raise SigmaConfigurationError(
+                "Nested finalizer 'finalizers' must be a list, not "
+                + type(d["finalizers"]).__name__
+            )
         fs: list[Finalizer] = []
         for finalizer in d["finalizers"]:
+            if not isinstance(finalizer, dict):
+                raise SigmaConfigurationError(
+                    f"Finalizer must be a mapping, not {type(finalizer).__name__}"
+                )
             finalizer = finalizer.copy()
             finalizer.pop("allow_template_vars", None)  # Strip untrusted YAML value
             finalizer.pop("vars_allowed_paths", None)  # Strip untrusted YAML value
@@ -170,7 +179,10 @@ class NestedFinalizer(Finalizer):
             except KeyError:
                 raise SigmaConfigurationError("Finalizer type not specified for: " + str(finalizer))
 
-            finalizer_cls = finalizers[finalizer_type]
+            try:
+                finalizer_cls = finalizers[finalizer_type]
+            except KeyError:
+                raise SigmaConfigurationError(f"Finalizer '{finalizer_type}' is unknown")
             import sigma as _sigma
 
             effective_policy = policy or _sigma.policy.default_policy

@@ -362,7 +362,7 @@ class SigmaRuleBase:
                 )
             else:
                 try:
-                    rule_related = SigmaRelated.from_dict(rule_related)
+                    rule_related = SigmaRelated.from_dict(rule_related, source)
                 except sigma_exceptions.SigmaRelatedError as e:
                     errors.append(e)
 
@@ -424,7 +424,7 @@ class SigmaRuleBase:
                         )
                         continue
                     try:
-                        rule_tags.append(SigmaRuleTag.from_str(tag))
+                        rule_tags.append(SigmaRuleTag.from_str(tag, source))
                     except sigma_exceptions.SigmaValueError as e:
                         errors.append(e)
 

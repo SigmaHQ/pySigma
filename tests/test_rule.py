@@ -204,6 +204,20 @@ def test_sigmalogsource_fromdict_service_not_str():
         SigmaLogSource.from_dict({"category": "category-id", "service": ["1", "2", "3"]})
 
 
+@pytest.mark.parametrize(
+    "logsource",
+    [
+        {"category": 0},
+        {"product": False},
+        {"product": "product-id", "service": []},
+        {"category": "category-id", "definition": {}},
+    ],
+)
+def test_sigmalogsource_fromdict_falsy_not_str(logsource):
+    with pytest.raises(sigma_exceptions.SigmaLogsourceError, match="must be string"):
+        SigmaLogSource.from_dict(logsource)
+
+
 def test_sigmalogsource_empty():
     with pytest.raises(sigma_exceptions.SigmaLogsourceError, match="can't be empty.*test.yml"):
         SigmaLogSource(None, None, None, source=sigma_exceptions.SigmaRuleLocation("test.yml"))

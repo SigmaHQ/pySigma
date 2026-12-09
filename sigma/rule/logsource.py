@@ -20,19 +20,19 @@ class SigmaLogSource:
             raise sigma_exceptions.SigmaLogsourceError(
                 "Sigma log source can't be empty", source=self.source
             )
-        if self.category and not isinstance(self.category, str):
+        if self.category is not None and not isinstance(self.category, str):
             raise sigma_exceptions.SigmaLogsourceError(
                 "Sigma log source category must be string", source=self.source
             )
-        if self.product and not isinstance(self.product, str):
+        if self.product is not None and not isinstance(self.product, str):
             raise sigma_exceptions.SigmaLogsourceError(
                 "Sigma log source product must be string", source=self.source
             )
-        if self.service and not isinstance(self.service, str):
+        if self.service is not None and not isinstance(self.service, str):
             raise sigma_exceptions.SigmaLogsourceError(
                 "Sigma log source service must be string", source=self.source
             )
-        if self.definition and not isinstance(self.definition, str):
+        if self.definition is not None and not isinstance(self.definition, str):
             raise sigma_exceptions.SigmaLogsourceError(
                 "Sigma log source definition must be string", source=self.source
             )

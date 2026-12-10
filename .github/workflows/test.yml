@@ -1,13 +1,17 @@
 name: Test
 on:
   push:
-    branches: ["*"]
+    branches: [main]
   pull_request:
-    branches: ["*"]
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
+    timeout-minutes: 15
     strategy:
       matrix:
         os: ["ubuntu-latest"]

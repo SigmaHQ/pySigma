@@ -80,6 +80,13 @@ objects are searched as well: ``users.name: bob`` matches
 ``{"users": [{"name": "alice"}, {"name": "bob"}]}``. Events without nested objects and lists are
 matched with a faster code path.
 
+The ``exists`` modifier checks whether a field is present, independently of its value.
+For example, ``tags|exists: true`` matches ``{"tags": []}`` and ``{"tags": None}``.
+For nested paths, ``users.tags|exists: true`` matches if at least one object in ``users``
+contains ``tags``, even if its value is an empty list. Conversely, ``exists: false`` only
+matches if the field is absent from every object along the path. An empty ``users`` list
+does not contain a ``users.tags`` field.
+
 An optional ``raw`` string can be supplied when keyword (field-less) detection items need to
 search the raw log text:
 

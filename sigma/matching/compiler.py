@@ -155,6 +155,14 @@ class MatchCompiler:
         the comparison matches if it matches one of these values.
         """
         expression = self._compile_field_value(field_name, value, closures)
+        if isinstance(value, SigmaExists):
+            if "." not in field_name:
+                return expression
+            closures["_field_exists"] = _field_exists
+            lookup = f"_field_exists(data, {field_name!r})"
+            wrapped = f"({lookup})" if value.exists else f"(not {lookup})"
+            closures["_wrapped"].append((wrapped, expression))
+            return wrapped
         predicate = f"_field_{len(closures)}"
         closures[predicate] = _compile_predicate(expression, closures)
         closures["_match_values"] = _match_values
@@ -389,23 +397,29 @@ def _compile_predicate(
     return namespace["_predicate"]  # type: ignore[no-any-return]
 
 
-def _nested_values(value: Any, parts: list[str]) -> list[Any]:
+def _nested_values(value: Any, parts: list[str], flatten_lists: bool = True) -> list[Any]:
     """Values at the path ``parts`` in nested dicts and lists.
 
     Keys can contain dots themselves, e.g. ``{"a.b": {"c": 1}}`` for the field ``a.b.c``.
+    Set ``flatten_lists`` to False to retain a final list value, including an empty list.
     """
     if not parts:
-        return value if isinstance(value, list) else [value]
+        return value if flatten_lists and isinstance(value, list) else [value]
     if isinstance(value, list):
-        return [found for item in value for found in _nested_values(item, parts)]
+        return [found for item in value for found in _nested_values(item, parts, flatten_lists)]
     if not isinstance(value, dict):
         return []
     values: list[Any] = []
     for i in range(1, len(parts) + 1):
         key = ".".join(parts[:i])
         if key in value:
-            values.extend(_nested_values(value[key], parts[i:]))
+            values.extend(_nested_values(value[key], parts[i:], flatten_lists))
     return values
+
+
+def _field_exists(data: dict[str, Any], field_name: str) -> bool:
+    """Check field presence without inspecting or expanding the final value."""
+    return field_name in data or bool(_nested_values(data, field_name.split("."), False))
 
 
 def _match_values(

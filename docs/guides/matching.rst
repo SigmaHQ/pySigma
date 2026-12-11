@@ -327,6 +327,13 @@ The correlation matcher maintains a sliding time window and emits a new
             if m.rule.name == "brute_force":
                 print(f"Brute force against: {m.group_values}")
 
+For ``value_count`` correlations, ``condition.field`` can be a single field name or a list of
+field names. A list counts distinct combinations: ``field: [TargetDomainName, TargetUserName]``
+counts the same user in two domains as two values, while repeated events with the same domain
+and user count only once. An event contributes a combination only if all its fields are present
+and aren't ``None``. Empty strings, zero and ``False`` are still values. Counts are kept separate
+for each ``group-by`` group and only include events in the correlation's time window.
+
 Three constructor parameters control memory use for correlation state:
 
 * ``max_events_per_match`` (default ``100``) — caps the number of events stored per

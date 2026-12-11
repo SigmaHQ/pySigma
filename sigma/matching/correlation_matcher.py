@@ -249,12 +249,13 @@ class SigmaCorrelationRuleMatcher:
         field_ref = condition.fieldref
         if field_ref is None:
             return []
-        # Count distinct values of the field
-        values: set[Any] = set()
+        # Count complete field combinations, not the individual values of each field.
+        fields = [field_ref] if isinstance(field_ref, str) else field_ref
+        values: set[tuple[Any, ...]] = set()
         for m in matches:
             for e in m.events:
-                val = e.data.get(field_ref)  # type: ignore[arg-type]
-                if val is not None:
+                val = tuple(e.data.get(field_name) for field_name in fields)
+                if all(item is not None for item in val):
                     values.add(val)
         if self._compare(condition.op, len(values), condition.count):
             return [

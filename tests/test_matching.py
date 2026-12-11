@@ -802,6 +802,69 @@ correlation:
             )
             assert any(m.rule.name == "vc_corr" for m in matches)
 
+    @pytest.mark.parametrize("collect_errors", [False, True])
+    @pytest.mark.parametrize(
+        ("fields", "expected"),
+        [
+            ("user", [False, False, False, False, False, False, True]),
+            (["user"], [False, False, False, False, False, False, True]),
+            (["domain", "user"], [False, False, False, False, False, True, False]),
+            (["domain", "user", "device"], [False, False, False, False, True, False, False]),
+        ],
+    )
+    def test_value_count_field_combinations(self, fields, expected, collect_errors):
+        collection = SigmaCollection.from_dicts(
+            [
+                {
+                    "title": "Login",
+                    "name": "login",
+                    "logsource": {"category": "test", "product": "test"},
+                    "detection": {"selection": {"event": "login"}, "condition": "selection"},
+                },
+                {
+                    "title": "Two distinct accounts",
+                    "name": "distinct_accounts",
+                    "correlation": {
+                        "type": "value_count",
+                        "rules": ["login"],
+                        "group-by": ["src_ip"],
+                        "timespan": "5m",
+                        "condition": {"eq": 2, "field": fields},
+                    },
+                },
+            ]
+        )
+        events = [
+            (0, {"domain": "A", "device": "host-1"}),
+            (1, {"domain": "A", "user": None, "device": "host-1"}),
+            (2, {"domain": "A", "user": "alice", "device": "host-1"}),
+            (3, {"domain": "A", "user": "alice", "device": "host-1"}),
+            (4, {"domain": "A", "user": "alice", "device": "host-2"}),
+            (5, {"domain": "B", "user": "alice", "device": "host-1"}),
+            (6, {"domain": "A", "user": "bob", "device": "host-1"}),
+            (307, {"domain": "A", "user": "alice", "device": "host-1"}),
+            (308, {"user": "alice", "device": "host-1"}),
+            (309, {"domain": None, "user": "alice", "device": "host-1"}),
+            (310, {"domain": "A", "user": "bob", "device": "host-1", "src_ip": "other"}),
+            (311, {"domain": False, "user": 0, "device": ""}),
+            (312, {"domain": "A", "user": None, "device": "host-1"}),
+        ]
+        expected = [*expected, False, False, False, False, True, True]
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        with SigmaMatcher(collection, collect_errors=collect_errors) as matcher:
+            for (offset, data), should_match in zip(events, expected, strict=True):
+                event = Event(
+                    timestamp=now + timedelta(seconds=offset),
+                    logsource=EventLogSource(category="test", product="test"),
+                    data={"event": "login", "src_ip": "source", **data},
+                )
+                matches = matcher.match(event)
+                correlations = [m for m in matches if m.rule.name == "distinct_accounts"]
+                assert bool(correlations) is should_match, (offset, data)
+                if correlations:
+                    assert correlations[0].group_values == {"src_ip": "source"}
+                assert not matcher.errors
+
     def test_temporal(self):
         yaml_str = """
 title: Login Rule

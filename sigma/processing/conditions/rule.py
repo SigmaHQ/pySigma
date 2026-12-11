@@ -206,6 +206,9 @@ class RuleAttributeCondition(RuleProcessingCondition):
                 raise SigmaConfigurationError(
                     f"Invalid number format '{self.value}' in rule attribute condition {str(self)}."
                 )
+            # The comparison methods of int return NotImplemented for a float argument, so the
+            # attribute value is converted to float as well.
+            value = float(value)
         elif isinstance(value, date):  # date comparison
             if not isinstance(self.value, str):
                 raise SigmaConfigurationError(

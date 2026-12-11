@@ -1921,6 +1921,163 @@ correlation:
             matches = self._fire(matcher, "successful_logon", ts=now)
             assert not any(m.rule.name == "ext_not_corr" for m in matches)
 
+    @pytest.mark.parametrize("extended", [False, True], ids=["rule-list", "expression"])
+    @pytest.mark.parametrize(
+        "sequence, expected",
+        [
+            (["failed_logon", "successful_logon"], True),
+            (["successful_logon", "failed_logon"], False),
+            (["successful_logon", "failed_logon", "successful_logon"], True),
+            (["failed_logon", "failed_logon", "successful_logon"], True),
+        ],
+        ids=["in-order", "reverse-only", "later-valid-occurrence", "repeated-first-stage"],
+    )
+    def test_ordered_repeated_events(self, extended, sequence, expected):
+        condition = (
+            "    condition: failed_logon and successful_logon\n"
+            if extended
+            else "    rules: [failed_logon, successful_logon]\n"
+        )
+        collection = self._make_collection(
+            "title: Ordered Repeated Events\nname: ordered_repeat\ncorrelation:\n"
+            "    type: temporal_ordered\n    timespan: 5m\n    group-by: [user]\n" + condition
+        )
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        with SigmaMatcher(collection) as matcher:
+            for offset, event in enumerate(sequence):
+                matches = self._fire(matcher, event, ts=start + timedelta(seconds=offset))
+            assert any(m.rule.name == "ordered_repeat" for m in matches) is expected
+
+    @pytest.mark.parametrize(
+        "condition, sequence, expected",
+        [
+            (
+                "failed_logon and (successful_logon or suspicious_activity)",
+                [("successful_logon", 0), ("failed_logon", 1), ("suspicious", 2)],
+                True,
+            ),
+            (
+                "(failed_logon or successful_logon) and suspicious_activity",
+                [("successful_logon", 0), ("suspicious", 1), ("failed_logon", 2)],
+                True,
+            ),
+            (
+                "(failed_logon and successful_logon) or suspicious_activity",
+                [("successful_logon", 0), ("failed_logon", 1), ("successful_logon", 2)],
+                True,
+            ),
+            (
+                "failed_logon and (successful_logon and suspicious_activity)",
+                [("successful_logon", 0), ("failed_logon", 1), ("suspicious", 2)],
+                False,
+            ),
+            (
+                "failed_logon and (successful_logon and suspicious_activity)",
+                [("failed_logon", 0), ("successful_logon", 1), ("suspicious", 2)],
+                True,
+            ),
+            (
+                "(failed_logon and successful_logon) and suspicious_activity",
+                [
+                    ("successful_logon", 0),
+                    ("failed_logon", 1),
+                    ("successful_logon", 2),
+                    ("suspicious", 3),
+                ],
+                True,
+            ),
+            (
+                "failed_logon and not successful_logon and suspicious_activity",
+                [("successful_logon", 0), ("failed_logon", 1), ("suspicious", 2)],
+                False,
+            ),
+            (
+                "failed_logon and not successful_logon and suspicious_activity",
+                [("failed_logon", 0), ("suspicious", 1)],
+                True,
+            ),
+            (
+                "failed_logon and (not successful_logon or suspicious_activity)",
+                [("suspicious", 0), ("failed_logon", 1)],
+                True,
+            ),
+            (
+                "failed_logon and not (successful_logon and suspicious_activity)",
+                [
+                    ("failed_logon", 0),
+                    ("suspicious", 1),
+                    ("successful_logon", 2),
+                    ("suspicious", 3),
+                ],
+                False,
+            ),
+            (
+                "failed_logon and not not successful_logon",
+                [("successful_logon", 0), ("failed_logon", 1)],
+                True,
+            ),
+            (
+                "failed_logon and successful_logon",
+                [("failed_logon", 0), ("successful_logon", 0)],
+                True,
+            ),
+            (
+                "failed_logon and successful_logon",
+                [("successful_logon", 2), ("failed_logon", 1)],
+                True,
+            ),
+            (
+                "failed_logon and successful_logon",
+                [("successful_logon", 0), ("failed_logon", 1), ("successful_logon", 302)],
+                False,
+            ),
+        ],
+        ids=[
+            "or-alternative-after-predecessor",
+            "earliest-or-completion",
+            "repeated-event-in-or-branch",
+            "nested-and-starts-too-early",
+            "nested-and-valid",
+            "repeated-event-in-nested-and",
+            "not-applies-to-whole-window",
+            "not-does-not-advance-order",
+            "or-with-satisfied-negation",
+            "not-ordered-subsequence",
+            "double-not-preserves-whole-window",
+            "equal-timestamps",
+            "timestamp-order-not-delivery-order",
+            "expired-predecessor",
+        ],
+    )
+    def test_ordered_expression_sequences(self, condition, sequence, expected):
+        collection = self._make_collection(
+            "title: Ordered Expression\nname: ordered_expr\ncorrelation:\n"
+            "    type: temporal_ordered\n    timespan: 5m\n    group-by: [user]\n"
+            f"    condition: {condition}\n"
+        )
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        with SigmaMatcher(collection) as matcher:
+            for event, offset in sequence:
+                matches = self._fire(matcher, event, ts=start + timedelta(seconds=offset))
+            assert any(m.rule.name == "ordered_expr" for m in matches) is expected
+
+    def test_ordered_repeated_events_keep_groups_separate(self):
+        collection = self._make_collection(
+            "title: Ordered Groups\nname: ordered_groups\ncorrelation:\n"
+            "    type: temporal_ordered\n    timespan: 5m\n    group-by: [user]\n"
+            "    condition: failed_logon and successful_logon\n"
+        )
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        with SigmaMatcher(collection) as matcher:
+            self._fire(matcher, "successful_logon", ts=start)
+            self._fire(matcher, "failed_logon", ts=start + timedelta(seconds=1))
+            matches = self._fire(
+                matcher, "successful_logon", user="bob", ts=start + timedelta(seconds=2)
+            )
+            assert not any(m.rule.name == "ordered_groups" for m in matches)
+            matches = self._fire(matcher, "successful_logon", ts=start + timedelta(seconds=3))
+            assert any(m.rule.name == "ordered_groups" for m in matches)
+
     def test_ordered_correct_order(self):
         """Extended temporal_ordered AND: rules in correct order → match."""
         yaml = """

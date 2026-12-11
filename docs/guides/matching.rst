@@ -291,6 +291,13 @@ by id.
 The correlation matcher maintains a sliding time window and emits a new
 :class:`~sigma.matching.SigmaMatch` whenever its condition is satisfied.
 
+For extended ``temporal_ordered`` conditions, positive operands of ``and`` must match in
+timestamp order, including operands within parentheses. Repeated events can provide a later
+valid occurrence: ``failed_logon and successful_logon`` matches a failure followed by a
+success even if another success occurred before that failure. An ``or`` expression uses any
+alternative that satisfies the surrounding order. Equal timestamps are allowed. Negated
+sub-expressions are checked against the whole window and do not advance the positive sequence.
+
 .. code-block:: python
 
     rules_yaml = """

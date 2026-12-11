@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import defaultdict
+from datetime import datetime
 from statistics import median
 from typing import Any
 from uuid import UUID
@@ -284,36 +286,43 @@ class SigmaCorrelationRuleMatcher:
     def _eval_ordered_extended_expr(
         self,
         node: CorrelationConditionItem | SigmaRuleReference,
-        rule_first_fire: dict[str, Any],
-    ) -> tuple[bool, Any]:
+        rule_timestamps: dict[str, list[datetime]],
+        after: datetime | None = None,
+    ) -> tuple[bool, datetime | None]:
         """Evaluate a boolean expression with ordering constraints.
 
-        Returns (satisfied, last_timestamp) where last_timestamp is the timestamp of the
-        last positively matched rule in the sub-expression (None for negated sub-expressions).
-        For AND, each successive operand's first-fire timestamp must be >= previous operand's.
+        Return the earliest completion at or after ``after``, or None for a satisfied
+        expression without a positive match. AND passes the previous operand's completion
+        to the next operand; OR chooses the earliest valid alternative. Negated expressions
+        are evaluated over the whole window, independent of the preceding positive match.
         """
         if isinstance(node, SigmaRuleReference):
-            ts = rule_first_fire.get(reference_key(node.reference))
-            return ts is not None, ts
+            timestamps = rule_timestamps.get(reference_key(node.reference), [])
+            index = bisect_left(timestamps, after) if after is not None else 0
+            if index < len(timestamps):
+                return True, timestamps[index]
+            return False, None
         elif isinstance(node, CorrelationConditionAND):
-            last_ts: Any = None
+            last_ts = None
             for arg in node.args:
-                ok, ts = self._eval_ordered_extended_expr(arg, rule_first_fire)
+                ok, ts = self._eval_ordered_extended_expr(arg, rule_timestamps, after)
                 if not ok:
                     return False, None
-                if last_ts is not None and ts is not None and ts < last_ts:
-                    return False, None
                 if ts is not None:
-                    last_ts = ts
+                    after = last_ts = ts
             return True, last_ts
         elif isinstance(node, CorrelationConditionOR):
+            earliest = None
             for arg in node.args:
-                ok, ts = self._eval_ordered_extended_expr(arg, rule_first_fire)
+                ok, ts = self._eval_ordered_extended_expr(arg, rule_timestamps, after)
                 if ok:
-                    return True, ts
-            return False, None
+                    if ts is None:
+                        return True, None
+                    if earliest is None or ts < earliest:
+                        earliest = ts
+            return earliest is not None, earliest
         elif isinstance(node, CorrelationConditionNOT):
-            ok, _ = self._eval_ordered_extended_expr(node.args[0], rule_first_fire)
+            ok, _ = self._eval_ordered_extended_expr(node.args[0], rule_timestamps)
             return not ok, None
         return False, None
 
@@ -355,12 +364,11 @@ class SigmaCorrelationRuleMatcher:
     ) -> list[SigmaMatch]:
         """All referenced rules must fire in order within the time window."""
         if isinstance(self.rule.condition, SigmaExtendedCorrelationCondition):
-            rule_first_fire: dict[str, Any] = {}
+            rule_timestamps: dict[str, list[datetime]] = defaultdict(list)
             for m in sorted(matches, key=_match_timestamp):
                 for key in rule_keys(m.rule):
-                    if key not in rule_first_fire:
-                        rule_first_fire[key] = _match_timestamp(m)
-            ok, _ = self._eval_ordered_extended_expr(self.rule.condition.parsed, rule_first_fire)
+                    rule_timestamps[key].append(_match_timestamp(m))
+            ok, _ = self._eval_ordered_extended_expr(self.rule.condition.parsed, rule_timestamps)
             if ok:
                 return [
                     SigmaMatch(

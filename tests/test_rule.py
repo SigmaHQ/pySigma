@@ -138,6 +138,18 @@ def test_sigmaruletag_fromstr_3dots():
     )
 
 
+def test_sigmaruletag_fromstr_source():
+    source = sigma_exceptions.SigmaRuleLocation("test.yml")
+    assert SigmaRuleTag.from_str("namespace.name", source).source == source
+
+
+def test_sigmaruletag_fromstr_nodot_source():
+    with pytest.raises(
+        sigma_exceptions.SigmaValueError, match="must start with namespace.*test.yml"
+    ):
+        SigmaRuleTag.from_str("tag", sigma_exceptions.SigmaRuleLocation("test.yml"))
+
+
 ### SigmaLogSource tests ###
 
 
@@ -1200,6 +1212,58 @@ def test_sigmarule_bad_status():
         SigmaRule.from_dict(
             {"status": "bad"}, source=sigma_exceptions.SigmaRuleLocation("test.yml")
         )
+
+
+def test_sigmarule_tags_source():
+    source = sigma_exceptions.SigmaRuleLocation("test.yml")
+    rule = SigmaRule.from_dict(
+        {
+            "title": "Test",
+            "tags": ["attack.execution"],
+            "logsource": {"category": "test"},
+            "detection": {"sel": {"field": "value"}, "condition": "sel"},
+        },
+        source=source,
+    )
+    assert rule.tags == [SigmaRuleTag("attack", "execution")]
+    assert rule.tags[0].source == source
+
+
+def test_sigmarule_bad_tag():
+    with pytest.raises(
+        sigma_exceptions.SigmaValueError, match="must start with namespace.*test.yml"
+    ):
+        SigmaRule.from_dict(
+            {"tags": ["tag"]}, source=sigma_exceptions.SigmaRuleLocation("test.yml")
+        )
+
+
+@pytest.mark.parametrize(
+    "related,message",
+    [
+        (["foo"], "must be maps with an id and type field"),
+        ([{"type": "derived"}], "must have an id field"),
+        ([{"id": "08fbc97d-0a2f-491c-ae21-8ffcfd3174e9"}], "must have a type field"),
+        ([{"id": 123, "type": "derived"}], "identifier must be a string UUID"),
+        ([{"id": "no-uuid", "type": "derived"}], "identifier must be an UUID"),
+        ([{"id": "08fbc97d-0a2f-491c-ae21-8ffcfd3174e9", "type": 123}], "type must be a string"),
+        (
+            [{"id": "08fbc97d-0a2f-491c-ae21-8ffcfd3174e9", "type": "same"}],
+            "not a Sigma related valid type",
+        ),
+    ],
+)
+def test_sigmarule_bad_related(related, message):
+    source = sigma_exceptions.SigmaRuleLocation("test.yml")
+    with pytest.raises(sigma_exceptions.SigmaRelatedError, match=f"{message}.*test.yml"):
+        SigmaRule.from_dict({"related": related}, source=source)
+
+    rule = SigmaRule.from_dict({"related": related}, collect_errors=True, source=source)
+    related_errors = [
+        error for error in rule.errors if isinstance(error, sigma_exceptions.SigmaRelatedError)
+    ]
+    assert len(related_errors) == 1
+    assert related_errors[0].source == source
 
 
 def test_sigmarule_bad_status_type():

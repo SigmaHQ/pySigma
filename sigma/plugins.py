@@ -462,7 +462,7 @@ class SigmaPlugin:
             url = f"https://pypi.org/pypi/{package}/{version}/json"
         else:
             url = f"https://pypi.org/pypi/{package}/json"
-        response = requests.get(url)
+        response = requests.get(url, timeout=(3.05, 10))
         response.raise_for_status()
         return response.json()
 
@@ -588,7 +588,7 @@ class SigmaPluginDirectory:
     ) -> "SigmaPluginDirectory":
         """Loads the plugin directory from an arbitrary location. All further
         arguments are passed to requests.get()."""
-        response = requests.get(url, *args, **kwargs)  # type: ignore
+        response = requests.get(url, *args, **kwargs, timeout=(3.05, 10))  # type: ignore
         response.raise_for_status()
         return cls.from_dict(response.json())
 

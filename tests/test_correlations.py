@@ -234,6 +234,103 @@ def test_correlation_invalid_rule_reference():
         )
 
 
+def correlation_rule_dict(**correlation):
+    """Valid event_count correlation rule dict with the given correlation items replaced."""
+    return {
+        "title": "Correlation",
+        "correlation": {
+            "type": "event_count",
+            "rules": "failed_login",
+            "group-by": ["user"],
+            "timespan": "10m",
+            "condition": {"gte": 10},
+            **correlation,
+        },
+    }
+
+
+@pytest.mark.parametrize("correlation_type", [5, True, ["event_count"], {"a": "b"}])
+def test_correlation_non_string_type(correlation_type):
+    with pytest.raises(SigmaCorrelationTypeError, match="is no valid Sigma correlation type"):
+        SigmaCorrelationRule.from_dict(correlation_rule_dict(type=correlation_type))
+
+
+@pytest.mark.parametrize("correlation_type", [5, ["event_count"]])
+def test_correlation_non_string_type_collect_errors(correlation_type):
+    rule = SigmaCorrelationRule.from_dict(
+        correlation_rule_dict(type=correlation_type), collect_errors=True
+    )
+    assert [error.__class__ for error in rule.errors] == [SigmaCorrelationTypeError]
+
+
+@pytest.mark.parametrize("rule_ref", [0, None, {"a": "b"}, ["failed_login"]])
+def test_correlation_non_string_rule_reference(rule_ref):
+    with pytest.raises(SigmaCorrelationRuleError, match="must be a rule identifier or name string"):
+        SigmaCorrelationRule.from_dict(correlation_rule_dict(rules=["failed_login", rule_ref]))
+
+
+def test_correlation_non_string_rule_reference_collect_errors(rule_collection):
+    rule = SigmaCorrelationRule.from_dict(
+        correlation_rule_dict(rules=["failed_login", 0, {"a": "b"}]), collect_errors=True
+    )
+    assert [error.__class__ for error in rule.errors] == [SigmaCorrelationRuleError] * 2
+    assert rule.rules == [SigmaRuleReference("failed_login")]
+    # The remaining references can still be resolved.
+    rule.resolve_rule_references(rule_collection)
+    assert rule.rules[0].rule is rule_collection["failed_login"]
+
+
+def test_correlation_integer_rule_reference_not_resolved_by_position():
+    """An integer rule reference must not silently reference the rule at that list position."""
+    with pytest.raises(SigmaCorrelationRuleError, match="must be a rule identifier or name string"):
+        SigmaCollection.from_yaml("""
+title: Failed login
+name: failed_login
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 4625
+    condition: selection
+---
+title: Correlation
+correlation:
+    type: event_count
+    rules:
+        - 0
+    group-by: user
+    timespan: 10m
+    condition:
+        gte: 10
+""")
+
+
+@pytest.mark.parametrize(
+    "condition,message",
+    [
+        ({"gte": 10, "lte": 20}, "must have exactly one condition item"),
+        ({"gte": "test"}, "is no valid Sigma correlation condition count"),
+    ],
+)
+def test_correlation_invalid_condition_collect_errors(condition, message):
+    rule = SigmaCorrelationRule.from_dict(
+        correlation_rule_dict(condition=condition), collect_errors=True
+    )
+    assert len(rule.errors) == 1
+    assert isinstance(rule.errors[0], SigmaCorrelationConditionError)
+    assert message in str(rule.errors[0])
+
+
+def test_correlation_alias_invalid_mapping_collect_errors():
+    rule = SigmaCorrelationRule.from_dict(
+        correlation_rule_dict(aliases={"user": "username"}), collect_errors=True
+    )
+    assert len(rule.errors) == 1
+    assert isinstance(rule.errors[0], SigmaCorrelationRuleError)
+    assert "field alias mapping must be a dict" in str(rule.errors[0])
+    assert len(rule.aliases) == 0
+
+
 def test_correlation_without_rule_reference():
     with pytest.raises(
         SigmaCorrelationRuleError, match="Sigma correlation rule without rule references"

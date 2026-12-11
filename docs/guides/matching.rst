@@ -327,6 +327,10 @@ The correlation matcher maintains a sliding time window and emits a new
             if m.rule.name == "brute_force":
                 print(f"Brute force against: {m.group_values}")
 
+For ``value_percentile`` correlations, ``condition.percentile`` defaults to ``95`` only
+when omitted. An explicit ``0`` selects the smallest numeric value in the current group
+and time window; ``100`` selects the largest.
+
 Three constructor parameters control memory use for correlation state:
 
 * ``max_events_per_match`` (default ``100``) — caps the number of events stored per

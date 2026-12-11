@@ -424,7 +424,7 @@ class SigmaCorrelationRuleMatcher:
         elif agg_type == "median":
             result = median(values)
         elif agg_type == "percentile":
-            percentile = condition.percentile or 95
+            percentile = condition.percentile if condition.percentile is not None else 95
             sorted_vals = sorted(values)
             idx = int(len(sorted_vals) * percentile / 100)
             idx = min(idx, len(sorted_vals) - 1)

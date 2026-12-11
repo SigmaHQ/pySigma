@@ -1130,6 +1130,81 @@ correlation:
             )
             assert any(m.rule.name == "pct_corr" for m in matches)
 
+    @pytest.mark.parametrize("collect_errors", [False, True])
+    @pytest.mark.parametrize(
+        "percentile,threshold,expected",
+        [
+            (None, 40, True),
+            (0, 0, True),
+            (0, 40, False),
+            (50, 30, True),
+            (90, 40, True),
+            (95, 40, True),
+            (100, 40, True),
+        ],
+    )
+    def test_value_percentile_configuration(self, percentile, threshold, expected, collect_errors):
+        percentile_line = "" if percentile is None else f"        percentile: {percentile}\n"
+        collection = SigmaCollection.from_yaml(f"""
+title: Base Rule
+name: base_rule
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        event: metric
+    condition: selection
+---
+title: Value Percentile Correlation
+name: pct_corr
+status: test
+correlation:
+    type: value_percentile
+    rules:
+        - base_rule
+    group-by:
+        - host
+    timespan: 5m
+    condition:
+        eq: {threshold}
+        field: value
+{percentile_line}""")
+        with SigmaMatcher(collection, collect_errors=collect_errors) as matcher:
+            now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+            ls = EventLogSource(category="test", product="test")
+            matcher.match(
+                Event(
+                    timestamp=now,
+                    logsource=ls,
+                    data={"event": "metric", "host": "srv2", "value": -100},
+                )
+            )
+            for value in (30, 0, 40, 20):
+                matches = matcher.match(
+                    Event(
+                        timestamp=now,
+                        logsource=ls,
+                        data={"event": "metric", "host": "srv1", "value": value},
+                    )
+                )
+            correlations = [m for m in matches if m.rule.name == "pct_corr"]
+            assert bool(correlations) is expected
+            if expected:
+                assert correlations[0].group_values == {"host": "srv1"}
+
+            # The previous observations must not influence a new window.
+            matches = matcher.match(
+                Event(
+                    timestamp=now + timedelta(minutes=6),
+                    logsource=ls,
+                    data={"event": "metric", "host": "srv1", "value": 50},
+                )
+            )
+            assert not any(m.rule.name == "pct_corr" for m in matches)
+            assert not matcher.errors
+
 
 class TestWildcardNewlines:
     """Wildcards in strings and keywords match line breaks."""

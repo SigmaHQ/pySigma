@@ -1,5 +1,4 @@
 from dataclasses import dataclass, field
-import dataclasses
 from typing import Any
 import sigma.exceptions as sigma_exceptions
 from sigma.exceptions import SigmaRuleLocation, SigmaTypeError
@@ -56,11 +55,19 @@ class SigmaLogSource:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            field.name: str(value)
-            for field in dataclasses.fields(self)
-            if (value := self.__getattribute__(field.name)) is not None
+        """
+        Convert the log source into a dict as it appears in a Sigma rule: the log source
+        attributes that are set and the custom attributes. The location of the log source isn't
+        included.
+        """
+        d: dict[str, Any] = {
+            name: str(value)
+            for name in ("category", "product", "service", "definition")
+            if (value := self.__getattribute__(name)) is not None
         }
+        if self.custom_attributes is not None:
+            d.update(self.custom_attributes)
+        return d
 
     def __contains__(self, other: "SigmaLogSource") -> bool:
         """

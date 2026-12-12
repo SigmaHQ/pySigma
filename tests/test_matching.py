@@ -404,6 +404,53 @@ detection:
         assert not self._match(detection, {}, raw="x aXb x")
 
 
+class TestCasedKeywords:
+    @pytest.mark.parametrize("policy_name", ["SafePolicy", "TrustedPolicy"])
+    @pytest.mark.parametrize("cased", [False, True])
+    @pytest.mark.parametrize("use_raw", [False, True])
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize(
+        "pattern, text",
+        [
+            ("SensitiveLabel", "SensitiveLabel"),
+            ("Sensitive*Label", "Sensitive\nLabel"),
+            ("Sensitive?Label", "Sensitive-Label"),
+            (r"Sensitive\*Label", "Sensitive*Label"),
+            (r"Sensitive\?Label", "Sensitive?Label"),
+        ],
+    )
+    def test_keyword_case_sensitivity(self, pattern, text, nested, use_raw, cased, policy_name):
+        from sigma.policy import profiles
+
+        key = "|cased" if cased else ""
+        rules = SigmaCollection.from_yaml(f"""
+title: Cased keyword
+logsource:
+    product: test
+detection:
+    selection:
+        '{key}': '{pattern}'
+    condition: selection
+""")
+        with SigmaMatcher(rules, policy=getattr(profiles, policy_name)) as matcher:
+
+            def matches(raw):
+                data = {"message": "unrelated" if use_raw else raw}
+                if nested:
+                    data["nested"] = {}
+                event = Event(
+                    timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                    logsource=EventLogSource(product="test"),
+                    data=data,
+                    raw=raw if use_raw else None,
+                )
+                return bool(matcher.match(event))
+
+            assert matches(f"prefix {text} suffix")
+            assert matches(f"prefix {text.lower()} suffix") is not cased
+            assert not matches("unrelated")
+
+
 class TestCompilerTypes:
     """Test various Sigma types compile correctly."""
 

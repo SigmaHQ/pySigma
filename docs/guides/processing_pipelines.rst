@@ -469,7 +469,8 @@ These are the ``type`` values for the ``transformations`` section.
      - Description
    * - ``replace_string``
      - ``ReplaceStringTransformation``
-     - Replace strings in values using regex patterns.
+     - Replace strings in values using regex patterns, preserving case-sensitive
+       matching for values with the ``cased`` modifier.
    * - ``map_string``
      - ``MapStringTransformation``
      - Map string values using a dictionary.

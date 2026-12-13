@@ -96,6 +96,14 @@ Field references (``fieldref`` modifier) only match if both fields exist and are
 Like other values, the two fields are compared as strings and case-insensitively. Use
 ``field|cased|fieldref: other`` for a case-sensitive comparison.
 
+Nested paths and lists are supported on both sides of a field reference. For example,
+``actor.name|fieldref: target.name`` matches
+``{"actor": {"name": "alice"}, "target": {"name": "alice"}}``. If either field contains a list,
+the comparison matches when any pair of source and target values matches, including values in
+lists of objects. A literal dotted key takes precedence over a nested path with the same name,
+as with other field comparisons. Missing fields, ``None`` values and empty lists do not supply
+a matching pair.
+
 If ``raw`` is omitted, the matcher falls back to a JSON serialisation of ``data`` for keyword
 searches.
 

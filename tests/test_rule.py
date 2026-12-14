@@ -436,6 +436,17 @@ def test_sigmadetectionitem_key_value_single_regexp():
     )
 
 
+@pytest.mark.parametrize("value", [123, 1.5, True, None, ["valid", 123]])
+@pytest.mark.parametrize("modifiers", ["re", "re|i", "re|expand"])
+def test_sigmadetectionitem_key_value_regexp_non_string(value, modifiers):
+    """Regular expression modifier with a value that is not a string in the rule."""
+    with pytest.raises(
+        sigma_exceptions.SigmaTypeError,
+        match="Regular expression modifier requires a string value.*Quote the value",
+    ):
+        SigmaDetectionItem.from_mapping(f"key|{modifiers}", value)
+
+
 def test_sigmadetectionitem_key_value_single_regexp_to_plain():
     """Key-value detection with one value."""
     assert SigmaDetectionItem.from_mapping("key|re", "reg.*exp").to_plain() == {

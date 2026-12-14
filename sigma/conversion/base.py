@@ -595,6 +595,21 @@ class Backend(ABC):
     ) -> Any:
         """Conversion of query expressions without field association."""
 
+    def convert_condition_val_expansion(
+        self, cond: ConditionValueExpression, state: ConversionState
+    ) -> Any:
+        """
+        Convert each value of the expansion as value-only condition and OR-link all converted
+        subconditions.
+        """
+        # This method is only called with a SigmaExpansion as value
+        expansion = cast(SigmaExpansion, cond.value)
+        or_cond = ConditionOR(
+            [ConditionValueExpression(value) for value in expansion.values],
+            cond.source,
+        )
+        return self.convert_condition_or(or_cond, state)
+
     def convert_condition_val(self, cond: ConditionValueExpression, state: ConversionState) -> Any:
         """Conversion of value-only conditions."""
         match cond.value:
@@ -614,10 +629,13 @@ class Backend(ABC):
                 )
             case SigmaQueryExpression():
                 return self.convert_condition_query_expr(cond, state)
-            case _:  # pragma: no cover
-                raise TypeError(
-                    "Unexpected value type class in condition parse tree: "
-                    + cond.value.__class__.__name__
+            case SigmaExpansion():
+                return self.convert_condition_val_expansion(cond, state)
+            case _:
+                raise SigmaValueError(
+                    f"Values of type {cond.value.__class__.__name__} can't appear as standalone "
+                    + "value without a field name.",
+                    source=cond.source,
                 )
 
     def convert_condition(

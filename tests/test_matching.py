@@ -144,6 +144,41 @@ detection:
         )
         assert not self._matches(self._selection("process.parent|exists: true"), {"process": {}})
 
+    @pytest.mark.parametrize("exists", [True, False])
+    @pytest.mark.parametrize("negate", [False, True])
+    @pytest.mark.parametrize(
+        ("field", "data", "present"),
+        [
+            ("tags", {"tags": []}, True),
+            ("tags", {"tags": [None]}, True),
+            ("tags", {"tags": ["admin"]}, True),
+            ("tags", {"tags": None}, True),
+            ("tags", {"tags": ""}, True),
+            ("tags", {"tags": False}, True),
+            ("tags", {"tags": 0}, True),
+            ("tags", {"tags": {}}, True),
+            ("tags", {}, False),
+            ("process.tags", {"process": {"tags": []}}, True),
+            ("process.tags", {"process": {"tags": None}}, True),
+            ("process.tags", {"process": {}}, False),
+            ("process.tags", {"process": []}, False),
+            ("process.tags", {"process": [{"tags": []}]}, True),
+            ("process.tags", {"process": [{}, {"tags": []}]}, True),
+            ("process.tags", {"process": [{"tags": []}, {}]}, True),
+            ("process.tags", {"process": [{}, {"other": []}]}, False),
+            ("process.tags", {"process.tags": []}, True),
+            ("process.tags", {"process.tags": [], "process": {}}, True),
+            ("a.b.c", {"a.b": {"c": []}}, True),
+            ("a.b.c", {"a": {"b.c": []}}, True),
+            ("a.b.c", {"a": [{"b": [{"c": []}]}]}, True),
+        ],
+    )
+    def test_exists_checks_presence_not_list_elements(self, field, data, present, exists, negate):
+        condition = "not selection" if negate else "selection"
+        detection = self._selection(f"{field}|exists: {str(exists).lower()}", condition)
+        expected = (present == exists) != negate
+        assert self._matches(detection, data) is expected
+
     def test_field_reference_with_list(self):
         detection = self._selection("names|fieldref: user")
         assert self._matches(detection, {"names": ["alice", "bob"], "user": "bob"})

@@ -2102,7 +2102,7 @@ def test_changelogsource_and_preserve_logsource(dummy_pipeline, sigma_rule: Sigm
     processing_item.apply(sigma_rule)
     processing_item_update = ProcessingItem(
         ChangeLogsourceTransformation(product="test_product_updated", preserve_logsource=True),
-        identifier="test",
+        identifier="test_update",
     )
     processing_item_update.set_pipeline(dummy_pipeline)
     processing_item_update.apply(sigma_rule)

@@ -2093,6 +2093,23 @@ def test_changelogsource(dummy_pipeline, sigma_rule: SigmaRule):
         "test_category", "test_product", "test_service"
     ) and sigma_rule.was_processed_by("test")
 
+def test_changelogsource_and_preserve_logsource(dummy_pipeline, sigma_rule: SigmaRule):
+    processing_item = ProcessingItem(
+        ChangeLogsourceTransformation("test_category", "test_product", "test_service"),
+        identifier="test",
+    )
+    processing_item.set_pipeline(dummy_pipeline)
+    processing_item.apply(sigma_rule)
+    processing_item_update = ProcessingItem(
+        ChangeLogsourceTransformation(product="test_product_updated", preserve_logsource=True),
+        identifier="test",
+    )
+    processing_item_update.set_pipeline(dummy_pipeline)
+    processing_item_update.apply(sigma_rule)
+    assert sigma_rule.logsource == SigmaLogSource(
+        "test_category", "test_product_updated", "test_service"
+    ) and sigma_rule.was_processed_by("test")
+
 
 def test_changelogsource_correlation_rule(sigma_correlation_rule, dummy_pipeline):
     orig_correlation_rule = deepcopy(sigma_correlation_rule)

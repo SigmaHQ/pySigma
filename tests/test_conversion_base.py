@@ -1,4 +1,5 @@
 import re
+from typing import Any, get_type_hints
 from sigma.backends.test import TextQueryTestBackend
 from sigma.collection import SigmaCollection
 from sigma.conversion.base import TextQueryBackend
@@ -35,6 +36,11 @@ from sigma.types import (
     SigmaString,
     TimestampPart,
 )
+
+
+def test_backend_constructor_accepts_arbitrary_keyword_value_types():
+    # The annotation on **kwargs describes each value, not the mapping of values.
+    assert get_type_hints(TextQueryBackend.__new__)["kwargs"] is Any
 
 
 @pytest.fixture

@@ -578,6 +578,66 @@ def test_correlation_subqueries_finalization(monkeypatch, event_count_correlatio
 | where event_count >= 10 ]"""]
 
 
+@pytest.fixture
+def generated_event_count_correlation_rule():
+    return SigmaCollection.from_yaml("""
+title: Failed logon
+name: failed_logon
+status: test
+logsource:
+    product: windows
+    service: security
+detection:
+    selection:
+        EventID: 4625
+    condition: selection
+---
+title: Multiple failed logons
+status: test
+correlation:
+    type: event_count
+    rules:
+        - failed_logon
+    generate: true
+    group-by:
+        - TargetUserName
+    timespan: 5m
+    condition:
+        gte: 10
+            """)
+
+
+def test_correlation_generated_rule_output_is_finalized(
+    test_backend, generated_event_count_correlation_rule
+):
+    # With generate: true the referenced rule is also output on its own, so that output gets the
+    # output format finalization, while the query embedded in the correlation does not.
+    assert test_backend.convert(generated_event_count_correlation_rule, "test") == [
+        "[ EventID=4625 ]",
+        """[ EventID=4625
+| aggregate window=5min count() as event_count by TargetUserName
+| where event_count >= 10 ]""",
+    ]
+
+
+def test_correlation_generated_rule_output_is_postprocessed(
+    generated_event_count_correlation_rule,
+):
+    test_backend = TextQueryTestBackend(
+        ProcessingPipeline(
+            postprocessing_items=[
+                QueryPostprocessingItem(EmbedQueryTransformation(prefix="[ ", suffix=" ]"))
+            ]
+        )
+    )
+    assert test_backend.convert(generated_event_count_correlation_rule) == [
+        "[ EventID=4625 ]",
+        """[ EventID=4625
+| aggregate window=5min count() as event_count by TargetUserName
+| where event_count >= 10 ]""",
+    ]
+
+
 # Tests for new correlation types: value_sum, value_avg, value_percentile
 @pytest.fixture
 def value_sum_correlation_rule():

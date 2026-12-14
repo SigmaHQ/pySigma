@@ -283,7 +283,11 @@ class Backend(ABC):
                     queries.append(result)
 
             error_state = "finalizing query for"
-            # 3. Postprocess generated query if not part of a correlation rule
+            # 3. Postprocess generated query. Queries of rules referenced by a correlation rule are
+            # embedded into the correlation query unfinalized, unless the backend requests
+            # otherwise. If such a rule is also output on its own (generate: true), that output
+            # is finalized like any other rule.
+            finalize_embedded = self.finalize_correlation_subqueries or not rule._backreferences
             finalized_queries = (
                 [
                     self.finalize_query(
@@ -295,10 +299,10 @@ class Backend(ABC):
                     )
                     for index, query in enumerate(queries)
                 ]
-                if self.finalize_correlation_subqueries or not rule._backreferences
+                if finalize_embedded or rule._output
                 else queries
             )
-            rule.set_conversion_result(finalized_queries)
+            rule.set_conversion_result(finalized_queries if finalize_embedded else queries)
             rule.set_conversion_states(states)
             if rule._output:
                 return finalized_queries

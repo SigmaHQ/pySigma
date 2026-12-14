@@ -51,6 +51,7 @@ from sigma.types import (
     SigmaFieldReference,
     Placeholder,
     SigmaBool,
+    SigmaCasedString,
     SigmaExpansion,
     SigmaNull,
     SigmaNumber,
@@ -2470,6 +2471,118 @@ detection:
     )
 
 
+@pytest.mark.parametrize(
+    "cls,regex,replacement,raw,expected_raw",
+    [
+        (SigmaString, "Foo", "Bar", "FooValue", "BarValue"),
+        (SigmaString, "nomatch", "Bar", "FooValue", "FooValue"),
+        (SigmaCasedString, "Foo", "Bar", "FooValue", "BarValue"),
+        (SigmaCasedString, "nomatch", "Bar", "FooValue", "FooValue"),
+        # Wildcards and escaped wildcards preserved alongside casing
+        (SigmaCasedString, "Foo", "Baz", r"*\Foo?", r"*\Baz?"),
+        (SigmaCasedString, "Foo", "Baz", r"Foo\*Bar*", r"Baz\*Bar*"),
+        (SigmaCasedString, "s/", r"s\\", "C:/Windows/*", r"C:/Windows\\*"),
+    ],
+)
+def test_replace_string_preserves_string_type_and_wildcards(
+    cls, regex, replacement, raw, expected_raw
+):
+    transformation = ReplaceStringTransformation(regex, replacement)
+    result = transformation.apply_string_value("field", cls(raw))
+    assert type(result) is cls
+    assert result == cls(expected_raw)
+
+
+@pytest.mark.parametrize("interpret_special", [False, True])
+def test_replace_string_skip_special_preserves_cased_string(interpret_special):
+    transformation = ReplaceStringTransformation("Foo", "Bar", True, interpret_special)
+    result = transformation.apply_string_value("field", SigmaCasedString(r"*\Foo?"))
+    assert type(result) is SigmaCasedString
+    assert result == SigmaCasedString(r"*\Bar?")
+
+
+@pytest.mark.parametrize(
+    "insert_placeholders,regex,replacement,raw,expected_parts",
+    [
+        (
+            True,
+            "foo",
+            "Baz",
+            "foo%var%Bar",
+            ["Baz", Placeholder("var"), "Bar"],
+        ),
+        (
+            True,
+            "%var%",
+            "%other%",
+            "foo%var%Bar",
+            ["foo", Placeholder("other"), "Bar"],
+        ),
+        (
+            False,
+            "Bar",
+            "Baz",
+            "foo%var%Bar",
+            ["foo%var%Baz"],
+        ),
+    ],
+)
+def test_replace_string_cased_placeholders(
+    insert_placeholders, regex, replacement, raw, expected_parts
+):
+    val = SigmaCasedString(raw)
+    if insert_placeholders:
+        val = val.insert_placeholders()
+    transformation = ReplaceStringTransformation(regex, replacement)
+    result = transformation.apply_string_value("field", val)
+    assert type(result) is SigmaCasedString
+    expected = SigmaCasedString()
+    expected.s = expected_parts
+    assert result == expected
+
+
+def test_replace_string_cased_conversion_and_matching():
+    from datetime import datetime, timezone
+    from sigma.matching import Event, EventLogSource, SigmaMatcher
+
+    rule_yaml = r"""
+title: Test
+status: test
+logsource:
+    category: test_category
+    product: test_product
+detection:
+    sel:
+        fieldA|cased: 'C:\Temp\foo*Bar'
+        fieldB: 'C:\Temp\foo*Bar'
+    condition: sel
+"""
+    pipeline = ProcessingPipeline(
+        [ProcessingItem(ReplaceStringTransformation(r"^C:\\Temp\\", r"D:\\Work\\"))]
+    )
+    assert TextQueryTestBackend(pipeline).convert(SigmaCollection.from_yaml(rule_yaml)) == [
+        'mappedA casematch "D\\:\\Work\\foo*Bar" and fieldB match "D\\:\\Work\\foo*Bar"'
+    ]
+
+    matcher = SigmaMatcher(SigmaCollection.from_yaml(rule_yaml), pipeline=pipeline)
+    ls = EventLogSource(category="test_category", product="test_product")
+    ts = datetime(2026, 12, 12, tzinfo=timezone.utc)
+    assert matcher.match(
+        Event(
+            data={"fieldA": r"D:\Work\fooXBar", "fieldB": r"d:\work\fooXBar"},
+            timestamp=ts,
+            logsource=ls,
+        )
+    )
+    assert not matcher.match(
+        Event(
+            data={"fieldA": r"d:\work\fooXBar", "fieldB": r"d:\work\fooXBar"},
+            timestamp=ts,
+            logsource=ls,
+        )
+    )
+
+
 def test_replace_string_invalid():
     with pytest.raises(SigmaRegularExpressionError, match="Regular expression.*invalid"):
         ReplaceStringTransformation("*", "test")
@@ -3270,6 +3383,117 @@ def test_hashes_transformation_star_prefix_algo():
     assert result.detection_items[0].field == "FileSHA1"
     assert result.detection_items[0].value == [
         SigmaString("5F1CBC3D99558307BC1250D084FA968521482025")
+    ]
+
+
+@pytest.mark.parametrize(
+    "selection,expected_detection",
+    [
+        (
+            {
+                "Hashes|neq": [
+                    "SHA1=5F1CBC3D99558307BC1250D084FA968521482025",
+                    "MD5=987B65CD9B9F4E9A1AFD8F8B48CF64A7",
+                ]
+            },
+            {
+                "sel": {
+                    "FileSHA1|neq": "5F1CBC3D99558307BC1250D084FA968521482025",
+                    "FileMD5|neq": "987B65CD9B9F4E9A1AFD8F8B48CF64A7",
+                },
+                "condition": "sel",
+            },
+        ),
+        (
+            {
+                "Hashes|contains|all": [
+                    "SHA1=5F1CBC3D99558307BC1250D084FA968521482025",
+                    "MD5=987B65CD9B9F4E9A1AFD8F8B48CF64A7",
+                ]
+            },
+            {
+                "sel": {
+                    "FileSHA1": "5F1CBC3D99558307BC1250D084FA968521482025",
+                    "FileMD5": "987B65CD9B9F4E9A1AFD8F8B48CF64A7",
+                },
+                "condition": "sel",
+            },
+        ),
+        (
+            {
+                "Hashes|neq|all": [
+                    "MD5=987B65CD9B9F4E9A1AFD8F8B48CF64A7",
+                    "MD5=A87B65CD9B9F4E9A1AFD8F8B48CF64A8",
+                    "SHA1=5F1CBC3D99558307BC1250D084FA968521482025",
+                ]
+            },
+            {
+                "sel1": {
+                    "FileMD5|neq|all": [
+                        "987B65CD9B9F4E9A1AFD8F8B48CF64A7",
+                        "A87B65CD9B9F4E9A1AFD8F8B48CF64A8",
+                    ]
+                },
+                "sel2": {"FileSHA1|neq|all": "5F1CBC3D99558307BC1250D084FA968521482025"},
+                "condition": "sel1 or sel2",
+            },
+        ),
+        (
+            {"Hashes|cased": "MD5=987B65CD9B9F4E9A1AFD8F8B48CF64A7"},
+            {
+                "sel": {"FileMD5|cased": "987B65CD9B9F4E9A1AFD8F8B48CF64A7"},
+                "condition": "sel",
+            },
+        ),
+        (
+            {"Hashes|contains": "MD5=987B65CD9B9F4E9A1AFD8F8B48CF64A7"},
+            {
+                "sel": {"FileMD5": "987B65CD9B9F4E9A1AFD8F8B48CF64A7"},
+                "condition": "sel",
+            },
+        ),
+    ],
+)
+def test_hashes_transformation_keeps_modifiers(
+    hashes_transformation, selection, expected_detection
+):
+    def rule(detection):
+        return SigmaCollection(
+            [
+                SigmaRule.from_dict(
+                    {"title": "Test", "logsource": {"category": "test"}, "detection": detection}
+                )
+            ]
+        )
+
+    pipeline = ProcessingPipeline([ProcessingItem(hashes_transformation)])
+    assert TextQueryTestBackend(pipeline).convert(
+        rule({"sel": selection, "condition": "sel"})
+    ) == TextQueryTestBackend().convert(rule(expected_detection))
+
+
+def test_hashes_transformation_to_dict_keeps_neq(hashes_transformation):
+    rule = SigmaRule.from_dict(
+        {
+            "title": "Test",
+            "logsource": {"category": "test"},
+            "detection": {
+                "selection": {
+                    "Hashes|neq": [
+                        "SHA1=5F1CBC3D99558307BC1250D084FA968521482025",
+                        "MD5=987B65CD9B9F4E9A1AFD8F8B48CF64A7",
+                    ]
+                },
+                "condition": "selection",
+            },
+        }
+    )
+    hashes_transformation.apply(rule)
+    assert rule.to_dict()["detection"]["selection"] == [
+        {
+            "FileSHA1|neq": "5F1CBC3D99558307BC1250D084FA968521482025",
+            "FileMD5|neq": "987B65CD9B9F4E9A1AFD8F8B48CF64A7",
+        }
     ]
 
 

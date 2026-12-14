@@ -80,6 +80,13 @@ objects are searched as well: ``users.name: bob`` matches
 ``{"users": [{"name": "alice"}, {"name": "bob"}]}``. Events without nested objects and lists are
 matched with a faster code path.
 
+The ``exists`` modifier checks whether a field is present, independently of its value.
+For example, ``tags|exists: true`` matches ``{"tags": []}`` and ``{"tags": None}``.
+For nested paths, ``users.tags|exists: true`` matches if at least one object in ``users``
+contains ``tags``, even if its value is an empty list. Conversely, ``exists: false`` only
+matches if the field is absent from every object along the path. An empty ``users`` list
+does not contain a ``users.tags`` field.
+
 An optional ``raw`` string can be supplied when keyword (field-less) detection items need to
 search the raw log text:
 
@@ -98,6 +105,19 @@ Like other values, the two fields are compared as strings and case-insensitively
 
 If ``raw`` is omitted, the matcher falls back to a JSON serialisation of ``data`` for keyword
 searches.
+
+Keyword searches are case-insensitive by default. Use a field-less ``|cased`` item to search
+case-sensitively, including when the value contains wildcards:
+
+.. code-block:: yaml
+
+    detection:
+        selection:
+            '|cased': 'Sensitive*Label'
+        condition: selection
+
+This matches ``prefix SensitiveLabel suffix`` but not ``prefix sensitivelabel suffix``. The
+same case-sensitivity applies to keyword searches in the JSON fallback when ``raw`` is omitted.
 
 A field that is missing in ``data`` or has the value ``None`` doesn't match any value
 comparison: ``field: ''`` only matches an empty string, and string, regular expression and
@@ -291,6 +311,13 @@ by id.
 The correlation matcher maintains a sliding time window and emits a new
 :class:`~sigma.matching.SigmaMatch` whenever its condition is satisfied.
 
+For extended ``temporal_ordered`` conditions, positive operands of ``and`` must match in
+timestamp order, including operands within parentheses. Repeated events can provide a later
+valid occurrence: ``failed_logon and successful_logon`` matches a failure followed by a
+success even if another success occurred before that failure. An ``or`` expression uses any
+alternative that satisfies the surrounding order. Equal timestamps are allowed. Negated
+sub-expressions are checked against the whole window and do not advance the positive sequence.
+
 .. code-block:: python
 
     rules_yaml = """
@@ -326,6 +353,13 @@ The correlation matcher maintains a sliding time window and emits a new
         for m in matcher.match(event):
             if m.rule.name == "brute_force":
                 print(f"Brute force against: {m.group_values}")
+
+For ``value_count`` correlations, ``condition.field`` can be a single field name or a list of
+field names. A list counts distinct combinations: ``field: [TargetDomainName, TargetUserName]``
+counts the same user in two domains as two values, while repeated events with the same domain
+and user count only once. An event contributes a combination only if all its fields are present
+and aren't ``None``. Empty strings, zero and ``False`` are still values. Counts are kept separate
+for each ``group-by`` group and only include events in the correlation's time window.
 
 For ``value_percentile`` correlations, ``condition.percentile`` defaults to ``95`` only
 when omitted. An explicit ``0`` selects the smallest numeric value in the current group

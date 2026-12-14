@@ -216,6 +216,36 @@ def test_sigmalogsource_fromdict_definition_not_str():
         )
 
 
+def test_sigmalogsource_to_dict():
+    assert SigmaLogSource("category-id", "product-id", None, "use it").to_dict() == {
+        "category": "category-id",
+        "product": "product-id",
+        "definition": "use it",
+    }
+
+
+def test_sigmalogsource_to_dict_without_source():
+    logsource = SigmaLogSource.from_dict(
+        {"product": "product-id"}, source=sigma_exceptions.SigmaRuleLocation("test.yml")
+    )
+    assert logsource.to_dict() == {"product": "product-id"}
+
+
+def test_sigmalogsource_to_dict_custom_attributes():
+    logsource_dict = {
+        "category": "category-id",
+        "product": "product-id",
+        "custom": "value",
+        "nested_custom": {"key": ["a", "b"]},
+    }
+    logsource = SigmaLogSource.from_dict(logsource_dict)
+    assert logsource.to_dict() == logsource_dict
+    assert SigmaLogSource.from_dict(logsource.to_dict()).custom_attributes == {
+        "custom": "value",
+        "nested_custom": {"key": ["a", "b"]},
+    }
+
+
 def test_sigmalogsource_str():
     with pytest.raises(
         sigma_exceptions.SigmaLogsourceError,
@@ -434,6 +464,17 @@ def test_sigmadetectionitem_key_value_single_regexp():
         [SigmaRegularExpression("reg.*exp")],
         auto_modifiers=False,
     )
+
+
+@pytest.mark.parametrize("value", [123, 1.5, True, None, ["valid", 123]])
+@pytest.mark.parametrize("modifiers", ["re", "re|i", "re|expand"])
+def test_sigmadetectionitem_key_value_regexp_non_string(value, modifiers):
+    """Regular expression modifier with a value that is not a string in the rule."""
+    with pytest.raises(
+        sigma_exceptions.SigmaTypeError,
+        match="Regular expression modifier requires a string value.*Quote the value",
+    ):
+        SigmaDetectionItem.from_mapping(f"key|{modifiers}", value)
 
 
 def test_sigmadetectionitem_key_value_single_regexp_to_plain():
@@ -1172,6 +1213,13 @@ def test_sigmarule_bad_uuid():
 def test_sigmarule_bad_name():
     with pytest.raises(sigma_exceptions.SigmaTypeError, match="must be a string.*test.yml"):
         SigmaRule.from_dict({"name": 123}, source=sigma_exceptions.SigmaRuleLocation("test.yml"))
+
+
+@pytest.mark.parametrize("name", [123, ["a"], {"a": "b"}])
+def test_sigmarule_bad_name_collect_errors(name):
+    rule = SigmaRule.from_dict({"name": name}, collect_errors=True)
+    assert any(isinstance(e, sigma_exceptions.SigmaTypeError) for e in rule.errors)
+    assert rule.name is None
 
 
 def test_sigmarule_empty_name():

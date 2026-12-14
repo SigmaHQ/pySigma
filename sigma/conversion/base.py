@@ -283,7 +283,11 @@ class Backend(ABC):
                     queries.append(result)
 
             error_state = "finalizing query for"
-            # 3. Postprocess generated query if not part of a correlation rule
+            # 3. Postprocess generated query. Queries of rules referenced by a correlation rule are
+            # embedded into the correlation query unfinalized, unless the backend requests
+            # otherwise. If such a rule is also output on its own (generate: true), that output
+            # is finalized like any other rule.
+            finalize_embedded = self.finalize_correlation_subqueries or not rule._backreferences
             finalized_queries = (
                 [
                     self.finalize_query(
@@ -295,10 +299,10 @@ class Backend(ABC):
                     )
                     for index, query in enumerate(queries)
                 ]
-                if self.finalize_correlation_subqueries or not rule._backreferences
+                if finalize_embedded or rule._output
                 else queries
             )
-            rule.set_conversion_result(finalized_queries)
+            rule.set_conversion_result(finalized_queries if finalize_embedded else queries)
             rule.set_conversion_states(states)
             if rule._output:
                 return finalized_queries
@@ -595,6 +599,21 @@ class Backend(ABC):
     ) -> Any:
         """Conversion of query expressions without field association."""
 
+    def convert_condition_val_expansion(
+        self, cond: ConditionValueExpression, state: ConversionState
+    ) -> Any:
+        """
+        Convert each value of the expansion as value-only condition and OR-link all converted
+        subconditions.
+        """
+        # This method is only called with a SigmaExpansion as value
+        expansion = cast(SigmaExpansion, cond.value)
+        or_cond = ConditionOR(
+            [ConditionValueExpression(value) for value in expansion.values],
+            cond.source,
+        )
+        return self.convert_condition_or(or_cond, state)
+
     def convert_condition_val(self, cond: ConditionValueExpression, state: ConversionState) -> Any:
         """Conversion of value-only conditions."""
         match cond.value:
@@ -614,10 +633,13 @@ class Backend(ABC):
                 )
             case SigmaQueryExpression():
                 return self.convert_condition_query_expr(cond, state)
-            case _:  # pragma: no cover
-                raise TypeError(
-                    "Unexpected value type class in condition parse tree: "
-                    + cond.value.__class__.__name__
+            case SigmaExpansion():
+                return self.convert_condition_val_expansion(cond, state)
+            case _:
+                raise SigmaValueError(
+                    f"Values of type {cond.value.__class__.__name__} can't appear as standalone "
+                    + "value without a field name.",
+                    source=cond.source,
                 )
 
     def convert_condition(

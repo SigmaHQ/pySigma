@@ -430,12 +430,14 @@ class SigmaCorrelationFieldAliases:
         return len(self.aliases)
 
     @classmethod
-    def from_dict(cls: type[Self], d: dict[str, Any]) -> Self:
+    def from_dict(
+        cls: type[Self], d: dict[str, Any], source: SigmaRuleLocation | None = None
+    ) -> Self:
         aliases = {}
         for alias, mapping in d.items():
             if not isinstance(mapping, dict):
                 raise sigma_exceptions.SigmaCorrelationRuleError(
-                    "Sigma correlation field alias mapping must be a dict"
+                    "Sigma correlation field alias mapping must be a dict", source=source
                 )
 
             aliases[alias] = SigmaCorrelationFieldAlias(
@@ -585,14 +587,20 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
         # Correlation type
         correlation_type = correlation_rule.get("type")
         if correlation_type is not None:
-            try:
+            if (
+                isinstance(correlation_type, str)
+                and correlation_type.upper() in SigmaCorrelationType.__members__
+            ):
                 correlation_type = SigmaCorrelationType[correlation_type.upper()]
-            except KeyError:
+            else:
                 errors.append(
                     sigma_exceptions.SigmaCorrelationTypeError(
                         f"'{ correlation_type }' is no valid Sigma correlation type", source=source
                     )
                 )
+                if not isinstance(correlation_type, str):
+                    # Values like lists or dicts can't be kept as type (e.g. they're unhashable).
+                    correlation_type = None
         else:  # no correlation type provided
             errors.append(
                 sigma_exceptions.SigmaCorrelationTypeError(
@@ -608,7 +616,18 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
                 # Simple rule reference
                 rules = [SigmaRuleReference(rules_value)]
             elif isinstance(rules_value, list):
-                rules = [SigmaRuleReference(rule) for rule in rules_value]
+                rules = []
+                for rule_ref in rules_value:
+                    if isinstance(rule_ref, str):
+                        rules.append(SigmaRuleReference(rule_ref))
+                    else:
+                        errors.append(
+                            sigma_exceptions.SigmaCorrelationRuleError(
+                                f"Rule reference '{ rule_ref }' must be a rule identifier or name"
+                                + " string",
+                                source=source,
+                            )
+                        )
             else:
                 errors.append(
                     sigma_exceptions.SigmaCorrelationRuleError(
@@ -671,7 +690,11 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
         aliases = correlation_rule.get("aliases")
         if aliases is not None:
             if isinstance(aliases, dict):
-                aliases = SigmaCorrelationFieldAliases.from_dict(aliases)
+                try:
+                    aliases = SigmaCorrelationFieldAliases.from_dict(aliases, source=source)
+                except sigma_exceptions.SigmaCorrelationRuleError as e:
+                    errors.append(e)
+                    aliases = SigmaCorrelationFieldAliases()
             else:
                 errors.append(
                     sigma_exceptions.SigmaCorrelationRuleError(
@@ -690,7 +713,10 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
         if condition_value is not None:
             if isinstance(condition_value, dict):
                 # Basic condition
-                condition = SigmaCorrelationCondition.from_dict(condition_value, source=source)
+                try:
+                    condition = SigmaCorrelationCondition.from_dict(condition_value, source=source)
+                except sigma_exceptions.SigmaCorrelationConditionError as e:
+                    errors.append(e)
             elif isinstance(condition_value, str):
                 # Extended condition - only valid for temporal types
                 if correlation_type not in (

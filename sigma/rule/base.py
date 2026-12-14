@@ -322,6 +322,9 @@ class SigmaRuleBase:
                         "Sigma rule name must be a string", source=source
                     )
                 )
+                # Don't keep the invalid value: rule names are used as keys for rule lookups and
+                # values like lists or dicts aren't hashable.
+                rule_name = None
             else:
                 if rule_name == "":
                     errors.append(

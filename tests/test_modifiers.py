@@ -913,3 +913,16 @@ def test_modified_value_length_limit_legitimate_rule_accepted():
         "field|wide|base64offset|contains", ["abc"] * 50
     )
     assert len(detection_item.value) == 50
+
+
+@pytest.mark.parametrize(
+    "modifiers",
+    ["base64offset|windash|contains", "windash|base64offset|contains"],
+)
+def test_combined_expanding_modifiers_flatten_sigma_expansion(modifiers):
+    detection_item = SigmaDetectionItem.from_mapping(f"CommandLine|{modifiers}", "-enc")
+    assert len(detection_item.value) == 1
+    expansion = detection_item.value[0]
+    assert isinstance(expansion, SigmaExpansion)
+    assert len(expansion.values) > 1
+    assert all(not isinstance(item, SigmaExpansion) for item in expansion.values)

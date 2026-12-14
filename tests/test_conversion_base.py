@@ -2949,3 +2949,51 @@ def test_backend_unknown_output_format(test_backend):
             """),
             output_format="nonexistent_format",
         )
+
+
+@pytest.mark.parametrize(
+    "modifiers",
+    [
+        "base64offset|windash|contains",
+        "windash|base64offset|contains",
+        "base64offset|windash|contains|all",
+    ],
+)
+def test_backend_convert_combined_base64offset_and_windash(modifiers):
+    """Regression test for #654: combining base64offset and windash must convert without AttributeError."""
+    backend = TextQueryTestBackend()
+    queries = backend.convert(SigmaCollection.from_yaml(f"""
+            title: Test Combined Expanding Modifiers
+            status: test
+            logsource:
+                category: process_creation
+                product: windows
+            detection:
+                sel:
+                    CommandLine|{modifiers}:
+                        - '-enc'
+                condition: sel
+        """))
+    assert len(queries) == 1
+    assert "CommandLine contains " in queries[0]
+    assert " or " in queries[0]
+
+
+def test_backend_convert_manually_nested_sigma_expansion():
+    """Programmatically nested SigmaExpansion should convert without missing Condition.source."""
+    from sigma.conditions import ConditionFieldEqualsValueExpression
+    from sigma.types import SigmaExpansion, SigmaString
+
+    backend = TextQueryTestBackend()
+    nested = SigmaExpansion(
+        [
+            SigmaExpansion([SigmaString("a"), SigmaString("b")]),
+            SigmaExpansion([SigmaString("c")]),
+        ]
+    )
+    cond = ConditionFieldEqualsValueExpression("CommandLine", nested)
+    state = ConversionState()
+    result = backend.convert_condition_field_eq_expansion(cond, state)
+    assert 'CommandLine="a"' in result
+    assert 'CommandLine="b"' in result
+    assert 'CommandLine="c"' in result

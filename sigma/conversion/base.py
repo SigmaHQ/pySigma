@@ -529,7 +529,10 @@ class Backend(ABC):
         # This method is only called with a SigmaExpansion as value
         expansion = cast(SigmaExpansion, cond.value)
         or_cond = ConditionOR(
-            [ConditionFieldEqualsValueExpression(cond.field, value) for value in expansion.values],
+            [
+                ConditionFieldEqualsValueExpression(cond.field, value, cond.source)
+                for value in expansion.values
+            ],
             cond.source,
         )
         return self.convert_condition_or(or_cond, state)

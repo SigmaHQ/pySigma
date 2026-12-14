@@ -130,14 +130,14 @@ class SigmaModifier(ABC, Generic[T, R]):
         * Handle values of SigmaExpansion objects separately.
         """
         if isinstance(val, SigmaExpansion):  # Handle each SigmaExpansion item separately
-            return [
-                cast(
-                    T,
-                    SigmaExpansion(
-                        [cast(SigmaType, va) for v in val.values for va in self.apply(cast(T, v))]
-                    ),
-                )
-            ]
+            expanded: list[SigmaType] = []
+            for v in val.values:
+                for va in self.apply(cast(T, v)):
+                    if isinstance(va, SigmaExpansion):
+                        expanded.extend(va.values)
+                    else:
+                        expanded.append(cast(SigmaType, va))
+            return [cast(T, SigmaExpansion(expanded))]
         else:
             if not self.type_check(val):
                 raise SigmaTypeError(

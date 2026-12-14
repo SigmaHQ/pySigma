@@ -22,7 +22,12 @@ class ChangeLogsourceTransformation(PreprocessingTransformation):
     def apply(self, rule: SigmaRule | SigmaCorrelationRule) -> None:
         super().apply(rule)
         if isinstance(rule, SigmaRule):
-            logsource = SigmaLogSource(self.category, self.product, self.service)
+            current_logsource = rule.logsource
+            logsource = SigmaLogSource(
+                category=self.category or current_logsource.category or None,
+                product=self.product or current_logsource.product or None,
+                service=self.service or current_logsource.service or None,
+            )
             rule.logsource = logsource
 
 

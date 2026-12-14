@@ -361,6 +361,10 @@ and user count only once. An event contributes a combination only if all its fie
 and aren't ``None``. Empty strings, zero and ``False`` are still values. Counts are kept separate
 for each ``group-by`` group and only include events in the correlation's time window.
 
+For ``value_percentile`` correlations, ``condition.percentile`` defaults to ``95`` only
+when omitted. An explicit ``0`` selects the smallest numeric value in the current group
+and time window; ``100`` selects the largest.
+
 Three constructor parameters control memory use for correlation state:
 
 * ``max_events_per_match`` (default ``100``) — caps the number of events stored per

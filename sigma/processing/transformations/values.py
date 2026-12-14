@@ -368,7 +368,7 @@ class ReplaceStringTransformation(StringValueTransformation):
         keep_original(pos, len(plain))
         flush_pending()
 
-        replaced = SigmaString()
+        replaced = type(val)()
         replaced.s = result
         return replaced._merge_strs()
 

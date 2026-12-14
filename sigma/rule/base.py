@@ -186,7 +186,7 @@ class SigmaRuleBase:
         ):  # Try to convert rule id into UUID object, but keep it if not possible
             try:
                 self.id = UUID(self.id)
-            except ValueError:
+            except (ValueError, TypeError, AttributeError):
                 pass
 
         # Sanitize all metadata strings once at rule creation.
@@ -306,12 +306,13 @@ class SigmaRuleBase:
         if rule_id is not None:
             try:
                 rule_id = UUID(rule_id)
-            except ValueError:
+            except (ValueError, TypeError, AttributeError):
                 errors.append(
                     sigma_exceptions.SigmaIdentifierError(
                         "Sigma rule identifier must be an UUID", source=source
                     )
                 )
+                rule_id = None
 
         # Rule name
         rule_name = rule.get("name")

@@ -18,16 +18,20 @@ class ChangeLogsourceTransformation(PreprocessingTransformation):
     category: str | None = field(default=None)
     product: str | None = field(default=None)
     service: str | None = field(default=None)
+    preserve_logsource: bool = field(default=False)
 
     def apply(self, rule: SigmaRule | SigmaCorrelationRule) -> None:
         super().apply(rule)
         if isinstance(rule, SigmaRule):
             current_logsource = rule.logsource
-            logsource = SigmaLogSource(
-                category=self.category or current_logsource.category or None,
-                product=self.product or current_logsource.product or None,
-                service=self.service or current_logsource.service or None,
-            )
+            if self.preserve_logsource is True:
+                logsource = SigmaLogSource(
+                    category=self.category or current_logsource.category or None,
+                    product=self.product or current_logsource.product or None,
+                    service=self.service or current_logsource.service or None,
+                )
+            else:
+                logsource = SigmaLogSource(self.category, self.product, self.service)
             rule.logsource = logsource
 
 

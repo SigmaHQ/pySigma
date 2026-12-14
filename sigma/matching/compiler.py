@@ -331,15 +331,20 @@ class MatchCompiler:
         """Compile a keyword (value-only) expression that searches in raw log."""
         if isinstance(value, SigmaString):
             self._check_placeholders(value)
+            case_sensitive = isinstance(value, SigmaCasedString)
             if not value.contains_special():
-                plain = value.to_plain_regex().lower()
-                return f"({plain!r} in (raw or '').lower())"
+                plain = value.to_plain_regex()
+                if case_sensitive:
+                    return f"({plain!r} in (raw or ''))"
+                else:
+                    return f"({plain.lower()!r} in (raw or '').lower())"
             else:
                 # Keywords are searched anywhere. Anchors must not be stripped from the finished
                 # pattern: this would also cut off an escaped literal "$" at the end of the value.
                 regex_str = self._sigma_string_to_regex(value, anchored=False)
                 var_name = f"_kw_{len(closures)}"
-                closures[var_name] = self._engine.compile(regex_str, re.IGNORECASE | re.DOTALL)
+                flags: int = re.DOTALL if case_sensitive else re.IGNORECASE | re.DOTALL
+                closures[var_name] = self._engine.compile(regex_str, flags)
                 closures["_search"] = _search
                 return f"_search({var_name}, raw or '')"
         elif isinstance(value, SigmaRegularExpression):

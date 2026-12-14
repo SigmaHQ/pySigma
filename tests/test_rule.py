@@ -216,6 +216,36 @@ def test_sigmalogsource_fromdict_definition_not_str():
         )
 
 
+def test_sigmalogsource_to_dict():
+    assert SigmaLogSource("category-id", "product-id", None, "use it").to_dict() == {
+        "category": "category-id",
+        "product": "product-id",
+        "definition": "use it",
+    }
+
+
+def test_sigmalogsource_to_dict_without_source():
+    logsource = SigmaLogSource.from_dict(
+        {"product": "product-id"}, source=sigma_exceptions.SigmaRuleLocation("test.yml")
+    )
+    assert logsource.to_dict() == {"product": "product-id"}
+
+
+def test_sigmalogsource_to_dict_custom_attributes():
+    logsource_dict = {
+        "category": "category-id",
+        "product": "product-id",
+        "custom": "value",
+        "nested_custom": {"key": ["a", "b"]},
+    }
+    logsource = SigmaLogSource.from_dict(logsource_dict)
+    assert logsource.to_dict() == logsource_dict
+    assert SigmaLogSource.from_dict(logsource.to_dict()).custom_attributes == {
+        "custom": "value",
+        "nested_custom": {"key": ["a", "b"]},
+    }
+
+
 def test_sigmalogsource_str():
     with pytest.raises(
         sigma_exceptions.SigmaLogsourceError,

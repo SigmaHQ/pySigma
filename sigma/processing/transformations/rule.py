@@ -20,9 +20,9 @@ class ChangeLogsourceTransformation(PreprocessingTransformation):
     service: str | None = field(default=None)
     preserve_logsource: bool = field(default=False)
 
-    def apply(self, rule: SigmaRule | SigmaCorrelationRule) -> None:
+    def apply(self, rule: SigmaRule) -> None:
         super().apply(rule)
-        if isinstance(rule, SigmaRule) or isinstance(rule, SigmaCorrelationRule):
+        if isinstance(rule, SigmaRule):
             if self.preserve_logsource is True:
                 logsource_updated={}
                 for field in ("product", "category", "service"):

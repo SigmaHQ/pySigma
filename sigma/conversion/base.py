@@ -137,7 +137,7 @@ class Backend(ABC):
     )
     default_format: ClassVar[str] = "default"
     collect_errors: bool = False
-    errors: list[tuple[SigmaRule, SigmaError]]
+    errors: list[tuple[SigmaRule | SigmaCorrelationRule, SigmaError]]
 
     # Perform finalization on all queries used in a correl
     finalize_correlation_subqueries = False
@@ -309,6 +309,8 @@ class Backend(ABC):
             else:
                 return []
         except SigmaError as e:
+            if e.source is None:  # add location of converted rule if error doesn't carry one
+                e.source = rule.source
             if self.collect_errors:
                 self.errors.append((rule, e))
                 return []
@@ -709,10 +711,34 @@ class Backend(ABC):
             Any: The converted data structure.
 
         Raises:
-            NotImplementedError: If the conversion for the given correlation rule type is not implemented.
+            SigmaFeatureNotSupportedByBackendError: If the conversion for the given correlation rule
+                type is not supported by the backend.
         """
+        try:
+            return self._convert_correlation_rule(rule, output_format, method, callback)
+        except SigmaError as e:
+            if e.source is None:  # add location of converted rule if error doesn't carry one
+                e.source = rule.source
+            if self.collect_errors:
+                self.errors.append((rule, e))
+                return []
+            else:
+                raise e
+
+    def _convert_correlation_rule(
+        self,
+        rule: SigmaCorrelationRule,
+        output_format: str | None,
+        method: str | None,
+        callback: (
+            Callable[[SigmaRule | SigmaCorrelationRule, str | None, int, Any, Any], Any] | None
+        ),
+    ) -> list[Any]:
+        """Conversion of correlation rule, see convert_correlation_rule()."""
         if self.correlation_methods is None:
-            raise NotImplementedError("Backend does not support correlation rules.")
+            raise SigmaFeatureNotSupportedByBackendError(
+                "Backend does not support correlation rules."
+            )
         method = method or self.default_correlation_method
         if method not in self.correlation_methods:
             raise SigmaConversionError(
@@ -755,7 +781,7 @@ class Backend(ABC):
                 )
 
         if rule.type not in correlation_methods:
-            raise NotImplementedError(
+            raise SigmaFeatureNotSupportedByBackendError(
                 f"Conversion of correlation rule type {rule.type} is not implemented."
             )
 
@@ -1627,7 +1653,9 @@ class TextQueryBackend(Backend):
         if expr is None:
             return None
         if self.group_expression is None:
-            raise NotImplementedError("Group expressions are not supported by the backend")
+            raise SigmaFeatureNotSupportedByBackendError(
+                "Group expressions are not supported by the backend"
+            )
         return self.group_expression.format(expr=expr)
 
     def convert_condition_or(
@@ -1681,14 +1709,18 @@ class TextQueryBackend(Backend):
             else:
                 return joiner.join(args)
         except TypeError:  # pragma: no cover
-            raise NotImplementedError("Operator 'or' not supported by the backend")
+            raise SigmaFeatureNotSupportedByBackendError(
+                "Operator 'or' not supported by the backend"
+            )
 
     def convert_condition_as_in_expression(
         self, cond: ConditionOR | ConditionAND, state: ConversionState
     ) -> str | DeferredQueryExpression:
         """Conversion of field in value list conditions."""
         if self.field_in_list_expression is None or self.list_separator is None:
-            raise NotImplementedError("Field in list expressions are not supported by the backend")
+            raise SigmaFeatureNotSupportedByBackendError(
+                "Field in list expressions are not supported by the backend"
+            )
         if not all(
             isinstance(arg, ConditionFieldEqualsValueExpression) for arg in cond.args
         ):  # All arguments must be field equals value expressions, legitimates casts below
@@ -1762,7 +1794,9 @@ class TextQueryBackend(Backend):
             else:
                 return joiner.join(args)
         except TypeError:  # pragma: no cover
-            raise NotImplementedError("Operator 'and' not supported by the backend")
+            raise SigmaFeatureNotSupportedByBackendError(
+                "Operator 'and' not supported by the backend"
+            )
 
     def convert_condition_not(
         self, cond: ConditionNOT, state: ConversionState
@@ -1808,7 +1842,9 @@ class TextQueryBackend(Backend):
                     else:
                         return self.not_token + self.token_separator + expr
         except TypeError:  # pragma: no cover
-            raise NotImplementedError("Operator 'not' not supported by the backend")
+            raise SigmaFeatureNotSupportedByBackendError(
+                "Operator 'not' not supported by the backend"
+            )
 
     def escape_and_quote_field(self, field_name: str) -> str:
         """
@@ -1985,7 +2021,7 @@ class TextQueryBackend(Backend):
                 backend=self,
             )
         except TypeError:  # pragma: no cover
-            raise NotImplementedError(
+            raise SigmaFeatureNotSupportedByBackendError(
                 "Field equals string value expressions with strings are not supported by the backend."
             )
 
@@ -2035,7 +2071,7 @@ class TextQueryBackend(Backend):
                 expr = self.case_sensitive_match_expression
                 value = cond_value
             else:
-                raise NotImplementedError(
+                raise SigmaFeatureNotSupportedByBackendError(
                     "Case-sensitive string matching is not supported by backend."
                 )
             return expr.format(
@@ -2044,7 +2080,7 @@ class TextQueryBackend(Backend):
                 regex=self.convert_value_re(value.to_regex(self.add_escaped_re), state),
             )
         except TypeError:  # pragma: no cover
-            raise NotImplementedError(
+            raise SigmaFeatureNotSupportedByBackendError(
                 "Case-sensitive field equals string value expressions with strings are not supported by the backend."
             )
 
@@ -2055,7 +2091,7 @@ class TextQueryBackend(Backend):
         try:
             return self.escape_and_quote_field(cond.field) + self.eq_token + str(cond.value)
         except TypeError:  # pragma: no cover
-            raise NotImplementedError(
+            raise SigmaFeatureNotSupportedByBackendError(
                 "Field equals numeric value expressions are not supported by the backend."
             )
 
@@ -2080,7 +2116,7 @@ class TextQueryBackend(Backend):
                     f"Wrong type for cond.value. Expected SigmaTimestampPart, got {type(cond.value)}"
                 )
         else:
-            raise NotImplementedError(
+            raise SigmaFeatureNotSupportedByBackendError(
                 "Field equals timestamp part value expressions are not supported by the backend."
             )
 
@@ -2092,7 +2128,7 @@ class TextQueryBackend(Backend):
             raise TypeError("Expected SigmaBool for cond.value, got {type(cond.value)}")
         bool_token = self.bool_values[cond.value.boolean]
         if bool_token is None:
-            raise NotImplementedError(
+            raise SigmaFeatureNotSupportedByBackendError(
                 f"Boolean value {cond.value.boolean} not supported by the backend."
             )
 
@@ -2119,7 +2155,7 @@ class TextQueryBackend(Backend):
                 for flag, c in SigmaRegularExpression.sigma_to_re_flag.items()
             }
         except KeyError as e:
-            raise NotImplementedError(
+            raise SigmaFeatureNotSupportedByBackendError(
                 f"Regular expression flag {e.args[0].name} not supported by the backend."
             )
 
@@ -2133,7 +2169,7 @@ class TextQueryBackend(Backend):
                 "Expected SigmaRegularExpression for cond.value, got {type(cond_value)}"
             )
         if not isinstance(self.re_expression, str):
-            raise NotImplementedError(
+            raise SigmaFeatureNotSupportedByBackendError(
                 "Regular expression template is not supported by the backend."
             )
         flag_kwargs = self.get_flag_template(cond_value)
@@ -2153,7 +2189,7 @@ class TextQueryBackend(Backend):
                 "Expected SigmaRegularExpression for cond.value, got {type(cond_value)}"
             )
         if not isinstance(self.re_expression, str):
-            raise NotImplementedError(
+            raise SigmaFeatureNotSupportedByBackendError(
                 "Regular expression template is not supported by the backend."
             )
         flag_kwargs = self.get_flag_template(cond_value)
@@ -2199,7 +2235,9 @@ class TextQueryBackend(Backend):
         if not isinstance(self.compare_op_expression, str) or not isinstance(
             self.compare_operators, dict
         ):
-            raise NotImplementedError("Comparison operations are not supported by the backend.")
+            raise SigmaFeatureNotSupportedByBackendError(
+                "Comparison operations are not supported by the backend."
+            )
 
         cond_value = cond.value
         if not isinstance(cond_value, SigmaCompareExpression):
@@ -2258,7 +2296,7 @@ class TextQueryBackend(Backend):
         )
         if cond_value.starts_with and cond_value.ends_with:
             if self.field_equals_field_contains_expression is None:
-                raise NotImplementedError(
+                raise SigmaFeatureNotSupportedByBackendError(
                     "Field reference contains expression is not supported by backend."
                 )
             return self.field_equals_field_contains_expression.format(
@@ -2267,7 +2305,7 @@ class TextQueryBackend(Backend):
             )
         elif cond_value.starts_with:
             if self.field_equals_field_startswith_expression is None:
-                raise NotImplementedError(
+                raise SigmaFeatureNotSupportedByBackendError(
                     "Field reference startswith expression is not supported by backend."
                 )
             return self.field_equals_field_startswith_expression.format(
@@ -2276,7 +2314,7 @@ class TextQueryBackend(Backend):
             )
         elif cond_value.ends_with:
             if self.field_equals_field_endswith_expression is None:
-                raise NotImplementedError(
+                raise SigmaFeatureNotSupportedByBackendError(
                     "Field reference endswith expression is not supported by backend."
                 )
             return self.field_equals_field_endswith_expression.format(
@@ -2285,7 +2323,9 @@ class TextQueryBackend(Backend):
             )
         else:
             if self.field_equals_field_expression is None:
-                raise NotImplementedError("Field reference expression is not supported by backend.")
+                raise SigmaFeatureNotSupportedByBackendError(
+                    "Field reference expression is not supported by backend."
+                )
             return self.field_equals_field_expression.format(
                 field1=field1,
                 field2=field2,
@@ -2298,7 +2338,9 @@ class TextQueryBackend(Backend):
         if self.field_null_expression is not None:
             return self.field_null_expression.format(field=self.escape_and_quote_field(cond.field))
         else:
-            raise NotImplementedError("Field null expressions are not supported by the backend.")
+            raise SigmaFeatureNotSupportedByBackendError(
+                "Field null expressions are not supported by the backend."
+            )
 
     def convert_condition_field_exists(
         self, cond: ConditionFieldEqualsValueExpression, state: ConversionState
@@ -2309,7 +2351,9 @@ class TextQueryBackend(Backend):
                 field=self.escape_and_quote_field(cond.field)
             )
         else:
-            raise NotImplementedError("Field exists expressions are not supported by the backend.")
+            raise SigmaFeatureNotSupportedByBackendError(
+                "Field exists expressions are not supported by the backend."
+            )
 
     def convert_condition_field_not_exists(
         self, cond: ConditionFieldEqualsValueExpression, state: ConversionState
@@ -2320,7 +2364,7 @@ class TextQueryBackend(Backend):
                 field=self.escape_and_quote_field(cond.field)
             )
         else:
-            raise NotImplementedError(
+            raise SigmaFeatureNotSupportedByBackendError(
                 "Field not exists expressions are not supported by the backend."
             )
 
@@ -2341,7 +2385,9 @@ class TextQueryBackend(Backend):
         if not isinstance(cond_value, SigmaString):
             raise TypeError("Expected SigmaString for cond.value, got {type(cond_value)}")
         if not isinstance(self.unbound_value_str_expression, str):
-            raise NotImplementedError("String value expressions are not supported by the backend.")
+            raise SigmaFeatureNotSupportedByBackendError(
+                "String value expressions are not supported by the backend."
+            )
         return self.unbound_value_str_expression.format(
             value=self.convert_value_str(cond_value, state),
             regex=self.convert_value_re(cond_value.to_regex(self.add_escaped_re), state),
@@ -2354,7 +2400,9 @@ class TextQueryBackend(Backend):
         if self.unbound_value_num_expression is not None:
             return self.unbound_value_num_expression.format(value=cond.value)
         else:
-            raise NotImplementedError("Numeric value expressions are not supported by the backend.")
+            raise SigmaFeatureNotSupportedByBackendError(
+                "Numeric value expressions are not supported by the backend."
+            )
 
     def convert_condition_val_re(
         self, cond: ConditionValueExpression, state: ConversionState
@@ -2366,7 +2414,7 @@ class TextQueryBackend(Backend):
                 "Expected SigmaRegularExpression for cond.value, got {type(cond_value)}"
             )
         if not isinstance(self.unbound_value_re_expression, str):
-            raise NotImplementedError(
+            raise SigmaFeatureNotSupportedByBackendError(
                 "Regular expression template is not supported by the backend."
             )
         flag_kwargs = self.get_flag_template(cond_value)
@@ -2405,7 +2453,7 @@ class TextQueryBackend(Backend):
             getattr(self, f"{correlation_type}_correlation_query") or self.default_correlation_query
         )
         if template is None:
-            raise NotImplementedError(
+            raise SigmaFeatureNotSupportedByBackendError(
                 f"Correlation rule type '{correlation_type}' is not supported by backend."
             )
 
@@ -2573,7 +2621,7 @@ class TextQueryBackend(Backend):
                 or self.correlation_search_multi_rule_query_expression is None
                 or self.correlation_search_multi_rule_query_expression_joiner is None
             ):
-                raise NotImplementedError(
+                raise SigmaFeatureNotSupportedByBackendError(
                     "Multi-rule correlation search expressions are not supported by the backend."
                 )
             return self.correlation_search_multi_rule_expression.format(
@@ -2643,7 +2691,7 @@ class TextQueryBackend(Backend):
             self.correlation_search_field_normalization_expression is None
             or self.correlation_search_field_normalization_expression_joiner is None
         ):
-            raise NotImplementedError(
+            raise SigmaFeatureNotSupportedByBackendError(
                 "Correlation field normalization is not supported by backend."
             )
         else:
@@ -2670,7 +2718,7 @@ class TextQueryBackend(Backend):
                 or self.typing_rule_query_expression is None
                 or self.typing_rule_query_expression_joiner is None
             ):
-                raise NotImplementedError(
+                raise SigmaFeatureNotSupportedByBackendError(
                     "Typing rule query expressions are not supported by the backend."
                 )
             return self.typing_expression.format(
@@ -2707,7 +2755,7 @@ class TextQueryBackend(Backend):
     ) -> str:
         templates: dict[str, str] = getattr(self, f"{correlation_type}_aggregation_expression")
         if templates is None:
-            raise NotImplementedError(
+            raise SigmaFeatureNotSupportedByBackendError(
                 f"Correlation type '{correlation_type}' is not supported by backend."
             )
 
@@ -2803,7 +2851,9 @@ class TextQueryBackend(Backend):
                 or self.groupby_field_expression is None
                 or self.groupby_field_expression_joiner is None
             ):
-                raise NotImplementedError("Group by expressions are not supported by the backend.")
+                raise SigmaFeatureNotSupportedByBackendError(
+                    "Group by expressions are not supported by the backend."
+                )
             return self.groupby_expression[method].format(
                 fields=self.groupby_field_expression_joiner[method].join(
                     (
@@ -2850,7 +2900,7 @@ class TextQueryBackend(Backend):
     ) -> str:
         templates: dict[str, str] = getattr(self, f"{correlation_type}_condition_expression")
         if templates is None or self.correlation_condition_mapping is None:
-            raise NotImplementedError(
+            raise SigmaFeatureNotSupportedByBackendError(
                 f"Correlation type '{correlation_type}' is not supported by backend."
             )
         template = templates[method]
@@ -2935,7 +2985,7 @@ class TextQueryBackend(Backend):
                 ]
             ).strip()
         except TypeError:
-            raise NotImplementedError(
+            raise SigmaFeatureNotSupportedByBackendError(
                 "Extended correlation condition AND operator conversion is not supported."
             )
 
@@ -2961,7 +3011,7 @@ class TextQueryBackend(Backend):
                 ]
             ).strip()
         except TypeError:
-            raise NotImplementedError(
+            raise SigmaFeatureNotSupportedByBackendError(
                 "Extended correlation condition OR operator conversion is not supported."
             )
 
@@ -2982,7 +3032,7 @@ class TextQueryBackend(Backend):
 
             return self.not_token + self.token_separator + expr
         except TypeError:
-            raise NotImplementedError(
+            raise SigmaFeatureNotSupportedByBackendError(
                 "Extended correlation condition NOT operator conversion is not supported."
             )
 
@@ -2994,7 +3044,7 @@ class TextQueryBackend(Backend):
             self.extended_correlation_condition_rule_reference_expression is None
             or method not in self.extended_correlation_condition_rule_reference_expression
         ):
-            raise NotImplementedError(
+            raise SigmaFeatureNotSupportedByBackendError(
                 "Extended correlation condition rule reference conversion is not supported by backend."
             )
 
@@ -3032,7 +3082,9 @@ class TextQueryBackend(Backend):
 
         if state.has_deferred():
             if self.deferred_start is None or self.deferred_separator is None:
-                raise NotImplementedError("Deferred query parts are not supported by the backend.")
+                raise SigmaFeatureNotSupportedByBackendError(
+                    "Deferred query parts are not supported by the backend."
+                )
             if isinstance(query, DeferredQueryExpression):
                 query = self.deferred_only_query
             query = (

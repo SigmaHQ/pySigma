@@ -21,6 +21,8 @@ from sigma.processing.transformations import (
 from sigma.exceptions import (
     SigmaBackendError,
     SigmaConditionError,
+    SigmaError,
+    SigmaFeatureNotSupportedByBackendError,
     SigmaPlaceholderError,
     SigmaRuleLocation,
     SigmaTypeError,
@@ -1914,6 +1916,83 @@ def test_convert_collect_error(test_backend):
     res = test_backend.convert(collection)
     error = test_backend.errors[0]
     assert res == [] and error[0] == rule and isinstance(error[1], SigmaValueError)
+
+
+unsupported_feature_rules = """
+title: Unsupported
+status: test
+logsource:
+    category: test_category
+    product: test_product
+detection:
+    sel:
+        fieldA: null
+    condition: sel
+---
+title: Supported
+status: test
+logsource:
+    category: test_category
+    product: test_product
+detection:
+    sel:
+        fieldA: value
+    condition: sel
+"""
+
+
+def test_feature_not_supported_error_is_not_implemented_error():
+    assert issubclass(SigmaFeatureNotSupportedByBackendError, SigmaError)
+    assert issubclass(SigmaFeatureNotSupportedByBackendError, NotImplementedError)
+
+
+def test_convert_unsupported_feature_collect_errors(test_backend, monkeypatch):
+    monkeypatch.setattr(test_backend, "field_null_expression", None)
+    test_backend.collect_errors = True
+    collection = SigmaCollection.from_yaml(unsupported_feature_rules)
+    unsupported_rule = collection.rules[0]
+    unsupported_rule.source = SigmaRuleLocation("unsupported.yml")
+
+    assert test_backend.convert(collection) == ['mappedA="value"']
+    assert len(test_backend.errors) == 1
+    rule, error = test_backend.errors[0]
+    assert rule == unsupported_rule
+    assert isinstance(error, SigmaFeatureNotSupportedByBackendError)
+    assert error.source == SigmaRuleLocation("unsupported.yml")
+
+
+def test_convert_unsupported_feature_raises_with_location(test_backend, monkeypatch):
+    monkeypatch.setattr(test_backend, "field_null_expression", None)
+    collection = SigmaCollection.from_yaml(unsupported_feature_rules)
+    collection.rules[0].source = SigmaRuleLocation("unsupported.yml")
+
+    with pytest.raises(
+        SigmaFeatureNotSupportedByBackendError, match="Field null expressions are not supported"
+    ) as error:
+        test_backend.convert(collection)
+    assert error.value.source == SigmaRuleLocation("unsupported.yml")
+    assert str(error.value).endswith("unsupported.yml")
+
+
+def test_convert_unsupported_feature_raises_not_implemented_error(test_backend, monkeypatch):
+    monkeypatch.setattr(test_backend, "field_null_expression", None)
+    with pytest.raises(NotImplementedError, match="Field null expressions are not supported"):
+        test_backend.convert(SigmaCollection.from_yaml(unsupported_feature_rules))
+
+
+def test_convert_error_keeps_own_location(test_backend, monkeypatch):
+    error_location = SigmaRuleLocation("error.yml")
+
+    def raise_error(cond, state):
+        raise SigmaFeatureNotSupportedByBackendError("Unsupported", source=error_location)
+
+    monkeypatch.setattr(test_backend, "convert_condition_field_eq_val_null", raise_error)
+    collection = SigmaCollection.from_yaml(unsupported_feature_rules)
+    collection.rules[0].source = SigmaRuleLocation("unsupported.yml")
+
+    with pytest.raises(SigmaFeatureNotSupportedByBackendError) as error:
+        test_backend.convert(collection)
+    assert error.value.source == error_location
 
 
 def test_convert_errors_class_variable_issue(test_backend):

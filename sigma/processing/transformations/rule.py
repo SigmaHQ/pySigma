@@ -29,6 +29,9 @@ class ChangeLogsourceTransformation(PreprocessingTransformation):
                     category=self.category or current_logsource.category or None,
                     product=self.product or current_logsource.product or None,
                     service=self.service or current_logsource.service or None,
+                    definition=current_logsource.definition or None,
+                    source=current_logsource.source or None,
+                    custom_attributes=current_logsource.custom_attributes or None
                 )
             else:
                 logsource = SigmaLogSource(self.category, self.product, self.service)

@@ -1,7 +1,12 @@
 import pytest
 from sigma.backends.test import TextQueryTestBackend
 from sigma.collection import SigmaCollection
-from sigma.exceptions import SigmaBackendError, SigmaConversionError
+from sigma.exceptions import (
+    SigmaBackendError,
+    SigmaConversionError,
+    SigmaFeatureNotSupportedByBackendError,
+    SigmaRuleLocation,
+)
 from sigma.policy import SigmaPolicy
 from sigma.processing.pipeline import ProcessingPipeline, QueryPostprocessingItem
 from sigma.processing.postprocessing import EmbedQueryTransformation
@@ -508,6 +513,43 @@ def test_correlation_not_supported(monkeypatch, test_backend, event_count_correl
     monkeypatch.setattr(test_backend, "correlation_methods", None)
     with pytest.raises(NotImplementedError, match="Backend does not support correlation"):
         test_backend.convert(event_count_correlation_rule)
+
+
+def test_correlation_not_supported_collect_errors(
+    monkeypatch, test_backend, event_count_correlation_rule
+):
+    monkeypatch.setattr(test_backend, "correlation_methods", None)
+    test_backend.collect_errors = True
+    correlation_rule = event_count_correlation_rule.rules[1]
+    correlation_rule.source = SigmaRuleLocation("correlation.yml")
+
+    assert test_backend.convert(event_count_correlation_rule) == []
+    assert len(test_backend.errors) == 1
+    rule, error = test_backend.errors[0]
+    assert rule == correlation_rule
+    assert isinstance(error, SigmaFeatureNotSupportedByBackendError)
+    assert error.source == SigmaRuleLocation("correlation.yml")
+
+
+def test_correlation_not_supported_raises_with_location(
+    monkeypatch, test_backend, event_count_correlation_rule
+):
+    monkeypatch.setattr(test_backend, "correlation_methods", None)
+    event_count_correlation_rule.rules[1].source = SigmaRuleLocation("correlation.yml")
+    with pytest.raises(
+        SigmaFeatureNotSupportedByBackendError, match="Backend does not support correlation rules"
+    ) as error:
+        test_backend.convert(event_count_correlation_rule)
+    assert error.value.source == SigmaRuleLocation("correlation.yml")
+
+
+def test_correlation_method_not_supported_collect_errors(
+    test_backend, event_count_correlation_rule
+):
+    test_backend.collect_errors = True
+    assert test_backend.convert(event_count_correlation_rule, correlation_method="invalid") == []
+    assert len(test_backend.errors) == 1
+    assert isinstance(test_backend.errors[0][1], SigmaConversionError)
 
 
 def test_correlation_method_not_supported(test_backend, event_count_correlation_rule):

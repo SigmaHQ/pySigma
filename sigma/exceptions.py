@@ -109,8 +109,16 @@ class SigmaDetectionError(SigmaError):
     pass
 
 
-class SigmaFeatureNotSupportedByBackendError(SigmaError):
-    """Sigma feature is not supported by the backend."""
+class SigmaFeatureNotSupportedByBackendError(SigmaError, NotImplementedError):
+    """
+    Sigma feature is not supported by the backend.
+
+    Backends raise this error if a rule uses a feature that can't be expressed in the target
+    query language. As a :class:`SigmaError` it is collected instead of aborting the conversion
+    if the backend was instantiated with ``collect_errors=True``. It is also a subclass of
+    :class:`NotImplementedError`, which was raised for this purpose by earlier versions, so
+    existing code catching :class:`NotImplementedError` continues to work.
+    """
 
     pass
 

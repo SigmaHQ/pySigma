@@ -3,7 +3,7 @@ from typing import (
     Optional,
     Union,
 )
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from sigma.correlations import SigmaCorrelationRule
 from sigma.processing.transformations.base import (
     PreprocessingTransformation,
@@ -23,16 +23,13 @@ class ChangeLogsourceTransformation(PreprocessingTransformation):
     def apply(self, rule: SigmaRule | SigmaCorrelationRule) -> None:
         super().apply(rule)
         if isinstance(rule, SigmaRule):
-            current_logsource = rule.logsource
             if self.preserve_logsource is True:
-                logsource = SigmaLogSource(
-                    category=self.category or current_logsource.category or None,
-                    product=self.product or current_logsource.product or None,
-                    service=self.service or current_logsource.service or None,
-                    definition=current_logsource.definition or None,
-                    source=current_logsource.source or None,
-                    custom_attributes=current_logsource.custom_attributes or None
-                )
+                logsource_updated={}
+                for field in ("product", "category", "service"):
+                    value = getattr(self, field)
+                    if value is not None:
+                        logsource_updated[field] = value
+                logsource = replace(rule.logsource, **logsource_updated)
             else:
                 logsource = SigmaLogSource(self.category, self.product, self.service)
             rule.logsource = logsource

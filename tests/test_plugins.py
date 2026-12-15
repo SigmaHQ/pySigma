@@ -16,7 +16,7 @@ from sigma.plugins import (
 from sigma.backends.test import TextQueryTestBackend, MandatoryPipelineTestBackend
 from sigma.pipelines.test import dummy_test_pipeline
 import importlib.metadata
-from packaging.specifiers import Specifier
+from packaging.specifiers import Specifier, SpecifierSet
 import pytest
 
 from sigma.processing.pipeline import ProcessingItem, ProcessingPipeline
@@ -159,6 +159,139 @@ def test_sigma_plugin_has_capability(sigma_plugin):
     assert sigma_plugin.has_capability(SigmaPluginCapability.EVENT_COUNT_CORRELATION_CONVERSION)
     assert sigma_plugin.has_capability(SigmaPluginCapability.VALUE_COUNT_CORRELATION_CONVERSION)
     assert not sigma_plugin.has_capability(SigmaPluginCapability.TEMPORAL_CORRELATION_CONVERSION)
+
+
+def test_sigma_plugin_from_dict_ignores_unknown_attributes(sigma_plugin, sigma_plugin_dict):
+    sigma_plugin_dict["future-attribute"] = "value"
+    assert SigmaPlugin.from_dict(sigma_plugin_dict) == sigma_plugin
+
+
+@pytest.mark.parametrize(
+    "package,name,extras,pypi",
+    [
+        ("pySigma-backend-splunk", "pySigma-backend-splunk", set(), True),
+        ("pySigma-backend-splunk[engine]", "pySigma-backend-splunk", {"engine"}, True),
+        ("pySigma-backend-splunk[cli,engine]", "pySigma-backend-splunk", {"cli", "engine"}, True),
+        (
+            "pySigma-backend-splunk @ git+https://github.com/SigmaHQ/pySigma-backend-splunk.git",
+            "pySigma-backend-splunk",
+            set(),
+            False,
+        ),
+        (
+            "git+https://github.com/SigmaHQ/pySigma-backend-splunk.git",
+            "git+https://github.com/SigmaHQ/pySigma-backend-splunk.git",
+            set(),
+            False,
+        ),
+    ],
+    ids=["plain", "extra", "extras", "named-url", "url"],
+)
+def test_sigma_plugin_package_parsing(sigma_plugin, package, name, extras, pypi):
+    sigma_plugin.package = package
+    assert sigma_plugin.package_name == name
+    assert sigma_plugin.package_extras == extras
+    assert sigma_plugin.is_pypi_package() == pypi
+
+
+@pytest.fixture
+def pip_commands(monkeypatch):
+    """Records pip invocations instead of running them."""
+    commands = []
+
+    def check_call(cmd: list[str], *args: Any, **kwargs: Any) -> int:
+        commands.append(cmd)
+        return 0
+
+    monkeypatch.setattr(subprocess, "check_call", check_call)
+    return commands
+
+
+def test_sigma_plugin_install_with_extras(sigma_plugin, monkeypatch, pip_commands):
+    sigma_plugin.package = "pySigma-backend-splunk[engine,cli]"
+    monkeypatch.setattr(sigma_plugin, "find_compatible_version", lambda: "1.2.3")
+    sigma_plugin.install()
+    assert pip_commands[0][-1] == "pySigma-backend-splunk[cli,engine]==1.2.3"
+
+
+def test_sigma_plugin_install_with_extras_latest(sigma_plugin, pip_commands):
+    sigma_plugin.package = "pySigma-backend-splunk[engine]"
+    sigma_plugin.install(compatible=False)
+    assert pip_commands[0][-1] == "pySigma-backend-splunk[engine]"
+
+
+def test_sigma_plugin_install_without_compatible_version(sigma_plugin, monkeypatch, pip_commands):
+    sigma_plugin.package = "pySigma-backend-splunk[engine]"
+    monkeypatch.setattr(sigma_plugin, "find_compatible_version", lambda: None)
+    sigma_plugin.install()
+    assert pip_commands[0][-1] == "pySigma-backend-splunk[engine]"
+
+
+def test_sigma_plugin_upgrade_with_extras(sigma_plugin, pip_commands):
+    sigma_plugin.package = "pySigma-backend-splunk[engine]"
+    sigma_plugin.upgrade()
+    assert pip_commands[0][-1] == "pySigma-backend-splunk[engine]"
+
+
+@pytest.mark.parametrize(
+    "method",
+    [lambda plugin: plugin.is_installed(), lambda plugin: plugin.uninstall()],
+    ids=["is_installed", "uninstall"],
+)
+def test_sigma_plugin_pip_without_extras(sigma_plugin, pip_commands, method):
+    sigma_plugin.package = "pySigma-backend-splunk[engine]"
+    method(sigma_plugin)
+    assert pip_commands[0][-1] == "pySigma-backend-splunk"
+
+
+def test_sigma_plugin_pypi_lookup_without_extras(sigma_plugin, monkeypatch):
+    requested = []
+
+    def get_pypi_json(package: str, version: str | None = None) -> Any:
+        requested.append((package, version))
+        return {
+            "info": {"requires_dist": ["pysigma>=0.1.0"]},
+            "releases": {"1.0.0": [{}], "2.0.0": [{}]},
+        }
+
+    monkeypatch.setattr(SigmaPlugin, "_get_pypi_json", staticmethod(get_pypi_json))
+    sigma_plugin.package = "pySigma-backend-splunk[engine]"
+    assert sigma_plugin.find_compatible_version() == "2.0.0"
+    assert sigma_plugin.pysigma_version_from_pypi() == SpecifierSet(">=0.1.0")
+    assert sigma_plugin.is_compatible()
+    assert {package for package, _ in requested} == {"pySigma-backend-splunk"}
+
+
+@pytest.fixture
+def git_sigma_plugin(sigma_plugin, monkeypatch):
+    """Plugin installed from a Git repository. PyPI must not be queried for it."""
+
+    def get_pypi_json(package: str, version: str | None = None) -> Any:
+        raise AssertionError("PyPI must not be queried for plugins not installed from PyPI")
+
+    monkeypatch.setattr(SigmaPlugin, "_get_pypi_json", staticmethod(get_pypi_json))
+    sigma_plugin.package = "git+https://github.com/SigmaHQ/pySigma-backend-splunk.git"
+    return sigma_plugin
+
+
+def test_sigma_plugin_git_package_no_pypi_lookup(git_sigma_plugin):
+    assert git_sigma_plugin.find_compatible_version() is None
+    assert git_sigma_plugin.pysigma_version_from_pypi() is None
+
+
+def test_sigma_plugin_git_package_compatible(git_sigma_plugin):
+    git_sigma_plugin.pysigma_version = Specifier(">=0.1.0")
+    assert git_sigma_plugin.is_compatible() is True
+
+
+def test_sigma_plugin_git_package_incompatible(git_sigma_plugin):
+    git_sigma_plugin.pysigma_version = Specifier("<=0.1.0")
+    assert git_sigma_plugin.is_compatible() is False
+
+
+def test_sigma_plugin_git_package_install(git_sigma_plugin, pip_commands):
+    git_sigma_plugin.install()
+    assert pip_commands[0][-1] == "git+https://github.com/SigmaHQ/pySigma-backend-splunk.git"
 
 
 def check_module(name: str) -> bool:

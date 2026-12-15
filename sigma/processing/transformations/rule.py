@@ -20,7 +20,7 @@ class ChangeLogsourceTransformation(PreprocessingTransformation):
     service: str | None = field(default=None)
     preserve_logsource: bool = field(default=False)
 
-    def apply(self, rule: SigmaRule) -> None:
+    def apply(self, rule: SigmaRule | SigmaCorrelationRule) -> None:
         super().apply(rule)
         if isinstance(rule, SigmaRule):
             if self.preserve_logsource is True:

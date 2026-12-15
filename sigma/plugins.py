@@ -1,5 +1,5 @@
 import builtins
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from enum import Enum, auto
 import importlib
 import importlib.metadata
@@ -307,7 +307,12 @@ class SigmaPlugin:
     def from_dict(cls, d: dict[str, Any]) -> "SigmaPlugin":
         """Construct a SigmaPlugin object from a dict that results in parsing a plugin description
         from the JSON format linked above."""
-        kwargs = {k.replace("-", "_"): v for k, v in d.items()}
+        field_names = {f.name for f in fields(cls)}
+        # Unknown attributes are ignored, so that future additions to the directory format don't
+        # break the parsing of the whole directory.
+        kwargs = {
+            k.replace("-", "_"): v for k, v in d.items() if k.replace("-", "_") in field_names
+        }
         kwargs["uuid"] = UUID(kwargs["uuid"])
         kwargs["pysigma_version"] = Specifier(kwargs["pysigma_version"])
         kwargs["type"] = SigmaPluginType[kwargs["type"].upper()]
@@ -318,12 +323,49 @@ class SigmaPlugin:
 
         return cls(**kwargs)
 
+    @property
+    def requirement(self) -> Requirement | None:
+        """The package specifier of the plugin parsed as PEP 508 requirement, e.g.
+        ``pySigma-backend-example[extra]`` or ``pySigma-backend-example @ git+https://...``.
+        None if the package specifier is not a valid requirement, e.g. a plain
+        ``git+https://`` URL."""
+        try:
+            return Requirement(self.package)
+        except InvalidRequirement:
+            return None
+
+    @property
+    def package_name(self) -> str:
+        """Name of the Python distribution of the plugin without extras. If the package
+        specifier can't be parsed as requirement (e.g. plain URLs), it is returned unchanged."""
+        requirement = self.requirement
+        if requirement is None:
+            return self.package
+        return requirement.name
+
+    @property
+    def package_extras(self) -> set[str]:
+        """Extras of the package specifier that are installed with the plugin, e.g. ``engine``
+        for ``pySigma-backend-example[engine]``."""
+        requirement = self.requirement
+        if requirement is None:
+            return set()
+        return set(requirement.extras)
+
+    def is_pypi_package(self) -> bool:
+        """Returns True if the plugin package is installed from PyPI and False if it is
+        installed from a URL, e.g. a Git repository."""
+        requirement = self.requirement
+        return requirement is not None and requirement.url is None
+
     def is_compatible(self, directory_version: bool = False) -> bool | None:
         """Checks if the plugin is compatible with the current pySigma version.
 
         By default, this method checks PyPI to find if any compatible plugin version exists
         for the current pySigma version. If directory_version is True, it falls back to
-        checking the pySigma version specifier from the plugin directory.
+        checking the pySigma version specifier from the plugin directory. This fallback is
+        always used for plugins that are not installed from PyPI (e.g. from Git repositories),
+        because their compatibility can't be determined from PyPI.
 
         Args:
             directory_version: If True, uses the pySigma version specifier from the plugin
@@ -335,7 +377,7 @@ class SigmaPlugin:
             True if compatible, False if incompatible, None if current version can't be
             determined (e.g. if pySigma was not installed as package).
         """
-        if directory_version:
+        if directory_version or not self.is_pypi_package():
             # Old behavior: check against directory's pysigma_version specifier
             try:
                 pysigma_version = Version(importlib.metadata.version("pysigma"))
@@ -356,7 +398,9 @@ class SigmaPlugin:
         # pip is started with -P (here and below) so that modules in the current working
         # directory, such as a pip.py, are not imported instead of the installed pip.
         try:
-            subprocess.check_call([sys.executable, "-P", "-m", "pip", "-qqq", "show", self.package])
+            subprocess.check_call(
+                [sys.executable, "-P", "-m", "pip", "-qqq", "show", self.package_name]
+            )
             return True
         except Exception:
             return False
@@ -366,7 +410,7 @@ class SigmaPlugin:
         return capability in self.capabilities
 
     def install(self, compatible: bool = True) -> None:
-        """Install plugin with pip.
+        """Install plugin with pip. Extras contained in the package specifier are installed too.
 
         Args:
             compatible: If True (default), installs the latest version compatible with
@@ -376,7 +420,9 @@ class SigmaPlugin:
         if compatible:
             compatible_version = self.find_compatible_version()
             if compatible_version:
-                package_spec = f"{self.package}=={compatible_version}"
+                extras = self.package_extras
+                extras_spec = f"[{','.join(sorted(extras))}]" if extras else ""
+                package_spec = f"{self.package_name}{extras_spec}=={compatible_version}"
 
         if sys.prefix == sys.base_prefix:  # not in a virtual environment
             subprocess.check_call(
@@ -441,7 +487,7 @@ class SigmaPlugin:
     def uninstall(self) -> None:
         """Uninstall plugin with pip."""
         subprocess.check_call(
-            [sys.executable, "-P", "-m", "pip", "-q", "uninstall", "-y", self.package]
+            [sys.executable, "-P", "-m", "pip", "-q", "uninstall", "-y", self.package_name]
         )
 
     @staticmethod
@@ -501,10 +547,12 @@ class SigmaPlugin:
 
         Returns:
             SpecifierSet for the pySigma dependency, or None if not found or package
-            doesn't exist on PyPI.
+            doesn't exist on PyPI or isn't installed from PyPI.
         """
+        if not self.is_pypi_package():
+            return None
         try:
-            data = self._get_pypi_json(self.package, plugin_version)
+            data = self._get_pypi_json(self.package_name, plugin_version)
             requires_dist = data.get("info", {}).get("requires_dist")
             return self._extract_pysigma_specifier(requires_dist)
         except requests.HTTPError:
@@ -518,15 +566,19 @@ class SigmaPlugin:
 
         Returns:
             The version string of a compatible plugin version, or None if no compatible
-            version is found or if the current pySigma version cannot be determined.
+            version is found, if the plugin isn't installed from PyPI or if the current pySigma
+            version cannot be determined.
         """
         try:
             pysigma_version = Version(importlib.metadata.version("pysigma"))
         except importlib.metadata.PackageNotFoundError:
             return None
 
+        if not self.is_pypi_package():
+            return None
+
         try:
-            data = self._get_pypi_json(self.package)
+            data = self._get_pypi_json(self.package_name)
         except requests.HTTPError:
             return None
 
@@ -550,7 +602,7 @@ class SigmaPlugin:
 
         for version in sorted_versions:
             try:
-                version_data = self._get_pypi_json(self.package, version)
+                version_data = self._get_pypi_json(self.package_name, version)
                 requires_dist = version_data.get("info", {}).get("requires_dist")
                 specifier = self._extract_pysigma_specifier(requires_dist)
                 if specifier is None or pysigma_version in specifier:

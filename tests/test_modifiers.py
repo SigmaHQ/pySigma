@@ -659,6 +659,26 @@ def test_cased(dummy_detection_item):
     ) == SigmaCasedString("FooBar")
 
 
+@pytest.mark.parametrize(
+    "modifiers",
+    [
+        "cased|windash|contains",
+        "cased|base64offset|contains",
+        "cased|base64|contains",
+        "cased|contains|windash",
+        "cased|wide|contains",
+    ],
+)
+def test_cased_preserved_by_modifiers(modifiers):
+    item = SigmaDetectionItem.from_mapping(f"CommandLine|{modifiers}", "-abc")
+    values = [
+        v.values if isinstance(v, SigmaExpansion) else [v] for v in item.value  # type: ignore
+    ]
+    flat_values = [v for group in values for v in group]
+    assert flat_values
+    assert all(type(v) is SigmaCasedString for v in flat_values)
+
+
 def test_all(dummy_detection_item):
     values = [
         SigmaString("*foobar*"),

@@ -145,10 +145,36 @@ class SigmaModifier(ABC, Generic[T, R]):
                     source=self.source,
                 )
             r = self.modify(val)
+            if isinstance(val, SigmaCasedString):
+                r = cast(R, self._preserve_cased_string(r))
             if isinstance(r, list):
                 return [cast(T, item) for item in r]
             else:
                 return [cast(T, r)]
+
+    @staticmethod
+    def _preserve_cased_string(r: Any) -> Any:
+        """
+        Restore SigmaCasedString for values that a modifier rebuilt into plain SigmaStrings.
+
+        Modifiers such as windash, base64 and base64offset construct new SigmaString instances
+        from their input. When the input already requested case-sensitive matching with the
+        ``cased`` modifier, the rebuilt values must remain case-sensitive.
+        """
+        if type(r) is SigmaString:
+            return SigmaCasedString.from_sigma_string(r)
+        if isinstance(r, SigmaExpansion):
+            return SigmaExpansion(
+                [
+                    SigmaCasedString.from_sigma_string(v) if type(v) is SigmaString else v
+                    for v in r.values
+                ]
+            )
+        if isinstance(r, list):
+            return [
+                SigmaCasedString.from_sigma_string(v) if type(v) is SigmaString else v for v in r
+            ]
+        return r
 
 
 class SigmaValueModifier(SigmaModifier[T, R]):

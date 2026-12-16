@@ -165,7 +165,7 @@ class SigmaCorrelationCondition:
             cond_percentile = int(d["percentile"])
         except KeyError:
             cond_percentile = None
-        except ValueError:
+        except (TypeError, ValueError, OverflowError):
             raise sigma_exceptions.SigmaCorrelationConditionError(
                 f"'{ d['percentile'] }' is no valid Sigma correlation condition percentile",
                 source=source,
@@ -546,6 +546,10 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
             }
             and isinstance(self.condition, SigmaCorrelationCondition)
             and self.condition.fieldref is None
+            and not any(
+                isinstance(error, sigma_exceptions.SigmaCorrelationConditionError)
+                for error in self.errors
+            )
         ):
             # Format type name for error message (special case for VALUE_COUNT to match existing tests)
             if self.type == SigmaCorrelationType.VALUE_COUNT:

@@ -111,6 +111,16 @@ def test_resolve_file_backend_unrestricted(tmp_path, allowed_backends):
     assert pipeline.name == "unrestricted"
 
 
+def test_resolve_file_non_ascii_name(tmp_path):
+    pipeline_file = tmp_path / "pipeline.yml"
+    pipeline_file.write_text(
+        "name: Configuração\ntransformations: []\n",
+        encoding="utf-8",
+    )
+    pipeline = ProcessingPipelineResolver().resolve_pipeline(str(pipeline_file))
+    assert pipeline.name == "Configuração"
+
+
 def test_resolve_directory(processing_pipeline_resolver):
     assert processing_pipeline_resolver.resolve(["tests/files/pipelines"]) == ProcessingPipeline(
         items=[

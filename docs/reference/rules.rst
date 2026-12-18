@@ -25,6 +25,10 @@ SigmaRule
 SigmaRuleBase
 -------------
 
+``to_dict()`` preserves the ``license``, non-default ``taxonomy``, and ``related`` entries of
+rules, correlation rules, and filters. Related rules are listed in their original order with
+each ``id`` and ``type`` as a string. The default taxonomy (``sigma``) is omitted.
+
 .. autoclass:: sigma.rule.base.SigmaRuleBase
    :members:
    :undoc-members:

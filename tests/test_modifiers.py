@@ -6,6 +6,7 @@ from base64 import b64encode
 from typing import Union, Sequence, List
 from sigma.modifiers import (
     SigmaCaseSensitiveModifier,
+    SigmaValueModifier,
     SigmaExistsModifier,
     SigmaFieldReferenceModifier,
     SigmaModifier,
@@ -677,6 +678,18 @@ def test_cased_preserved_by_modifiers(modifiers):
     flat_values = [v for group in values for v in group]
     assert flat_values
     assert all(type(v) is SigmaCasedString for v in flat_values)
+
+
+def test_cased_preserved_for_custom_modifier_list_results(dummy_detection_item):
+    class ListExpansionModifier(SigmaValueModifier):
+        def modify(self, val: SigmaString) -> list:
+            return [SigmaString("Blue"), SigmaExpansion([SigmaString("Blue")])]
+
+    out = ListExpansionModifier(dummy_detection_item, []).apply(SigmaCasedString("Blue"))
+    assert len(out) == 2
+    assert type(out[0]) is SigmaCasedString
+    assert isinstance(out[1], SigmaExpansion)
+    assert all(type(v) is SigmaCasedString for v in out[1].values)
 
 
 def test_all(dummy_detection_item):

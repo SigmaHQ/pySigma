@@ -164,16 +164,9 @@ class SigmaModifier(ABC, Generic[T, R]):
         if type(r) is SigmaString:
             return SigmaCasedString.from_sigma_string(r)
         if isinstance(r, SigmaExpansion):
-            return SigmaExpansion(
-                [
-                    SigmaCasedString.from_sigma_string(v) if type(v) is SigmaString else v
-                    for v in r.values
-                ]
-            )
+            return SigmaExpansion([SigmaModifier._preserve_cased_string(v) for v in r.values])
         if isinstance(r, list):
-            return [
-                SigmaCasedString.from_sigma_string(v) if type(v) is SigmaString else v for v in r
-            ]
+            return [SigmaModifier._preserve_cased_string(v) for v in r]
         return r
 
 

@@ -3213,3 +3213,52 @@ detection:
         pipeline = ProcessingPipeline(items=[ProcessingItem(WildcardPlaceholderTransformation())])
         matcher = SigmaMatcher(SigmaCollection.from_yaml(self.RULE), pipeline=pipeline)
         assert len(matcher.match(self._event({"User": "anyone"}))) == 1
+
+
+class TestRegexEngineLimits:
+    """Patterns the regex engine rejects raise a SigmaRegularExpressionError with the rule."""
+
+    @staticmethod
+    def _rule(detection: str) -> str:
+        return (
+            "title: Test\nname: test\nlogsource:\n    category: test\n"
+            f"detection:\n{detection}    condition: sel\n"
+        )
+
+    def test_long_wildcard_string(self):
+        from sigma.exceptions import SigmaRegularExpressionError
+
+        collection = SigmaCollection.from_yaml(
+            self._rule(f"    sel:\n        CommandLine: '{'a?' * 2500}'\n")
+        )
+        with pytest.raises(SigmaRegularExpressionError) as excinfo:
+            SigmaMatcher(collection)
+        assert str(excinfo.value) == (
+            f"Regular expression '^{'a.' * 2500}$' is invalid: pattern is 5007 characters long, "
+            "longer than the limit of 4096 characters (max_pattern_length)"
+        )
+
+    @pytest.mark.parametrize(
+        "detection,pattern,length",
+        [
+            ("    sel:\n        CommandLine: 'a?a?a?a?'\n", "^a.a.a.a.$", 15),
+            ("    sel:\n        - 'a?a?a?a?'\n", "a.a.a.a.", 13),
+            ("    sel:\n        CommandLine|re: 'a{1,5}b{1,5}'\n", "a{1,5}b{1,5}", 12),
+            ("    sel:\n        '|re': 'a{1,5}b{1,5}'\n", "a{1,5}b{1,5}", 12),
+        ],
+        ids=["field_wildcard", "keyword_wildcard", "field_re", "keyword_re"],
+    )
+    def test_pattern_over_matcher_policy_limit(self, detection, pattern, length):
+        from sigma.exceptions import SigmaRegularExpressionError
+        from sigma.policy import SigmaPolicy
+        from sigma.policy.regex_engine import RE2RegexEngine
+
+        collection = SigmaCollection.from_yaml(self._rule(detection))  # default limits
+        policy = SigmaPolicy(regex_engine=RE2RegexEngine(max_pattern_length=10))
+        with pytest.raises(SigmaRegularExpressionError) as excinfo:
+            SigmaMatcher(collection, policy=policy)
+        assert str(excinfo.value) == (
+            f"Regular expression '{pattern}' is invalid: pattern is {length} characters long, "
+            "longer than the limit of 10 characters (max_pattern_length)"
+        )
+        assert isinstance(excinfo.value.__cause__, policy.regex_engine.error)

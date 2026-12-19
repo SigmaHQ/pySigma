@@ -253,10 +253,15 @@ class ConditionSelector(ConditionItem):
 
         policy = detections.policy
         engine = (policy or default_policy).regex_engine
-        if self.pattern == "them":
-            r = engine.compile(".*")
-        else:
-            r = engine.compile(self.pattern.replace("*", ".*"))
+        try:
+            if self.pattern == "them":
+                r = engine.compile(".*")
+            else:
+                r = engine.compile(self.pattern.replace("*", ".*"))
+        except engine.error as error:
+            raise SigmaConditionError(
+                f"Selector pattern '{self.pattern}' is invalid: {error}", source=self.source
+            ) from error
 
         # When a filter is applied to a rule its detection identifiers are renamed to
         # start with a `_filt_<random>_` prefix, and its condition patterns receive the

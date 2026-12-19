@@ -828,3 +828,15 @@ def test_condition_tree_size_many_conditions():
         f"    condition:\n{conditions}"
     )
     assert all(condition.parsed is not None for condition in rule.detection.parsed_condition)
+
+
+def test_selector_pattern_over_regex_engine_limit(sigma_simple_detections):
+    """A selector whose pattern the regex engine rejects raises a SigmaConditionError."""
+    pattern = "s*" * 2100  # 6,300 characters after each * became .*
+    with pytest.raises(SigmaConditionError) as excinfo:
+        SigmaCondition(f"1 of {pattern}", sigma_simple_detections).parsed
+    assert str(excinfo.value) == (
+        f"Selector pattern '{pattern}' is invalid: pattern is 6300 characters long, longer than "
+        "the limit of 4096 characters (max_pattern_length)"
+    )
+    assert excinfo.value.__cause__ is not None

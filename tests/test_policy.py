@@ -778,6 +778,12 @@ def test_merged_pipeline_enforces_smaller_max_output_size(smaller_first: bool) -
 # Limits of the RE2 regex engine on pattern length and compile memory.
 
 _LOAD_REGEX_RULE = """
+import resource
+
+limit = 512 * 1024 * 1024
+resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
 import sys
 from sigma.exceptions import SigmaRegularExpressionError
 from sigma.rule import SigmaRule
@@ -798,14 +804,6 @@ else:
 """
 
 
-def _limit_child_resources() -> None:
-    import resource
-
-    limit = 512 * 1024 * 1024
-    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-
-
 def _load_regex_rule_in_child(unit: str, count: int) -> str:
     """
     Load a rule whose |re value is *unit* repeated *count* times in a child process limited to
@@ -820,7 +818,6 @@ def _load_regex_rule_in_child(unit: str, count: int) -> str:
         capture_output=True,
         text=True,
         timeout=20,
-        preexec_fn=_limit_child_resources,
     )
     assert result.returncode == 0, result.stderr
     return result.stdout
@@ -896,13 +893,52 @@ def test_re2_engine_higher_limits_compile_larger_pattern() -> None:
     assert engine.compile("a{1,1000}" * 2 + "b" * 4900).search("a" * 1500 + "b" * 4900)
 
 
-@pytest.mark.parametrize("name", ["max_mem", "max_pattern_length"])
+@pytest.mark.parametrize(
+    "name,minimum",
+    [("max_mem", 4096), ("max_pattern_length", 1)],
+)
 @pytest.mark.parametrize("value", [0, -1, 2**63, True, 1.5, "1", None])
-def test_re2_engine_rejects_invalid_limit(name: str, value: object) -> None:
+def test_re2_engine_rejects_invalid_limit(name: str, minimum: int, value: object) -> None:
     with pytest.raises(SigmaPolicyError) as excinfo:
         RE2RegexEngine(**{name: value})  # type: ignore[arg-type]
     assert str(excinfo.value) == (
-        f"RE2RegexEngine setting {name} must be an integer greater than 0 and less than 2**63."
+        f"RE2RegexEngine setting {name} must be an integer of at least {minimum} and less than "
+        "2**63."
+    )
+
+
+@pytest.mark.parametrize("value", [1, 2, 700, 4095])
+def test_re2_engine_rejects_max_mem_below_minimum(value: int) -> None:
+    # RE2 gives two thirds of max_mem to the compiler: for 1 that is 0 bytes, which RE2 treats
+    # as no budget, and from 2 to about 850 not even ".*" compiles.
+    with pytest.raises(SigmaPolicyError) as excinfo:
+        RE2RegexEngine(max_mem=value)
+    assert str(excinfo.value) == (
+        "RE2RegexEngine setting max_mem must be an integer of at least 4096 and less than 2**63."
+    )
+
+
+@pytest.mark.parametrize(
+    "pattern,flags,text",
+    [
+        (".*", 0, "anything"),
+        (".*", re.IGNORECASE | re.DOTALL, "any\nthing"),
+        ("[0-9a-f]{32}", 0, "d41d8cd98f00b204e9800998ecf8427e"),
+        (r"^[A-Za-z0-9+/]{20,}={0,2}$", 0, "QUJDREVGR0hJSktMTU5PUFFSU1RV"),
+    ],
+)
+def test_re2_engine_compiles_short_patterns_at_minimum_max_mem(
+    pattern: str, flags: int, text: str
+) -> None:
+    assert RE2RegexEngine(max_mem=4096).compile(pattern, flags).fullmatch(text)
+
+
+def test_re2_engine_minimum_max_mem_is_a_budget() -> None:
+    engine = RE2RegexEngine(max_mem=4096)
+    with pytest.raises(engine.error) as excinfo:
+        engine.compile("a{1,1000}")
+    assert excinfo.value.args == (
+        "pattern needs more memory to compile than the limit of 4096 bytes (max_mem)",
     )
 
 
@@ -914,19 +950,19 @@ def test_re2_engine_accepts_largest_limit() -> None:
 def test_re2_engine_equality_includes_limits() -> None:
     assert RE2RegexEngine() == RE2RegexEngine(max_mem=512 * 1024, max_pattern_length=4096)
     assert hash(RE2RegexEngine()) == hash(RE2RegexEngine(512 * 1024, 4096))
-    assert RE2RegexEngine(max_mem=1024) != RE2RegexEngine()
+    assert RE2RegexEngine(max_mem=8192) != RE2RegexEngine()
     assert RE2RegexEngine(max_pattern_length=100) != RE2RegexEngine()
-    assert RE2RegexEngine(max_mem=1024) != RE2RegexEngine(max_pattern_length=1024)
+    assert RE2RegexEngine(max_mem=8192) != RE2RegexEngine(max_pattern_length=8192)
     assert RE2RegexEngine() != PythonRegexEngine()
-    engines = {RE2RegexEngine(), RE2RegexEngine(), RE2RegexEngine(max_mem=1024)}
-    assert engines == {RE2RegexEngine(), RE2RegexEngine(max_mem=1024)}
+    engines = {RE2RegexEngine(), RE2RegexEngine(), RE2RegexEngine(max_mem=8192)}
+    assert engines == {RE2RegexEngine(), RE2RegexEngine(max_mem=8192)}
     assert SafePolicy == SigmaPolicy()
 
 
 def test_processing_pipeline_add_rejects_different_re2_limits() -> None:
     from sigma.processing.pipeline import ProcessingPipeline
 
-    p1 = ProcessingPipeline(policy=SigmaPolicy(regex_engine=RE2RegexEngine(max_mem=1024)))
+    p1 = ProcessingPipeline(policy=SigmaPolicy(regex_engine=RE2RegexEngine(max_mem=8192)))
     p2 = ProcessingPipeline(policy=SigmaPolicy(regex_engine=RE2RegexEngine()))
     with pytest.raises(SigmaPolicyError) as excinfo:
         p1 + p2
@@ -938,16 +974,18 @@ def test_processing_pipeline_add_rejects_different_re2_limits() -> None:
 def test_processing_pipeline_add_merges_equal_re2_limits() -> None:
     from sigma.processing.pipeline import ProcessingPipeline
 
-    p1 = ProcessingPipeline(policy=SigmaPolicy(regex_engine=RE2RegexEngine(max_mem=1024)))
-    p2 = ProcessingPipeline(policy=SigmaPolicy(regex_engine=RE2RegexEngine(max_mem=1024)))
-    assert (p1 + p2).policy == SigmaPolicy(regex_engine=RE2RegexEngine(max_mem=1024))
+    p1 = ProcessingPipeline(policy=SigmaPolicy(regex_engine=RE2RegexEngine(max_mem=8192)))
+    p2 = ProcessingPipeline(policy=SigmaPolicy(regex_engine=RE2RegexEngine(max_mem=8192)))
+    assert (p1 + p2).policy == SigmaPolicy(regex_engine=RE2RegexEngine(max_mem=8192))
 
 
 def test_re2_engine_rejected_pattern_writes_nothing_to_stderr(
     capfd: pytest.CaptureFixture[str],
 ) -> None:
+    # A thousand Unicode letters need far more than 512 KiB, and more than RE2's own default of
+    # 8 MiB too, so RE2 rejects the first pattern quickly even without the engine's budget.
     engine = RE2RegexEngine()
-    for pattern in ("a{1,1000}" * 300, "a" * 5000):
+    for pattern in (r"\pL{1000}", "a" * 5000):
         with pytest.raises(engine.error):
             engine.compile(pattern)
     assert capfd.readouterr() == ("", "")

@@ -50,20 +50,26 @@ Settings
    protection with no backtracking. Can be set to ``PythonRegexEngine`` for broader regex
    support when DoS protection is not a concern.
 
-   ``RE2RegexEngine`` has two limits that bound the time and memory needed to compile a
-   pattern, for example a pattern with many counted repetitions like ``a{1,1000}``:
+   ``RE2RegexEngine`` has two limits that bound the time and memory needed to compile each
+   pattern, for example a pattern with many counted repetitions like ``a{1,1000}``. They apply to
+   each pattern on its own, so a rule with many patterns takes time in proportion to the total
+   length of its patterns.
 
-   * ``max_pattern_length`` is the longest pattern in characters that is compiled, including the
-     inline flags (like ``(?i)``) added for the ``|re`` sub-modifiers. Defaults to 4,096. RE2
-     uses memory in proportion to the length of a pattern before it checks its memory budget, so
-     only this limit bounds that memory.
+   * ``max_pattern_length`` is the longest pattern in characters that is compiled. Defaults to
+     4,096. When the matcher compiles a ``|re`` value, the count includes the inline flags (like
+     ``(?i)``) added for the ``|i``, ``|m`` and ``|s`` sub-modifiers; when a rule is loaded, the
+     value is checked without them. RE2 uses memory in proportion to the length of a pattern
+     before it checks its memory budget, so only this limit bounds that memory.
    * ``max_mem`` is the memory budget in bytes that RE2 may use for one compiled pattern. It
      bounds the compile time and the size of the compiled pattern. Defaults to 524,288 (512 KiB);
-     RE2's own default is 8 MiB.
+     RE2's own default is 8 MiB. The smallest accepted value is 4,096 (4 KiB): RE2 gives two
+     thirds of the budget to the compiler and treats a share of 0 bytes (for a budget of 1) as no
+     budget at all, and budgets below about 850 bytes reject even ``.*``.
 
-   A pattern over either limit is rejected as an invalid regular expression. Both values must be
-   integers greater than 0 and less than 2**63, otherwise a ``SigmaPolicyError`` is raised. Raise
-   them by passing a configured engine to the policy:
+   A pattern over either limit is rejected as an invalid regular expression. ``max_mem`` must be
+   an integer of at least 4,096 and ``max_pattern_length`` one of at least 1, and both must be
+   less than 2**63, otherwise a ``SigmaPolicyError`` is raised. Increase them by passing a
+   configured engine to the policy:
 
    .. code-block:: python
 

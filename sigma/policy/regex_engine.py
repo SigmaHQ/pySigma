@@ -57,11 +57,19 @@ class PythonRegexEngine(RegexEngine):
         return re.error
 
 
-def _check_limit(name: str, value: object) -> int:
+# The smallest max_mem RE2RegexEngine accepts. RE2 gives two thirds of max_mem to compiling the
+# pattern, and a share of 0 bytes (max_mem=1) means no budget at all to RE2, which then allows a
+# fixed, much larger number of instructions. Budgets below about 850 bytes reject even ``.*``;
+# 4 KiB compiles ``.*`` and short patterns like ``[0-9a-f]{32}`` with room to spare.
+_MIN_MAX_MEM = 4 * 1024
+
+
+def _check_limit(name: str, value: object, minimum: int) -> int:
     """Return *value* if it is a valid RE2RegexEngine limit, else raise SigmaPolicyError."""
-    if not isinstance(value, int) or isinstance(value, bool) or not 0 < value < 2**63:
+    if not isinstance(value, int) or isinstance(value, bool) or not minimum <= value < 2**63:
         raise SigmaPolicyError(
-            f"RE2RegexEngine setting {name} must be an integer greater than 0 and less than 2**63."
+            f"RE2RegexEngine setting {name} must be an integer of at least {minimum} and less "
+            "than 2**63."
         )
     return value
 
@@ -71,7 +79,7 @@ class RE2RegexEngine(RegexEngine):
 
     RE2 matches in time linear in the length of the searched text, but compiling a pattern can
     still take a lot of time and memory, for example for many counted repetitions like
-    ``a{1,1000}``. Two limits bound that:
+    ``a{1,1000}``. Two limits bound that for each pattern:
 
     * *max_pattern_length* (default 4,096 characters) is the longest pattern the engine compiles,
       counted after the inline flags (like ``(?i)``) are added. RE2 uses memory in proportion to
@@ -79,18 +87,24 @@ class RE2RegexEngine(RegexEngine):
       memory.
     * *max_mem* (default 512 KiB, ``512 * 1024`` bytes) is the memory budget RE2 may use for
       one compiled pattern. It bounds the compile time and the size of the compiled program.
-      RE2's own default is 8 MiB. A search with a pattern close to the budget can run more slowly,
-      because RE2 falls back to a slower matching method when its faster one runs out of memory.
+      RE2's own default is 8 MiB. The smallest accepted value is 4,096 (4 KiB): RE2 gives two
+      thirds of the budget to the compiler and treats a share of 0 bytes (for a budget of 1) as
+      no budget at all, and budgets below about 850 bytes reject even ``.*``. A search with a
+      pattern that has many counted repetitions can run more slowly, because RE2 falls back to a
+      slower matching method when the memory for its faster one runs out.
+
+    The limits apply to each pattern on its own, so a rule with many patterns takes time in
+    proportion to the total length of its patterns.
 
     A pattern over either limit is rejected as invalid: :meth:`compile` raises :attr:`error`.
-    Both limits must be integers greater than 0 and less than 2**63, otherwise a
-    :class:`~sigma.exceptions.SigmaPolicyError` is raised. Two engines are only equal if their
-    limits are equal.
+    *max_mem* must be an integer of at least 4,096 and *max_pattern_length* one of at least 1,
+    and both must be less than 2**63, otherwise a :class:`~sigma.exceptions.SigmaPolicyError` is
+    raised. Two engines are only equal if their limits are equal.
     """
 
     def __init__(self, max_mem: int = 512 * 1024, max_pattern_length: int = 4096) -> None:
-        self._max_mem = _check_limit("max_mem", max_mem)
-        self._max_pattern_length = _check_limit("max_pattern_length", max_pattern_length)
+        self._max_mem = _check_limit("max_mem", max_mem, _MIN_MAX_MEM)
+        self._max_pattern_length = _check_limit("max_pattern_length", max_pattern_length, 1)
         try:
             import re2  # type: ignore[import-untyped]
 
@@ -103,7 +117,7 @@ class RE2RegexEngine(RegexEngine):
 
     @property
     def max_mem(self) -> int:
-        """Memory budget in bytes that RE2 may use to compile one pattern."""
+        """Memory budget in bytes that RE2 may use for one compiled pattern."""
         return self._max_mem
 
     @property

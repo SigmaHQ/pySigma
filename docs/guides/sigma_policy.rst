@@ -37,6 +37,11 @@ API
    :undoc-members:
    :show-inheritance:
 
+.. autoclass:: sigma.policy.regex_engine.RE2RegexEngine
+   :members: max_mem, max_pattern_length
+
+.. autoclass:: sigma.policy.regex_engine.PythonRegexEngine
+
 Settings
 --------
 
@@ -44,6 +49,32 @@ Settings
    Regex backend for conversions and transformations. Defaults to ``RE2RegexEngine`` for DoS
    protection with no backtracking. Can be set to ``PythonRegexEngine`` for broader regex
    support when DoS protection is not a concern.
+
+   ``RE2RegexEngine`` has two limits that bound the time and memory needed to compile a
+   pattern, for example a pattern with many counted repetitions like ``a{1,1000}``:
+
+   * ``max_pattern_length`` is the longest pattern in characters that is compiled, including the
+     inline flags (like ``(?i)``) added for the ``|re`` sub-modifiers. Defaults to 4,096. RE2
+     uses memory in proportion to the length of a pattern before it checks its memory budget, so
+     only this limit bounds that memory.
+   * ``max_mem`` is the memory budget in bytes that RE2 may use for one compiled pattern. It
+     bounds the compile time and the size of the compiled pattern. Defaults to 524,288 (512 KiB);
+     RE2's own default is 8 MiB.
+
+   A pattern over either limit is rejected as an invalid regular expression. Both values must be
+   integers greater than 0 and less than 2**63, otherwise a ``SigmaPolicyError`` is raised. Raise
+   them by passing a configured engine to the policy:
+
+   .. code-block:: python
+
+      from sigma.policy import SigmaPolicy
+      from sigma.policy.regex_engine import RE2RegexEngine
+
+      policy = SigmaPolicy(
+          regex_engine=RE2RegexEngine(max_mem=8 * 1024 * 1024, max_pattern_length=16_384)
+      )
+
+   ``PythonRegexEngine`` has neither limit.
 
 ``allow_template_vars``
    Enables the ``vars`` feature of template-based postprocessing and finalizers. That feature
@@ -116,7 +147,9 @@ Settings
 If two pipelines with different policies are added, the stricter limit wins: the smaller value is
 used for each of the eight limits above independently and ``None`` (no limit) counts as infinity,
 so ``None`` and 500 result in 500 and 100 and 500 in 100. This doesn't depend on the order of the
-pipelines. Policy differences in other settings are handled as before.
+pipelines. Policy differences in other settings are handled as before. Two ``RE2RegexEngine``
+objects with different ``max_mem`` or ``max_pattern_length`` are different regex engines, so
+pipelines whose policies use them can't be merged and raise a ``SigmaPolicyError``.
 
 The ``indent`` of the ``json`` finalizer must be an integer between 0 and 16 or a string of at
 most 16 characters. The width and precision of format specifications in simple templates and

@@ -259,8 +259,10 @@ class ConditionSelector(ConditionItem):
             else:
                 r = engine.compile(self.pattern.replace("*", ".*"))
         except engine.error as error:
+            # The selector's own source isn't set until it is postprocessed, so the location of
+            # the rule comes from its detections.
             raise SigmaConditionError(
-                f"Selector pattern '{self.pattern}' is invalid: {error}", source=self.source
+                f"Selector pattern '{self.pattern}' is invalid: {error}", source=detections.source
             ) from error
 
         # When a filter is applied to a rule its detection identifiers are renamed to

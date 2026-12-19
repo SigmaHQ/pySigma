@@ -57,19 +57,29 @@ class PythonRegexEngine(RegexEngine):
         return re.error
 
 
-# The smallest max_mem RE2RegexEngine accepts. RE2 gives two thirds of max_mem to compiling the
-# pattern, and a share of 0 bytes (max_mem=1) means no budget at all to RE2, which then allows a
-# fixed, much larger number of instructions. Budgets below about 850 bytes reject even ``.*``;
-# 4 KiB compiles ``.*`` and short patterns like ``[0-9a-f]{32}`` with room to spare.
+# The limits of max_mem that RE2RegexEngine accepts. RE2 gives two thirds of max_mem to compiling
+# the pattern, computed as max_mem * 2 / 3 in a signed 64-bit integer, and treats a share of 0
+# bytes or less as no budget at all, allowing a fixed number of about 100,000 instructions instead.
+# That happens for max_mem=1 (a share of 0) and from 2**62 on, where max_mem * 2 overflows to a
+# negative number. Budgets below about 850 bytes reject even ``.*``; 4 KiB compiles ``.*`` and
+# short patterns like ``[0-9a-f]{32}`` with room to spare.
 _MIN_MAX_MEM = 4 * 1024
+_MAX_MAX_MEM_EXPONENT = 62  # max_mem must be less than 2**62
+
+# max_pattern_length is only compared with the length of a pattern here and never reaches RE2,
+# so its upper limit is just that of a signed 64-bit integer.
+_MAX_PATTERN_LENGTH_EXPONENT = 63
 
 
-def _check_limit(name: str, value: object, minimum: int) -> int:
-    """Return *value* if it is a valid RE2RegexEngine limit, else raise SigmaPolicyError."""
-    if not isinstance(value, int) or isinstance(value, bool) or not minimum <= value < 2**63:
+def _check_limit(name: str, value: object, minimum: int, exponent: int) -> int:
+    """
+    Return *value* if it is an integer of at least *minimum* and less than 2 to the power
+    *exponent*, else raise SigmaPolicyError.
+    """
+    if not isinstance(value, int) or isinstance(value, bool) or not minimum <= value < 2**exponent:
         raise SigmaPolicyError(
             f"RE2RegexEngine setting {name} must be an integer of at least {minimum} and less "
-            "than 2**63."
+            f"than 2**{exponent}."
         )
     return value
 
@@ -86,25 +96,28 @@ class RE2RegexEngine(RegexEngine):
       the pattern length before it checks its memory budget, so only this limit bounds that
       memory.
     * *max_mem* (default 512 KiB, ``512 * 1024`` bytes) is the memory budget RE2 may use for
-      one compiled pattern. It bounds the compile time and the size of the compiled program.
-      RE2's own default is 8 MiB. The smallest accepted value is 4,096 (4 KiB): RE2 gives two
-      thirds of the budget to the compiler and treats a share of 0 bytes (for a budget of 1) as
-      no budget at all, and budgets below about 850 bytes reject even ``.*``. A search with a
-      pattern that has many counted repetitions can run more slowly, because RE2 falls back to a
-      slower matching method when the memory for its faster one runs out.
+      one compiled pattern. It bounds the compile time and the size of the compiled pattern.
+      RE2's own default is 8 MiB. Accepted values are from 4,096 (4 KiB) to 2**62 - 1: RE2 gives
+      two thirds of the budget to the compiler and treats a share of 0 bytes (for a budget of 1)
+      as no budget at all, as it does for 2**62 and more, where its calculation of the share
+      overflows. Budgets below about 850 bytes reject even ``.*``. A search with a pattern that
+      has many counted repetitions can run more slowly, because RE2 falls back to a slower
+      matching method when the memory for its faster one runs out.
 
     The limits apply to each pattern on its own, so a rule with many patterns takes time in
     proportion to the total length of its patterns.
 
     A pattern over either limit is rejected as invalid: :meth:`compile` raises :attr:`error`.
-    *max_mem* must be an integer of at least 4,096 and *max_pattern_length* one of at least 1,
-    and both must be less than 2**63, otherwise a :class:`~sigma.exceptions.SigmaPolicyError` is
-    raised. Two engines are only equal if their limits are equal.
+    *max_mem* must be an integer of at least 4,096 and less than 2**62, and *max_pattern_length*
+    one of at least 1 and less than 2**63, otherwise a :class:`~sigma.exceptions.SigmaPolicyError`
+    is raised. Two engines are only equal if their limits are equal.
     """
 
     def __init__(self, max_mem: int = 512 * 1024, max_pattern_length: int = 4096) -> None:
-        self._max_mem = _check_limit("max_mem", max_mem, _MIN_MAX_MEM)
-        self._max_pattern_length = _check_limit("max_pattern_length", max_pattern_length, 1)
+        self._max_mem = _check_limit("max_mem", max_mem, _MIN_MAX_MEM, _MAX_MAX_MEM_EXPONENT)
+        self._max_pattern_length = _check_limit(
+            "max_pattern_length", max_pattern_length, 1, _MAX_PATTERN_LENGTH_EXPONENT
+        )
         try:
             import re2  # type: ignore[import-untyped]
 

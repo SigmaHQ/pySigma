@@ -57,18 +57,21 @@ Settings
 
    * ``max_pattern_length`` is the longest pattern in characters that is compiled. Defaults to
      4,096. When the matcher compiles a ``|re`` value, the count includes the inline flags (like
-     ``(?i)``) added for the ``|i``, ``|m`` and ``|s`` sub-modifiers; when a rule is loaded, the
-     value is checked without them. RE2 uses memory in proportion to the length of a pattern
-     before it checks its memory budget, so only this limit bounds that memory.
+     ``(?i)``) added for the ``|i``, ``|m`` and ``|s`` sub-modifiers. When a rule is loaded, the
+     value is usually checked before they are added; ``|contains``, ``|startswith`` and
+     ``|endswith`` check it with the ``.*`` they add and with the flags of the sub-modifiers
+     written before them. RE2 uses memory in proportion to the length of a pattern before it
+     checks its memory budget, so only this limit bounds that memory.
    * ``max_mem`` is the memory budget in bytes that RE2 may use for one compiled pattern. It
      bounds the compile time and the size of the compiled pattern. Defaults to 524,288 (512 KiB);
-     RE2's own default is 8 MiB. The smallest accepted value is 4,096 (4 KiB): RE2 gives two
-     thirds of the budget to the compiler and treats a share of 0 bytes (for a budget of 1) as no
-     budget at all, and budgets below about 850 bytes reject even ``.*``.
+     RE2's own default is 8 MiB. Accepted values are from 4,096 (4 KiB) to 2**62 - 1: RE2 gives
+     two thirds of the budget to the compiler and treats a share of 0 bytes (for a budget of 1)
+     as no budget at all, as it does for 2**62 and more, where its calculation of the share
+     overflows. Budgets below about 850 bytes reject even ``.*``.
 
    A pattern over either limit is rejected as an invalid regular expression. ``max_mem`` must be
-   an integer of at least 4,096 and ``max_pattern_length`` one of at least 1, and both must be
-   less than 2**63, otherwise a ``SigmaPolicyError`` is raised. Increase them by passing a
+   an integer of at least 4,096 and less than 2**62, and ``max_pattern_length`` one of at least 1
+   and less than 2**63, otherwise a ``SigmaPolicyError`` is raised. Increase them by passing a
    configured engine to the policy:
 
    .. code-block:: python
@@ -151,11 +154,12 @@ Settings
    disables the limit. The value must be a positive integer or ``None``.
 
 If two pipelines with different policies are added, the stricter limit wins: the smaller value is
-used for each of the eight limits above independently and ``None`` (no limit) counts as infinity,
-so ``None`` and 500 result in 500 and 100 and 500 in 100. This doesn't depend on the order of the
-pipelines. Policy differences in other settings are handled as before. Two ``RE2RegexEngine``
-objects with different ``max_mem`` or ``max_pattern_length`` are different regex engines, so
-pipelines whose policies use them can't be merged and raise a ``SigmaPolicyError``.
+used for each of the eight policy limits above independently and ``None`` (no limit) counts as
+infinity, so ``None`` and 500 result in 500 and 100 and 500 in 100. This doesn't depend on the
+order of the pipelines. Policy differences in other settings are handled as before. Two
+``RE2RegexEngine`` objects with different ``max_mem`` or ``max_pattern_length`` are different
+regex engines, so pipelines whose policies use them can't be merged and raise a
+``SigmaPolicyError``.
 
 The ``indent`` of the ``json`` finalizer must be an integer between 0 and 16 or a string of at
 most 16 characters. The width and precision of format specifications in simple templates and

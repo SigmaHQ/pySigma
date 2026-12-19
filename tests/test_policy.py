@@ -894,16 +894,21 @@ def test_re2_engine_higher_limits_compile_larger_pattern() -> None:
 
 
 @pytest.mark.parametrize(
-    "name,minimum",
-    [("max_mem", 4096), ("max_pattern_length", 1)],
+    "name,minimum,exponent,value",
+    [
+        (name, minimum, exponent, value)
+        for name, minimum, exponent in [("max_mem", 4096, 62), ("max_pattern_length", 1, 63)]
+        for value in [0, -1, 2**exponent, 2**63, True, 1.5, "1", None]
+    ],
 )
-@pytest.mark.parametrize("value", [0, -1, 2**63, True, 1.5, "1", None])
-def test_re2_engine_rejects_invalid_limit(name: str, minimum: int, value: object) -> None:
+def test_re2_engine_rejects_invalid_limit(
+    name: str, minimum: int, exponent: int, value: object
+) -> None:
     with pytest.raises(SigmaPolicyError) as excinfo:
         RE2RegexEngine(**{name: value})  # type: ignore[arg-type]
     assert str(excinfo.value) == (
         f"RE2RegexEngine setting {name} must be an integer of at least {minimum} and less than "
-        "2**63."
+        f"2**{exponent}."
     )
 
 
@@ -914,7 +919,7 @@ def test_re2_engine_rejects_max_mem_below_minimum(value: int) -> None:
     with pytest.raises(SigmaPolicyError) as excinfo:
         RE2RegexEngine(max_mem=value)
     assert str(excinfo.value) == (
-        "RE2RegexEngine setting max_mem must be an integer of at least 4096 and less than 2**63."
+        "RE2RegexEngine setting max_mem must be an integer of at least 4096 and less than 2**62."
     )
 
 
@@ -942,9 +947,25 @@ def test_re2_engine_minimum_max_mem_is_a_budget() -> None:
     )
 
 
-def test_re2_engine_accepts_largest_limit() -> None:
-    engine = RE2RegexEngine(max_mem=2**63 - 1, max_pattern_length=2**63 - 1)
+def test_re2_engine_accepts_largest_limits() -> None:
+    engine = RE2RegexEngine(max_mem=2**62 - 1, max_pattern_length=2**63 - 1)
     assert engine.compile("a{1,1000}").fullmatch("a" * 1000)
+
+
+@pytest.mark.parametrize("max_mem", [2**62 - 1, 2**62, 2**63 - 1])
+def test_re2_engine_accepted_max_mem_is_a_budget(max_mem: int) -> None:
+    # 150,000 instructions: more than the fixed number of about 100,000 that RE2 allows when it
+    # has no budget, which it falls back to from max_mem=2**62 on, and more than 512 KiB allow.
+    pattern = "a{1000}" * 150
+    default_engine = RE2RegexEngine()
+    with pytest.raises(default_engine.error):
+        default_engine.compile(pattern)
+    try:
+        engine = RE2RegexEngine(max_mem=max_mem)
+    except SigmaPolicyError:
+        assert max_mem >= 2**62  # rejected rather than given RE2's fixed limit
+    else:
+        assert engine.compile(pattern).fullmatch("a" * 150_000)
 
 
 def test_re2_engine_equality_includes_limits() -> None:

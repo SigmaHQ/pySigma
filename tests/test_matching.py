@@ -2386,6 +2386,36 @@ correlation:
             matches = self._fire(matcher, "successful_logon", ts=t3)
             assert not any(m.rule.name == "ext_ordered3_corr" for m in matches)
 
+    def test_group_by_aliases(self):
+        collection = self._make_collection("""
+title: Logon After Failure
+name: logon_after_failure
+correlation:
+    type: temporal
+    condition: failed_logon and successful_logon
+    timespan: 5m
+    group-by: user
+    aliases:
+        user:
+            failed_logon: TargetUserName
+            successful_logon: User
+""")
+        now = datetime.now(tz=timezone.utc)
+        source = EventLogSource(category="test", product="test")
+        with SigmaMatcher(collection) as matcher:
+            matcher.match(Event(now, source, {"event": "failed_logon", "TargetUserName": "alice"}))
+            matches = matcher.match(
+                Event(now, source, {"event": "successful_logon", "User": "bob"})
+            )
+            assert not any(m.rule.name == "logon_after_failure" for m in matches)
+
+            matches = matcher.match(
+                Event(now, source, {"event": "successful_logon", "User": "alice"})
+            )
+            assert [m.group_values for m in matches if m.rule.name == "logon_after_failure"] == [
+                {"user": "alice"}
+            ]
+
     def test_group_by_isolation(self):
         """Extended AND: group-by keeps user windows separate."""
         yaml = """

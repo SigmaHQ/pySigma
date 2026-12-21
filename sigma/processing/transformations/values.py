@@ -232,7 +232,7 @@ class HashesFieldsDetectionItemTransformation(DetectionItemTransformation):
 @dataclass
 class ReplaceStringTransformation(StringValueTransformation):
     """
-    Replace string part matched by regular expresssion with replacement string that can reference
+    Replace string part matched by regular expression with replacement string that can reference
     capture groups. Normally, the replacement operates on the plain string representation of the
     SigmaString. This allows also to include special characters and placeholders in the replacement.
     By enabling the skip_special parameter, the replacement is only applied to the plain string

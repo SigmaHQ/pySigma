@@ -709,7 +709,7 @@ transformations:
   - type: file_placeholders
     path: {PLAINTEXT_FILE}
 """
-        with pytest.raises(SigmaConfigurationError, match="Unkown keys"):
+        with pytest.raises(SigmaConfigurationError, match="Unknown keys"):
             ProcessingPipeline.from_yaml(pipeline_yaml)
 
     def test_include_exclude_still_work(self, dummy_pipeline):

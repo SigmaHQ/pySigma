@@ -1461,7 +1461,7 @@ class TextQueryBackend(Backend):
     )
 
     # The following class variables defined the templates for the group by expression.
-    # First an expression frame is definied:
+    # First an expression frame is defined:
     groupby_expression: ClassVar[dict[str, str] | None] = None
     # This expression only contains the {fields} placeholder that is replaced by the result of
     # groupby_field_expression for each group by field joined by groupby_field_expression_joiner. The expression template
@@ -1473,7 +1473,7 @@ class TextQueryBackend(Backend):
 
     # The following class variables defined the templates for the correlation fields expression, which are collecetd from
     # referenced rules and then appended to the correlation rule.
-    # First an expression frame is definied:
+    # First an expression frame is defined:
     correlation_fields_expression: ClassVar[dict[str, str] | None] = None
     # This expression only contains the {fields} placeholder that is replaced by the result of
     # correlation_fields_field_expression for each group by field joined by correlation_fields_field_expression_joiner. The expression template
@@ -1744,7 +1744,7 @@ class TextQueryBackend(Backend):
                         self.convert_value_str(val, state)
                         if isinstance(
                             val := cast(ConditionFieldEqualsValueExpression, arg).value, SigmaString
-                        )  # string escaping and qouting
+                        )  # string escaping and quoting
                         else str(val)
                     )  # value is number
                     for arg in cond.args
@@ -2146,7 +2146,7 @@ class TextQueryBackend(Backend):
         )
 
     def get_flag_template(self, r: SigmaRegularExpression) -> dict[str, str]:
-        """Return the flag_x template variales used for regular expression templates as dict that
+        """Return the flag_x template variables used for regular expression templates as dict that
         maps flag_x template variable names to the static template if flag is set in regular
         expression r or an empty string if flag is not set."""
         try:
@@ -2287,7 +2287,7 @@ class TextQueryBackend(Backend):
     def convert_condition_field_eq_field(
         self, cond: ConditionFieldEqualsValueExpression, state: ConversionState
     ) -> str | DeferredQueryExpression:
-        """Conversion of comparision of two fields."""
+        """Conversion of comparison of two fields."""
         cond_value = cond.value
         if not isinstance(cond_value, SigmaFieldReference):
             raise TypeError("Expected SigmaFieldReference for cond.value, got {type(cond_value)}")

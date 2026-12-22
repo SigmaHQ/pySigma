@@ -22,7 +22,7 @@ from sigma.exceptions import (
     SigmaTransformationError,
     SigmaValueError,
     SigmaTypeError,
-    SigmaRuleLocation
+    SigmaRuleLocation,
 )
 from sigma.modifiers import SigmaExpandModifier, SigmaRegularExpressionModifier
 from sigma.processing.conditions import (
@@ -2094,6 +2094,7 @@ def test_changelogsource(dummy_pipeline, sigma_rule: SigmaRule):
         "test_category", "test_product", "test_service"
     ) and sigma_rule.was_processed_by("test")
 
+
 def test_changelogsource_and_preserve_logsource(dummy_pipeline, sigma_rule: SigmaRule):
     source = SigmaRuleLocation(path="test_rule.yml")
     custom_attributes = {"custom_key": "custom_value"}
@@ -2127,6 +2128,7 @@ def test_changelogsource_and_preserve_logsource(dummy_pipeline, sigma_rule: Sigm
     assert sigma_rule.logsource.custom_attributes == custom_attributes
     assert sigma_rule.logsource.source == source
     assert sigma_rule.was_processed_by("test")
+
 
 def test_changelogsource_correlation_rule(sigma_correlation_rule, dummy_pipeline):
     orig_correlation_rule = deepcopy(sigma_correlation_rule)

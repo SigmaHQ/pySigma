@@ -24,7 +24,7 @@ class ChangeLogsourceTransformation(PreprocessingTransformation):
         super().apply(rule)
         if isinstance(rule, SigmaRule):
             if self.preserve_logsource is True:
-                logsource_updated={}
+                logsource_updated = {}
                 for field in ("product", "category", "service"):
                     value = getattr(self, field)
                     if value is not None:

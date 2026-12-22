@@ -638,6 +638,36 @@ def test_field_mapping_one_to_many_and_linked_to_dict_raises(selection):
         )
 
 
+@pytest.mark.parametrize(
+    "selection,expected_selection",
+    [
+        (
+            {"CommandLine|neq": "whoami"},
+            {"cmd1|neq": "whoami", "cmd2|neq": "whoami"},
+        ),
+        (
+            {"CommandLine|neq": ["whoami", "id"]},
+            {"cmd1|neq": ["whoami", "id"], "cmd2|neq": ["whoami", "id"]},
+        ),
+        (
+            {"CommandLine|contains|all|neq": ["who", "ami"]},
+            {
+                "cmd1|contains|all|neq": ["*who*", "*ami*"],
+                "cmd2|contains|all|neq": ["*who*", "*ami*"],
+            },
+        ),
+    ],
+)
+def test_field_mapping_one_to_many_neq(selection, expected_selection):
+    """neq excludes the value from all fields: "not (cmd1=x or cmd2=x)" and not "not cmd1=x or
+    not cmd2=x", which matches as soon as one of the fields has another value."""
+    result, expected, roundtrip = _field_mapping_to_dict_roundtrip(
+        selection, {"CommandLine": ["cmd1", "cmd2"]}
+    )
+    assert result == [expected_selection]
+    assert roundtrip == expected
+
+
 def test_hashes_transformation_to_dict_keeps_or(hashes_transformation):
     rule = SigmaRule.from_dict(
         {

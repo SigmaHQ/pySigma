@@ -25,13 +25,11 @@ specific_to_generic_logsource_mapping: dict[SigmaLogSource, dict[int, str]] = {
         9: "raw_access_thread",
         10: "process_access",
         11: "file_event",
-        12: "registry_add",
-        12: "registry_delete",
+        # Event ID 12 covers both registry key/value creation and deletion
+        # (registry_add / registry_delete), so the umbrella category is suggested.
+        12: "registry_event",
         13: "registry_set",
         14: "registry_rename",
-        12: "registry_event",
-        13: "registry_event",
-        14: "registry_event",
         15: "create_stream_hash",
         16: "sysmon_status",
         17: "pipe_created",

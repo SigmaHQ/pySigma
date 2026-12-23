@@ -580,3 +580,50 @@ def test_validator_valid_d3fend_tags_online(monkeypatch):
         )
 
     assert issues == []
+
+
+RULE_WITHOUT_ATTACK_OR_D3FEND_TAGS = """
+title: Test
+status: test
+logsource:
+    category: test
+detection:
+    sel:
+        field: value
+    condition: sel
+tags:
+    - tlp.clear
+    - cve.2021-44228
+"""
+
+
+@pytest.mark.parametrize("validator_class", [ATTACKTagValidator, D3FENDTagValidator])
+def test_validator_mitre_data_not_loaded_without_matching_tags(validator_class):
+    """Rules without tags of the validator's namespace must not trigger loading (and possibly
+    downloading) the MITRE data, so validation also works offline for such rules."""
+    validator = validator_class()
+    rule = SigmaRule.from_yaml(RULE_WITHOUT_ATTACK_OR_D3FEND_TAGS)
+    with patch.object(validator_class, "_load_allowed_tags", side_effect=AssertionError("loaded")):
+        assert validator.validate(rule) == []
+    assert validator.allowed_tags is None
+
+
+def test_validator_d3fend_data_not_loaded_for_attack_tags():
+    validator = D3FENDTagValidator()
+    rule = SigmaRule.from_yaml("""
+    title: Test
+    status: test
+    logsource:
+        category: test
+    detection:
+        sel:
+            field: value
+        condition: sel
+    tags:
+        - attack.command-and-control
+        - attack.t1001.001
+    """)
+    with patch.object(
+        D3FENDTagValidator, "_load_allowed_tags", side_effect=AssertionError("loaded")
+    ):
+        assert validator.validate(rule) == []

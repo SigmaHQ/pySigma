@@ -1,7 +1,9 @@
 import re
+from typing import Any, get_type_hints
 from sigma.backends.test import TextQueryTestBackend
 from sigma.collection import SigmaCollection
 from sigma.conversion.base import TextQueryBackend
+from sigma.conditions import ConditionFieldEqualsValueExpression
 from sigma.conversion.state import ConversionState
 from sigma.processing.conditions import IncludeFieldCondition
 from sigma.processing.finalization import ConcatenateQueriesFinalizer
@@ -19,14 +21,28 @@ from sigma.processing.transformations import (
 from sigma.exceptions import (
     SigmaBackendError,
     SigmaConditionError,
+    SigmaError,
+    SigmaFeatureNotSupportedByBackendError,
     SigmaPlaceholderError,
+    SigmaRuleLocation,
     SigmaTypeError,
     SigmaValueError,
 )
 import pytest
 
 from sigma.processing.transformations.failure import StrictFieldMappingFailure
-from sigma.types import SigmaRegularExpression, SigmaRegularExpressionFlag, TimestampPart
+from sigma.types import (
+    SigmaExpansion,
+    SigmaRegularExpression,
+    SigmaRegularExpressionFlag,
+    SigmaString,
+    TimestampPart,
+)
+
+
+def test_backend_constructor_accepts_arbitrary_keyword_value_types():
+    # The annotation on **kwargs describes each value, not the mapping of values.
+    assert get_type_hints(TextQueryBackend.__new__)["kwargs"] is Any
 
 
 @pytest.fixture
@@ -164,6 +180,28 @@ def test_convert_value_str(test_backend):
                             field A: value
                         condition: sel
                 """)) == ['mappedA="value" and \'field A\'="value"']
+
+
+@pytest.mark.parametrize("modifier", ["utf16le", "wide"])
+@pytest.mark.parametrize("encoding", ["base64", "base64offset"])
+def test_convert_utf16le_modifier(test_backend, modifier, encoding):
+    rule = """
+        title: UTF-16LE command
+        logsource:
+            category: process_creation
+            product: windows
+        detection:
+            sel:
+                CommandLine|{modifier}|{encoding}|contains: ping
+            condition: sel
+    """
+    converted = test_backend.convert(
+        SigmaCollection.from_yaml(rule.format(modifier=modifier, encoding=encoding))
+    )
+    assert converted == test_backend.convert(
+        SigmaCollection.from_yaml(rule.format(modifier="wide", encoding=encoding))
+    )
+    assert converted
 
 
 def test_convert_value_str_cased(test_backend):
@@ -700,6 +738,62 @@ def test_convert_value_expansion_with_all(test_backend):
             '(CommandLine contains "-foo" or CommandLine contains "/foo" or CommandLine contains "–foo" or CommandLine contains "—foo" or CommandLine contains "―foo") and (CommandLine contains "-bar" or CommandLine contains "/bar" or CommandLine contains "–bar" or CommandLine contains "—bar" or CommandLine contains "―bar")'
         ]
     )
+
+
+def test_convert_value_nested_expansion_windash_base64offset(test_backend):
+    assert (
+        test_backend.convert(SigmaCollection.from_yaml("""
+                title: Testrule
+                logsource:
+                    category: process_creation
+                    product: windows
+                detection:
+                    selection:
+                        CommandLine|windash|base64offset|contains: -a
+                    condition: selection
+                """))
+        == [
+            'CommandLine contains "LW" or CommandLine contains "1h" or CommandLine contains "tY"'
+            ' or CommandLine contains "L2" or CommandLine contains "9h" or CommandLine contains "vY"'
+            ' or CommandLine contains "4oCTY" or CommandLine contains "KAk2" or CommandLine contains "igJNh"'
+            ' or CommandLine contains "4oCUY" or CommandLine contains "KAlG" or CommandLine contains "igJRh"'
+            ' or CommandLine contains "4oCVY" or CommandLine contains "KAlW" or CommandLine contains "igJVh"'
+        ]
+    )
+
+
+def test_convert_value_nested_expansion_base64offset_windash(test_backend):
+    # windash finds no dash to expand in the base64 variants, so the result equals plain base64offset.
+    assert (
+        test_backend.convert(SigmaCollection.from_yaml("""
+                title: Testrule
+                logsource:
+                    category: process_creation
+                    product: windows
+                detection:
+                    selection:
+                        CommandLine|base64offset|windash|contains: -a
+                    condition: selection
+                """))
+        == ['CommandLine contains "LW" or CommandLine contains "1h" or CommandLine contains "tY"']
+    )
+
+
+def test_convert_condition_field_eq_expansion_passes_source(test_backend, monkeypatch):
+    source = SigmaRuleLocation("rule.yml")
+    cond = ConditionFieldEqualsValueExpression(
+        "field", SigmaExpansion([SigmaString("a"), SigmaString("b")]), source
+    )
+    converted_or_conds = []
+    monkeypatch.setattr(
+        test_backend, "convert_condition_or", lambda c, state: converted_or_conds.append(c)
+    )
+
+    test_backend.convert_condition_field_eq_expansion(cond, ConversionState())
+
+    assert len(converted_or_conds) == 1
+    assert converted_or_conds[0].source == source
+    assert [arg.source for arg in converted_or_conds[0].args] == [source, source]
 
 
 def test_convert_value_num(test_backend):
@@ -1824,6 +1918,83 @@ def test_convert_collect_error(test_backend):
     assert res == [] and error[0] == rule and isinstance(error[1], SigmaValueError)
 
 
+unsupported_feature_rules = """
+title: Unsupported
+status: test
+logsource:
+    category: test_category
+    product: test_product
+detection:
+    sel:
+        fieldA: null
+    condition: sel
+---
+title: Supported
+status: test
+logsource:
+    category: test_category
+    product: test_product
+detection:
+    sel:
+        fieldA: value
+    condition: sel
+"""
+
+
+def test_feature_not_supported_error_is_not_implemented_error():
+    assert issubclass(SigmaFeatureNotSupportedByBackendError, SigmaError)
+    assert issubclass(SigmaFeatureNotSupportedByBackendError, NotImplementedError)
+
+
+def test_convert_unsupported_feature_collect_errors(test_backend, monkeypatch):
+    monkeypatch.setattr(test_backend, "field_null_expression", None)
+    test_backend.collect_errors = True
+    collection = SigmaCollection.from_yaml(unsupported_feature_rules)
+    unsupported_rule = collection.rules[0]
+    unsupported_rule.source = SigmaRuleLocation("unsupported.yml")
+
+    assert test_backend.convert(collection) == ['mappedA="value"']
+    assert len(test_backend.errors) == 1
+    rule, error = test_backend.errors[0]
+    assert rule == unsupported_rule
+    assert isinstance(error, SigmaFeatureNotSupportedByBackendError)
+    assert error.source == SigmaRuleLocation("unsupported.yml")
+
+
+def test_convert_unsupported_feature_raises_with_location(test_backend, monkeypatch):
+    monkeypatch.setattr(test_backend, "field_null_expression", None)
+    collection = SigmaCollection.from_yaml(unsupported_feature_rules)
+    collection.rules[0].source = SigmaRuleLocation("unsupported.yml")
+
+    with pytest.raises(
+        SigmaFeatureNotSupportedByBackendError, match="Field null expressions are not supported"
+    ) as error:
+        test_backend.convert(collection)
+    assert error.value.source == SigmaRuleLocation("unsupported.yml")
+    assert str(error.value).endswith("unsupported.yml")
+
+
+def test_convert_unsupported_feature_raises_not_implemented_error(test_backend, monkeypatch):
+    monkeypatch.setattr(test_backend, "field_null_expression", None)
+    with pytest.raises(NotImplementedError, match="Field null expressions are not supported"):
+        test_backend.convert(SigmaCollection.from_yaml(unsupported_feature_rules))
+
+
+def test_convert_error_keeps_own_location(test_backend, monkeypatch):
+    error_location = SigmaRuleLocation("error.yml")
+
+    def raise_error(cond, state):
+        raise SigmaFeatureNotSupportedByBackendError("Unsupported", source=error_location)
+
+    monkeypatch.setattr(test_backend, "convert_condition_field_eq_val_null", raise_error)
+    collection = SigmaCollection.from_yaml(unsupported_feature_rules)
+    collection.rules[0].source = SigmaRuleLocation("unsupported.yml")
+
+    with pytest.raises(SigmaFeatureNotSupportedByBackendError) as error:
+        test_backend.convert(collection)
+    assert error.value.source == error_location
+
+
 def test_convert_errors_class_variable_issue(test_backend):
     test_backend.collect_errors = True
 
@@ -1899,6 +2070,85 @@ def test_convert_invalid_unbound_cidr(test_backend):
                 detection:
                     sel:
                        "|cidr": 192.168.0.0/16
+                    condition: sel
+            """))
+
+
+def test_convert_keyword_windash(test_backend):
+    assert test_backend.convert(SigmaCollection.from_yaml("""
+                title: Test
+                status: test
+                logsource:
+                    category: test_category
+                    product: test_product
+                detection:
+                    sel:
+                       "|windash": "-foo"
+                    condition: sel
+            """)) == ['_="-foo" or _="/foo" or _="–foo" or _="—foo" or _="―foo"']
+
+
+def test_convert_keyword_list_windash_contains(test_backend):
+    assert (
+        test_backend.convert(SigmaCollection.from_yaml("""
+                title: Test
+                status: test
+                logsource:
+                    category: test_category
+                    product: test_product
+                detection:
+                    sel:
+                       "|windash|contains": ["-foo", "-bar"]
+                    condition: sel
+            """))
+        == [
+            '_="*-foo*" or _="*/foo*" or _="*–foo*" or _="*—foo*" or _="*―foo*" or '
+            + '_="*-bar*" or _="*/bar*" or _="*–bar*" or _="*—bar*" or _="*―bar*"'
+        ]
+    )
+
+
+def test_convert_keyword_expansion_and_linked(test_backend):
+    assert (
+        test_backend.convert(SigmaCollection.from_yaml("""
+                title: Test
+                status: test
+                logsource:
+                    category: test_category
+                    product: test_product
+                detection:
+                    sel:
+                       "|windash|all": ["-foo", "-bar"]
+                    condition: sel
+            """))
+        == [
+            '(_="-foo" or _="/foo" or _="–foo" or _="—foo" or _="―foo") and '
+            + '(_="-bar" or _="/bar" or _="–bar" or _="—bar" or _="―bar")'
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    "keyword,value_type",
+    [
+        ('"|lt": 5', "SigmaCompareExpression"),
+        ('"|fieldref": fieldA', "SigmaFieldReference"),
+    ],
+)
+def test_convert_invalid_unbound_value_type(test_backend, keyword, value_type):
+    with pytest.raises(
+        SigmaValueError,
+        match=f"Values of type {value_type} can't appear as standalone value without a field name",
+    ):
+        test_backend.convert(SigmaCollection.from_yaml(f"""
+                title: Test
+                status: test
+                logsource:
+                    category: test_category
+                    product: test_product
+                detection:
+                    sel:
+                       {keyword}
                     condition: sel
             """))
 

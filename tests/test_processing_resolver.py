@@ -227,3 +227,45 @@ def test_resolver_list(processing_pipeline_resolver: ProcessingPipelineResolver)
     pipeline = pipelines[0]
     assert pipeline[0] == "pipeline-1"
     assert isinstance(pipeline[1], ProcessingPipeline)
+
+
+@pytest.fixture
+def same_named_directory(tmp_path, monkeypatch):
+    directory = tmp_path / "pipeline-1"
+    directory.mkdir()
+    (directory / "pipeline.yml").write_text(
+        "name: from-directory\n"
+        "transformations:\n"
+        "  - id: from-directory\n"
+        "    type: field_name_prefix\n"
+        "    prefix: dir.\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    return directory
+
+
+def test_resolve_identifier_before_same_named_directory(
+    processing_pipeline_resolver: ProcessingPipelineResolver, same_named_directory
+):
+    assert processing_pipeline_resolver.resolve(["pipeline-1"]).items == [
+        ProcessingItem(AddFieldnameSuffixTransformation(".item-1")),
+    ]
+
+
+def test_resolve_identifier_before_same_named_directory_with_target(
+    processing_pipeline_resolver: ProcessingPipelineResolver, same_named_directory
+):
+    with pytest.raises(SigmaPipelineNotAllowedForBackendError):
+        processing_pipeline_resolver.resolve(["pipeline-1", "pipeline-3"], target="other_backend")
+    assert processing_pipeline_resolver.resolve(["pipeline-1"], target="other_backend").items == [
+        ProcessingItem(AddFieldnameSuffixTransformation(".item-1")),
+    ]
+
+
+def test_resolve_directory_path_form_same_name_as_identifier(
+    processing_pipeline_resolver: ProcessingPipelineResolver, same_named_directory
+):
+    assert processing_pipeline_resolver.resolve(["./pipeline-1"]).items == [
+        ProcessingItem(AddFieldnamePrefixTransformation("dir."), identifier="from-directory"),
+    ]

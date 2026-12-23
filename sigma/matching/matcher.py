@@ -1,21 +1,35 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from typing import Any, Iterable
-
-from typing_extensions import Self
+from typing import Any, Iterable, Self
 
 from sigma.collection import SigmaCollection
 from sigma.correlations import SigmaCorrelationRule, SigmaExtendedCorrelationCondition
+from sigma.exceptions import SigmaConfigurationError
 from sigma.matching.compiler import MatchCompiler
-from sigma.matching.correlation_matcher import SigmaCorrelationRuleMatcher
+from sigma.matching.correlation_matcher import (
+    SigmaCorrelationRuleMatcher,
+    reference_key,
+    rule_keys,
+)
 from sigma.matching.event import Event, EventLogSource
-from sigma.matching.match import SigmaMatch
+from sigma.matching.match import SigmaMatch, SigmaMatchError
 from sigma.matching.rule_matcher import SigmaRuleMatcher
+from sigma.matching.state import CorrelationStateStatistics
 from sigma.policy import SigmaPolicy
 from sigma.processing.pipeline import ProcessingPipeline
 from sigma.rule.logsource import SigmaLogSource
 from sigma.rule.rule import SigmaRule
+
+
+def _check_limit(name: str, value: Any) -> None:
+    """Check that a limit is a positive integer or None (no limit)."""
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise SigmaConfigurationError(
+            f"{name} must be a positive integer or None (no limit), not {value!r}"
+        )
 
 
 class SigmaMatcher:
@@ -31,31 +45,68 @@ class SigmaMatcher:
         pipeline: ProcessingPipeline | None = None,
         max_workers: int | None = None,
         max_events_per_match: int | None = 100,
-        max_correlation_state: int | None = None,
+        max_correlation_state: int | None = 10_000,
         policy: SigmaPolicy | None = None,
+        collect_errors: bool = False,
+        max_correlation_groups: int | None = 100_000,
     ) -> None:
+        """
+        Args:
+            collection: rules to match.
+            pipeline: processing pipeline applied to the rules before matching.
+            max_workers: currently unused.
+            max_events_per_match: maximum number of events stored in a correlation match.
+            max_correlation_state: maximum number of entries in the correlation state per group.
+            max_correlation_groups: maximum number of groups (distinct group-by values) kept per
+                correlation rule.
+            policy: Sigma policy with the regular expression engine (default: pipeline policy or
+                the global default policy).
+            collect_errors: isolate errors per rule instead of raising them: rules that can't
+                be processed or compiled are skipped, errors raised while evaluating a rule
+                don't prevent the evaluation of the other rules. The errors are collected in
+                :attr:`errors`.
+        """
+        _check_limit("max_correlation_state", max_correlation_state)
+        _check_limit("max_correlation_groups", max_correlation_groups)
+        self.collect_errors = collect_errors
+        self.errors: list[SigmaMatchError] = []
+        """Errors collected in ``collect_errors`` mode."""
+        self._failed_rules: set[int] = set()  # ids of rules with a recorded match error
+
         # Policy resolution: explicit policy > pipeline policy > global default policy.
         if policy is None and pipeline is not None:
             policy = pipeline.policy
         self._compiler = MatchCompiler(policy=policy)
 
         # Apply pipeline if provided
+        rules = list(collection.rules)
         if pipeline is not None:
-            for rule in collection.rules:
-                pipeline.apply(rule)
+            applied = []
+            for rule in rules:
+                try:
+                    pipeline.apply(rule)
+                except Exception as error:
+                    self._handle_compile_error(rule, error)
+                    continue
+                applied.append(rule)
+            rules = applied
 
         # Build dispatch table and correlation matchers
         self._dispatch: dict[tuple[str | None, str | None, str | None], list[SigmaRuleMatcher]] = (
             defaultdict(list)
         )
         self._all_rule_matchers: list[SigmaRuleMatcher] = []
-        # Map rule name -> list of correlation matchers that reference it
+        # Map rule name or id -> list of correlation matchers that reference it
         self._correlation_map: dict[str, list[SigmaCorrelationRuleMatcher]] = defaultdict(list)
         self._correlation_matchers: list[SigmaCorrelationRuleMatcher] = []
 
-        for rule in collection.rules:
+        for rule in rules:
             if isinstance(rule, SigmaRule):
-                rm = SigmaRuleMatcher(rule, self._compiler)
+                try:
+                    rm = SigmaRuleMatcher(rule, self._compiler)
+                except Exception as error:
+                    self._handle_compile_error(rule, error)
+                    continue
                 self._all_rule_matchers.append(rm)
                 key = (
                     rule.logsource.category,
@@ -64,36 +115,84 @@ class SigmaMatcher:
                 )
                 self._dispatch[key].append(rm)
             elif isinstance(rule, SigmaCorrelationRule):
-                cm = SigmaCorrelationRuleMatcher(
-                    rule,
-                    max_state=max_correlation_state,
-                    max_events_per_match=max_events_per_match,
-                )
+                try:
+                    cm = SigmaCorrelationRuleMatcher(
+                        rule,
+                        max_state=max_correlation_state,
+                        max_events_per_match=max_events_per_match,
+                        max_groups=max_correlation_groups,
+                    )
+                except SigmaConfigurationError as error:
+                    self._handle_compile_error(rule, error)
+                    continue
                 self._correlation_matchers.append(cm)
+                references: list[str] = []
                 if rule.rules:
-                    for ref in rule.rules:
-                        self._correlation_map[ref.reference].append(cm)
+                    references = [ref.reference for ref in rule.rules]
                 elif isinstance(rule.condition, SigmaExtendedCorrelationCondition):
-                    for name in rule.condition.get_referenced_rules():
-                        self._correlation_map[name].append(cm)
+                    references = rule.condition.get_referenced_rules()
+                for reference in dict.fromkeys(reference_key(r) for r in references):
+                    self._correlation_map[reference].append(cm)
+
+    def _handle_compile_error(
+        self, rule: SigmaRule | SigmaCorrelationRule, error: Exception
+    ) -> None:
+        if not self.collect_errors:
+            raise error
+        self.errors.append(SigmaMatchError(rule=rule, error=error, phase="compile"))
+
+    def _handle_match_error(self, rule: SigmaRule | SigmaCorrelationRule, error: Exception) -> None:
+        if not self.collect_errors:
+            raise error
+        if id(rule) not in self._failed_rules:
+            self._failed_rules.add(id(rule))
+            self.errors.append(SigmaMatchError(rule=rule, error=error, phase="match"))
+
+    @property
+    def correlation_state_statistics(self) -> CorrelationStateStatistics:
+        """
+        Size of the correlation state and number of entries and groups removed because of the
+        limits ``max_correlation_state`` and ``max_correlation_groups``, summed over all
+        correlation rules.
+        """
+        total = CorrelationStateStatistics()
+        for cm in self._correlation_matchers:
+            total = total + cm._state.statistics
+        return total
+
+    @property
+    def rule_matchers(self) -> list[SigmaRuleMatcher]:
+        """Matchers of all (non-correlation) rules of the collection in collection order."""
+        return list(self._all_rule_matchers)
 
     def match(self, event: Event) -> list[SigmaMatch]:
         """Match a single event against all relevant rules. Returns list of matches."""
-        matchers = self._get_matchers(event.logsource)
+        matchers = self.get_matchers(event.logsource)
         matches: list[SigmaMatch] = []
 
         for rm in matchers:
-            result = rm.matches(event)
+            try:
+                result = rm.matches(event)
+            except Exception as error:
+                self._handle_match_error(rm.rule, error)
+                continue
             if result is not None:
                 matches.append(result)
 
         # Route matches to correlation matchers
         correlation_matches: list[SigmaMatch] = []
         for m in matches:
-            rule_name = getattr(m.rule, "name", None)
-            if rule_name and rule_name in self._correlation_map:
-                for cm in self._correlation_map[rule_name]:
-                    correlation_matches.extend(cm.receive_match(m, rule_name))
+            # A rule can be referenced by its name or its id, each correlation rule receives a
+            # match only once.
+            received: set[int] = set()
+            for key in sorted(rule_keys(m.rule)):
+                for cm in self._correlation_map.get(key, []):
+                    if id(cm) not in received:
+                        received.add(id(cm))
+                        try:
+                            correlation_matches.extend(cm.receive_match(m, key))
+                        except Exception as error:
+                            self._handle_match_error(cm.rule, error)
 
         matches.extend(correlation_matches)
         return matches
@@ -105,8 +204,21 @@ class SigmaMatcher:
             all_matches.extend(self.match(event))
         return all_matches
 
-    def _get_matchers(self, logsource: EventLogSource) -> list[SigmaRuleMatcher]:
-        """Get all rule matchers whose logsource contains the event's logsource."""
+    def get_matchers(self, logsource: EventLogSource) -> list[SigmaRuleMatcher]:
+        """
+        Return the matchers of all rules whose log source contains the given event log source.
+
+        This is the log source routing used by :meth:`match`. It can be used to determine which
+        rules are evaluated for events of a log source, and it can be overridden by subclasses to
+        customize the routing, e.g. to assign events to multiple log sources or to evaluate all
+        rules regardless of their log source. Correlation rules are not returned, they receive the
+        matches of their referenced rules in :meth:`match`.
+
+        An empty log source (no category, product and service) is contained by no rule log source,
+        so no matchers are returned for it.
+        """
+        if logsource.as_tuple() == (None, None, None):
+            return []
         result: list[SigmaRuleMatcher] = []
         event_ls = SigmaLogSource(
             category=logsource.category,

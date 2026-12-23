@@ -259,6 +259,30 @@ def test_rule_attribute_condition_custom_field_numeric_match(sigma_rule):
     assert RuleAttributeCondition("custom", "123.4", "lte").match(sigma_rule)
 
 
+@pytest.mark.parametrize(
+    "value,op,expected",
+    [
+        (123, "eq", True),
+        ("123", "eq", True),
+        (124, "eq", False),
+        (123, "ne", False),
+        (124, "ne", True),
+        (123, "gte", True),
+        (124, "gte", False),
+        (122, "gt", True),
+        (123, "gt", False),
+        (123, "lte", True),
+        (122, "lte", False),
+        (124, "lt", True),
+        (123, "lt", False),
+        (122.5, "gt", True),
+        (123.5, "lt", True),
+    ],
+)
+def test_rule_attribute_condition_custom_field_integer_compare(sigma_rule, value, op, expected):
+    assert RuleAttributeCondition("custom", value, op).match(sigma_rule) is expected
+
+
 def test_rule_attribute_condition_invalid_numeric_value(sigma_rule):
     with pytest.raises(SigmaConfigurationError, match="Invalid number"):
         RuleAttributeCondition("custom", "something", "lte").match(sigma_rule)

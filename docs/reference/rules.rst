@@ -3,6 +3,17 @@ Rules
 
 The rule module contains classes for parsing and representing Sigma rules.
 
+Condition Size Limit
+--------------------
+
+Every reference to a detection in a condition creates condition nodes for all values of the
+detection. A rule may create at most ``max_condition_nodes`` condition nodes of the
+:doc:`SigmaPolicy </guides/sigma_policy>` that it was parsed with (default 50,000) in addition to
+one reference to each referenced detection, e.g. 100 references to a detection with 1,000 values
+create about 99,000 additional nodes. A single reference to a detection doesn't count, however many
+values the detection has. All conditions of a rule are counted together. Exceeding the limit
+raises a ``SigmaConditionError`` when the condition is parsed. ``None`` disables the limit.
+
 SigmaRule
 ---------
 

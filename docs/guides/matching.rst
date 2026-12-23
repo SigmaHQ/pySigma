@@ -70,13 +70,27 @@ An :class:`~sigma.matching.Event` carries three required fields:
 * ``timestamp`` — a timezone-aware :class:`datetime` indicating when the event occurred.
 * ``logsource`` — an :class:`~sigma.matching.EventLogSource` with optional ``category``,
   ``product``, and ``service`` fields that mirror the Sigma rule ``logsource`` block.
-* ``data`` — a flat ``dict[str, Any]`` containing the parsed event fields.
+* ``data`` — a ``dict[str, Any]`` containing the parsed event fields.
+
+Event data can contain nested objects and lists. A dotted field name in a rule, e.g.
+``process.name``, matches a top-level key with that name as well as nested objects
+(``{"process": {"name": ...}}``). If a field contains a list, a comparison matches if it matches
+one of the list elements, e.g. ``tags: admin`` matches ``{"tags": ["user", "admin"]}``. Lists of
+objects are searched as well: ``users.name: bob`` matches
+``{"users": [{"name": "alice"}, {"name": "bob"}]}``. Events without nested objects and lists are
+matched with a faster code path.
+
+The ``exists`` modifier checks whether a field is present, independently of its value.
+For example, ``tags|exists: true`` matches ``{"tags": []}`` and ``{"tags": None}``.
+For nested paths, ``users.tags|exists: true`` matches if at least one object in ``users``
+contains ``tags``, even if its value is an empty list. Conversely, ``exists: false`` only
+matches if the field is absent from every object along the path. An empty ``users`` list
+does not contain a ``users.tags`` field.
 
 Field values do not have to be typed. Events parsed from XML or text, like Windows event logs,
 usually carry every value as a string, so numeric values in rules (``EventID: 4688``) and the
 ``|lt``, ``|lte``, ``|gt`` and ``|gte`` modifiers also match numeric strings like ``"4688"``, and
-boolean values match the strings ``"true"`` and ``"false"``. Numeric comparisons never match a
-missing or non-numeric field.
+boolean values match the strings ``"true"`` and ``"false"``.
 
 An optional ``raw`` string can be supplied when keyword (field-less) detection items need to
 search the raw log text:
@@ -90,8 +104,30 @@ search the raw log text:
         raw="...original log line...",
     )
 
+Field references (``fieldref`` modifier) only match if both fields exist and aren't ``None``.
+Like other values, the two fields are compared as strings and case-insensitively. Use
+``field|cased|fieldref: other`` for a case-sensitive comparison.
+
 If ``raw`` is omitted, the matcher falls back to a JSON serialisation of ``data`` for keyword
 searches.
+
+Keyword searches are case-insensitive by default. Use a field-less ``|cased`` item to search
+case-sensitively, including when the value contains wildcards:
+
+.. code-block:: yaml
+
+    detection:
+        selection:
+            '|cased': 'Sensitive*Label'
+        condition: selection
+
+This matches ``prefix SensitiveLabel suffix`` but not ``prefix sensitivelabel suffix``. The
+same case-sensitivity applies to keyword searches in the JSON fallback when ``raw`` is omitted.
+
+A field that is missing in ``data`` or has the value ``None`` doesn't match any value
+comparison: ``field: ''`` only matches an empty string, and string, regular expression and
+numeric comparisons don't match. Use ``field: null`` to match events without the field. Negated
+conditions (``not selection`` or the ``neq`` modifier) match events without the field.
 
 Logsource Routing
 -----------------
@@ -110,6 +146,19 @@ a rule with ``product: windows`` will fire for an event with both ``product: win
         logsource=EventLogSource(product="windows", service="security"),
         data={"EventID": 4624},
     )
+
+:meth:`~sigma.matching.SigmaMatcher.get_matchers` returns the rule matchers that are evaluated
+for events of a log source. An event with an empty log source is not routed to any rule. The
+routing can be customized by overriding this method in a subclass, e.g. to evaluate all rules
+(available as :attr:`~sigma.matching.SigmaMatcher.rule_matchers`) regardless of their log source:
+
+.. code-block:: python
+
+    from sigma.matching import EventLogSource, SigmaMatcher, SigmaRuleMatcher
+
+    class AllRulesMatcher(SigmaMatcher):
+        def get_matchers(self, logsource: EventLogSource) -> list[SigmaRuleMatcher]:
+            return self.rule_matchers
 
 Applying a Processing Pipeline
 -------------------------------
@@ -140,11 +189,19 @@ before matching:
 
     matches = matcher.match(event)
 
+Rules with placeholders (values with the ``expand`` modifier, e.g. ``User|expand: '%admins%'``)
+can only be matched after the placeholders were replaced by a processing pipeline, e.g. with the
+``value_placeholders`` transformation (values from the pipeline variables) or the
+``wildcard_placeholders`` transformation (match any value). Compiling a rule with unhandled
+placeholders raises a :class:`~sigma.exceptions.SigmaPlaceholderError`.
+
 Regular Expressions and Security Policy
 ---------------------------------------
 
 All regular expressions used during matching (``|re`` values as well as wildcard strings) are
-compiled with the regex engine of the active :class:`~sigma.policy.SigmaPolicy`. The policy is
+compiled with the regex engine of the active :class:`~sigma.policy.SigmaPolicy`. The wildcards
+``*`` and ``?`` in strings and keywords also match line breaks, while ``.`` in ``|re`` values only
+does so with the ``s`` sub-modifier. The policy is
 resolved in this order: the ``policy`` argument of :class:`~sigma.matching.SigmaMatcher`, the
 policy attached to the ``pipeline``, then the global default policy. By default this is
 ``SafePolicy``, which uses the linear-time RE2 engine. This protects matching workers against
@@ -161,6 +218,16 @@ the Python ``re`` engine can be selected explicitly:
     matcher = SigmaMatcher(collection, policy=TrustedPolicy)
 
 See :doc:`sigma_policy` for details.
+
+Unsupported Detection Items
+---------------------------
+
+Some detection items can't be evaluated by the matcher, e.g. timestamp part modifiers
+(``|minute``, ``|hour``, ...), query expressions created by processing pipelines or ``null`` as
+keyword. Instead of compiling them to expressions that never match, which would silently produce
+false negatives, :class:`~sigma.matching.SigmaMatcher` (and
+:class:`~sigma.matching.compiler.MatchCompiler`) raise a
+:class:`~sigma.exceptions.SigmaFeatureNotSupportedByBackendError` with the location of the rule.
 
 Bulk Matching
 -------------
@@ -207,6 +274,25 @@ Each :class:`~sigma.matching.SigmaMatch` exposes:
         if m.group_values:
             print(f"Group  : {m.group_values}")
 
+Error Handling
+--------------
+
+By default, errors are raised: a rule that can't be processed by the pipeline or compiled
+aborts the creation of the :class:`~sigma.matching.SigmaMatcher`, and an error raised while
+evaluating a rule (e.g. comparing a non-numeric string with a number) aborts the matching of the
+event. With ``collect_errors=True``, errors are isolated per rule: rules that can't be compiled
+are skipped, and an error while evaluating a rule doesn't affect the other rules. The errors are
+collected as :class:`~sigma.matching.SigmaMatchError` objects in
+:attr:`~sigma.matching.SigmaMatcher.errors` (for errors while matching, only the first error of
+each rule is recorded):
+
+.. code-block:: python
+
+    matcher = SigmaMatcher(collection, collect_errors=True)
+    matches = matcher.match(event)
+    for error in matcher.errors:
+        print(f"{error.rule.title} ({error.phase}): {error.error}")
+
 Using as a Context Manager
 --------------------------
 
@@ -225,9 +311,17 @@ Correlation Rules
 
 Correlation rules are handled transparently. When a base rule fires, the resulting
 :class:`~sigma.matching.SigmaMatch` is forwarded internally to any
-:class:`~sigma.matching.SigmaCorrelationRuleMatcher` that references that base rule by name.
+:class:`~sigma.matching.SigmaCorrelationRuleMatcher` that references that base rule by name or
+by id.
 The correlation matcher maintains a sliding time window and emits a new
 :class:`~sigma.matching.SigmaMatch` whenever its condition is satisfied.
+
+For extended ``temporal_ordered`` conditions, positive operands of ``and`` must match in
+timestamp order, including operands within parentheses. Repeated events can provide a later
+valid occurrence: ``failed_logon and successful_logon`` matches a failure followed by a
+success even if another success occurred before that failure. An ``or`` expression uses any
+alternative that satisfies the surrounding order. Equal timestamps are allowed. Negated
+sub-expressions are checked against the whole window and do not advance the positive sequence.
 
 .. code-block:: python
 
@@ -265,9 +359,74 @@ The correlation matcher maintains a sliding time window and emits a new
             if m.rule.name == "brute_force":
                 print(f"Brute force against: {m.group_values}")
 
-Two constructor parameters control memory use for correlation state:
+For ``value_count`` correlations, ``condition.field`` can be a single field name or a list of
+field names. A list counts distinct combinations: ``field: [TargetDomainName, TargetUserName]``
+counts the same user in two domains as two values, while repeated events with the same domain
+and user count only once. An event contributes a combination only if all its fields are present
+and aren't ``None``. Empty strings, zero and ``False`` are still values. Counts are kept separate
+for each ``group-by`` group and only include events in the correlation's time window.
+
+For ``value_percentile`` correlations, ``condition.percentile`` defaults to ``95`` only
+when omitted. An explicit ``0`` selects the smallest numeric value in the current group
+and time window; ``100`` selects the largest.
+
+Three constructor parameters control memory use for correlation state:
 
 * ``max_events_per_match`` (default ``100``) — caps the number of events stored per
-  correlation match to avoid unbounded memory growth on high-cardinality rules.
-* ``max_correlation_state`` (default ``None``, unlimited) — limits the total number of
-  entries retained in the sliding window per group key.
+  correlation match to avoid unbounded memory growth on high-cardinality rules. It only limits
+  the output, not the state.
+* ``max_correlation_state`` (default ``10000``) — limits the number of entries retained in the
+  sliding window per group key. Entries before the time window of a new match are removed
+  first, so the limit is only applied to entries that are still relevant and every match is
+  evaluated, also after a pause longer than the timespan. If the group still exceeds the limit,
+  the entry farthest after the end of the time window of the new match is removed, otherwise the
+  oldest entry. The new entry is always kept. Set it to ``None`` for no limit.
+* ``max_correlation_groups`` (default ``100000``) — limits the number of group keys retained per
+  correlation rule. When a new group exceeds the limit, a least recently updated group whose
+  entries are all outside of the time window is removed, or, if there is none, the least recently
+  updated group. Set it to ``None`` for no limit.
+
+Both limits must be positive integers or ``None``, otherwise the constructor raises a
+:class:`~sigma.exceptions.SigmaConfigurationError`.
+
+A limit can make a rule unusable: ``gte: 1500`` can never fire if only 1000 entries are kept per
+group, and a condition like ``lte: 1500`` or ``eq: 1500`` can't be told apart from higher counts.
+The constructor therefore rejects correlation rules with ``event_count`` and ``value_count``
+conditions that need more entries than ``max_correlation_state`` (``gte: N`` and ``lt: N`` need
+``N`` entries, ``gt``, ``lte``, ``eq`` and ``neq`` need ``N + 1``) and ``temporal`` and
+``temporal_ordered`` rules that reference more rules than entries can be kept. With
+``collect_errors=True`` the rule is skipped and the error is collected. Increase the limit or set
+it to ``None`` for such rules. Value aggregations (``value_sum``, ``value_avg``,
+``value_median``, ``value_percentile``) and extended temporal conditions are not bound to a
+number of entries and are not checked: they are evaluated on the entries that were kept.
+
+Entries of a group that are outside of the time window are removed when the group receives a new
+match. A match never removes the state of another group, so groups that don't receive further
+matches are only removed by the ``max_correlation_groups`` limit. Entries with a timestamp after
+the end of the time window of a match are not part of its window. Timestamps without time zone
+are treated as UTC, naive and aware timestamps can be mixed.
+
+The size of the state and the removals caused by the limits are available as
+``matcher.correlation_state_statistics`` (a :class:`~sigma.matching.CorrelationStateStatistics`
+with ``groups``, ``entries``, ``evicted_entries``, ``evicted_groups`` and ``evicted_live_groups``,
+the latter counting groups removed although they had entries within the time window). A
+``RuntimeWarning`` is emitted when the entry limit is first reached and when groups with entries
+in the time window are removed.
+
+.. warning::
+
+   The limits are a protection against resource exhaustion and have known trade-offs:
+
+   * **Detections can be suppressed by state eviction.** An attacker who can send events that
+     create many distinct group keys can evict the state of a group that is waiting for further
+     matches (e.g. a victim with 9 of 10 failed logons). With ``max_correlation_groups=100000``
+     and a timespan of 5 minutes about 333 events per second are enough to evict every group
+     with entries in the time window. Watch ``evicted_live_groups`` and the warning, size the
+     limits for the expected cardinality of the group-by fields, and choose group-by fields the
+     attacker can't choose freely where possible. The same applies to timestamps: an event with
+     a timestamp far in the future expires the entries of its group before its window, with or
+     without limits.
+   * **The memory bound is soft.** The state can hold ``max_correlation_groups`` ×
+     ``max_correlation_state`` entries per correlation rule, and each entry references the
+     matched event. The size of events isn't limited by the matcher, and
+     ``max_events_per_match`` only limits the output of a match.

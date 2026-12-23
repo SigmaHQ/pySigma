@@ -352,6 +352,45 @@ def test_validator_sysmon_insteadof_generic_logsource():
     ]
 
 
+def test_validator_sysmon_insteadof_generic_logsource_registry():
+    validator = SpecificInsteadOfGenericLogsourceValidator()
+    rule = SigmaRule.from_yaml("""
+    title: Test
+    status: test
+    logsource:
+        product: windows
+        service: sysmon
+    detection:
+        sel:
+            EventID:
+               - 12
+               - 13
+               - 14
+        condition: sel
+    """)
+    logsource_sysmon = SigmaLogSource(None, "windows", "sysmon")
+    assert validator.validate(rule) == [
+        SpecificInsteadOfGenericLogsourceIssue(
+            rules=[rule],
+            logsource=logsource_sysmon,
+            event_id=12,
+            generic_logsource=SigmaLogSource("registry_event"),
+        ),
+        SpecificInsteadOfGenericLogsourceIssue(
+            rules=[rule],
+            logsource=logsource_sysmon,
+            event_id=13,
+            generic_logsource=SigmaLogSource("registry_set"),
+        ),
+        SpecificInsteadOfGenericLogsourceIssue(
+            rules=[rule],
+            logsource=logsource_sysmon,
+            event_id=14,
+            generic_logsource=SigmaLogSource("registry_rename"),
+        ),
+    ]
+
+
 def test_validator_sysmon_insteadof_generic_logsource_sysmon_valid():
     validator = SpecificInsteadOfGenericLogsourceValidator()
     rule = SigmaRule.from_yaml("""

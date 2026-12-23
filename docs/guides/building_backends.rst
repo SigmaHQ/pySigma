@@ -391,6 +391,15 @@ When building a backend, follow these conventions:
 8. **Document supported features**: Clearly indicate which Sigma features your backend supports
    and which ones it doesn't.
 
+9. **Raise SigmaFeatureNotSupportedByBackendError for unsupported features**: If a rule uses a
+   feature that can't be expressed in the target query language, raise
+   :class:`~sigma.exceptions.SigmaFeatureNotSupportedByBackendError` instead of a generic exception.
+   Only errors derived from :class:`~sigma.exceptions.SigmaError` are collected if the backend is
+   used with ``collect_errors=True`` (e.g. ``--skip-unsupported`` in Sigma CLI), so the affected
+   rule is skipped and the conversion of the remaining rules continues. Other exceptions abort the
+   whole conversion. The error class is also a subclass of ``NotImplementedError``, which was used
+   for this purpose by earlier pySigma versions.
+
 Testing Your Backend
 --------------------
 

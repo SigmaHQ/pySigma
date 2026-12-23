@@ -10,6 +10,7 @@ from sigma.modifiers import (
     SigmaAllModifier,
     SigmaBase64OffsetModifier,
     SigmaContainsModifier,
+    SigmaWideModifier,
     SigmaWindowsDashModifier,
 )
 
@@ -147,7 +148,7 @@ def test_validator_multiple_modifier():
         category: test
     detection:
         sel:
-            field|base64offset|base64offset|contains|contains: value
+            field|wide|wide|contains|contains: value
         condition: sel
     """)
     assert validator.validate(rule) == [
@@ -156,14 +157,14 @@ def test_validator_multiple_modifier():
             SigmaDetectionItem(
                 "field",
                 [
-                    SigmaBase64OffsetModifier,
-                    SigmaBase64OffsetModifier,
+                    SigmaWideModifier,
+                    SigmaWideModifier,
                     SigmaContainsModifier,
                     SigmaContainsModifier,
                 ],
                 [SigmaString("value")],
             ),
-            {SigmaBase64OffsetModifier, SigmaContainsModifier},
+            {SigmaWideModifier, SigmaContainsModifier},
         )
     ]
 

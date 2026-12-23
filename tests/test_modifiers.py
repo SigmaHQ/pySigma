@@ -1,4 +1,6 @@
 import re
+import time
+
 import pytest
 from base64 import b64encode
 from typing import Union, Sequence, List
@@ -56,7 +58,14 @@ from sigma.types import (
     SigmaTimestampPart,
 )
 from sigma.conditions import ConditionAND
-from sigma.exceptions import SigmaModifiedError, SigmaRuleLocation, SigmaTypeError, SigmaValueError
+from sigma.policy import SigmaPolicy
+from sigma.exceptions import (
+    SigmaModifiedError,
+    SigmaModifierError,
+    SigmaRuleLocation,
+    SigmaTypeError,
+    SigmaValueError,
+)
 
 
 @pytest.fixture
@@ -284,6 +293,54 @@ def test_wide_noascii(dummy_detection_item):
         SigmaWideModifier(dummy_detection_item, [], SigmaRuleLocation("test.yml")).apply(
             SigmaString("foobär")
         )
+
+
+@pytest.mark.parametrize("modifier", ["utf16le", "wide"])
+@pytest.mark.parametrize("value", ["", "foobar", "*foobar*"])
+def test_utf16le_registered_modifier(modifier, value):
+    item = SigmaDetectionItem.from_mapping(f"field|{modifier}", value)
+    assert item.modifiers == [SigmaWideModifier]
+    assert item.value == SigmaDetectionItem.from_mapping("field|wide", value).value
+
+
+@pytest.mark.parametrize("modifier", ["utf16le", "wide"])
+def test_utf16le_base64(modifier):
+    assert SigmaDetectionItem.from_mapping(f"field|{modifier}|base64", "foobar").value == [
+        SigmaString(b64encode("foobar".encode("utf-16le")).decode())
+    ]
+
+
+@pytest.mark.parametrize("modifier", ["utf16le", "wide"])
+def test_utf16le_base64offset(modifier):
+    variants = SigmaDetectionItem.from_mapping(f"field|{modifier}|base64offset", "foobar").value
+    assert variants == [
+        SigmaExpansion(
+            [
+                SigmaString("ZgBvAG8AYgBhAHIA"),
+                SigmaString("YAbwBvAGIAYQByA"),
+                SigmaString("mAG8AbwBiAGEAcg"),
+            ]
+        )
+    ]
+    data = "foobar".encode("utf-16le")
+    for offset, variant in enumerate(variants[0].values):
+        assert str(variant) in b64encode(offset * b"x" + data + b"yyy").decode()
+
+
+@pytest.mark.parametrize("modifier", ["utf16le", "wide"])
+def test_utf16le_validation(modifier):
+    with pytest.raises(SigmaTypeError, match="incompatible.*type"):
+        SigmaDetectionItem.from_mapping(f"field|{modifier}", 123)
+    with pytest.raises(SigmaValueError, match="ascii strings"):
+        SigmaDetectionItem.from_mapping(f"field|{modifier}", "foob\u00e4r")
+
+
+@pytest.mark.parametrize("modifier", ["utf16le", "wide"])
+def test_utf16le_serialization_keeps_wide(modifier):
+    item = SigmaDetectionItem.from_mapping(f"field|{modifier}|base64", "foobar")
+    plain = item.to_plain()
+    assert plain == {"field|wide|base64": "foobar"}
+    assert SigmaDetectionItem.from_mapping(*next(iter(plain.items()))).value == item.value
 
 
 def test_utf16be(dummy_detection_item):
@@ -658,6 +715,13 @@ def test_fieldref(dummy_detection_item):
     ) == SigmaFieldReference("field")
 
 
+def test_fieldref_cased(dummy_detection_item):
+    val = SigmaCaseSensitiveModifier(dummy_detection_item, []).modify(SigmaString("field"))
+    assert SigmaFieldReferenceModifier(dummy_detection_item, []).modify(val) == SigmaFieldReference(
+        "field", cased=True
+    )
+
+
 def test_fieldref_contains(dummy_detection_item):
     fieldref = SigmaFieldReferenceModifier(dummy_detection_item, []).modify(SigmaString("field"))
     assert (
@@ -789,3 +853,63 @@ def test_timestamp_year_modifier(dummy_detection_item):
     assert SigmaTimestampYearModifier(dummy_detection_item, []).modify(
         SigmaNumber(123)
     ) == SigmaTimestampPart(TimestampPart.YEAR, 123)
+
+
+@pytest.mark.parametrize("modifier", ["windash", "base64offset"])
+def test_expanding_modifier_applied_twice(modifier):
+    with pytest.raises(SigmaModifierError, match="can only be applied once"):
+        SigmaDetectionItem.from_mapping(f"field|{modifier}|{modifier}|contains", "-a")
+
+
+@pytest.mark.parametrize("modifier,count", [("wide", 12), ("utf16be", 12), ("base64", 30)])
+def test_modified_value_length_limit(modifier, count):
+    policy = SigmaPolicy(max_modifier_growth=1000)
+    with pytest.raises(SigmaModifierError, match="grow the values by more than 1000 characters"):
+        SigmaDetectionItem.from_mapping("field" + f"|{modifier}" * count, "abc", policy=policy)
+
+
+def test_modified_value_length_limit_default():
+    with pytest.raises(SigmaModifierError, match="grow the values by more than 100000 characters"):
+        SigmaDetectionItem.from_mapping("field" + "|wide" * 20, "abc")
+
+
+def test_modified_value_length_limit_disabled_by_policy():
+    detection_item = SigmaDetectionItem.from_mapping(
+        "field" + "|wide" * 20, "abc", policy=SigmaPolicy(max_modifier_growth=None)
+    )
+    assert len(detection_item.value) == 1
+
+
+def test_modified_value_length_limit_windash_many_values():
+    # Every value expands into 125 variants, 500 values would take about half a minute.
+    started = time.monotonic()
+    with pytest.raises(SigmaModifierError, match="grow the values by more than"):
+        SigmaDetectionItem.from_mapping("field|windash", ["-a -b -c"] * 500)
+    assert time.monotonic() - started < 15
+
+
+def test_modified_value_length_limit_long_values_accepted():
+    # Long values that are not grown by much by the modifiers stay accepted.
+    policy = SigmaPolicy(max_modifier_growth=1000)
+    detection_item = SigmaDetectionItem.from_mapping(
+        "field|contains", ["a" * 5000, "b" * 5000], policy=policy
+    )
+    assert len(detection_item.value) == 2
+
+
+def test_modified_value_length_limit_not_hit_by_single_modifiers():
+    detection_item = SigmaDetectionItem.from_mapping(
+        "field|windash|base64offset|contains", ["-a -b -c", "/x"]
+    )
+    assert len(detection_item.value) == 2
+
+
+def test_modified_value_length_limit_legitimate_rule_accepted():
+    # Typical use of windash and wide with a couple of dozen values.
+    values = [f"-param{i} -other{i} -x" for i in range(10)]
+    detection_item = SigmaDetectionItem.from_mapping("field|windash|contains", values)
+    assert len(detection_item.value) == 10
+    detection_item = SigmaDetectionItem.from_mapping(
+        "field|wide|base64offset|contains", ["abc"] * 50
+    )
+    assert len(detection_item.value) == 50

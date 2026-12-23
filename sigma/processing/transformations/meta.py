@@ -48,8 +48,21 @@ class NestedProcessingTransformation(PreprocessingTransformation):
                 "Nested processing transformation requires an 'items' key."
             )
 
+    def set_pipeline(self, pipeline: "ProcessingPipeline") -> None:
+        """Attach the enclosing pipeline and let the nested pipeline use its policy."""
+        super().set_pipeline(pipeline)
+        self._nested_pipeline.policy = pipeline.policy
+
+    def _clear_pipeline(self) -> None:
+        super()._clear_pipeline()
+        self._nested_pipeline.policy = None
+
     def apply(self, rule: SigmaRule | SigmaCorrelationRule) -> None:
         super().apply(rule)
+        if self._pipeline is not None:
+            # Nested pipelines of nested items are attached before the enclosing pipeline gets
+            # its policy, so refresh it here: apply() runs from the outermost pipeline inwards.
+            self._nested_pipeline.policy = self._pipeline.policy
         self._nested_pipeline.apply(rule)
         if self._pipeline is None:
             raise SigmaConfigurationError("Nested pipeline has not enclosing pipeline.")

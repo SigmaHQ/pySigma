@@ -25,6 +25,9 @@ The effective policy is used by:
 * Jinja template vars loading
 * template path restrictions for YAML or dictionary-defined templates
 * external source placeholder transformations
+* growth limits for rules transformed by detection item transformations
+* limits for the expansion of rules and collections during parsing, condition postprocessing and
+  correlation rule conversion
 
 API
 ---
@@ -57,12 +60,87 @@ Settings
    Enables transformations that load data from local files, HTTP endpoints, or command output.
    These transformations are disabled by default.
 
+``max_rule_elements``
+   Maximum number of detection items and values a detection item transformation may grow a rule
+   to. It is also the maximum number of entries of the ``fields`` and ``group-by`` lists after
+   field name mappings. Defaults to 100,000. ``None`` disables the limit. The value must be a
+   positive integer or ``None``, otherwise a ``SigmaPolicyError`` is raised.
+
+``max_rule_string_length``
+   Maximum total length in characters of the string values a detection item transformation may
+   grow a rule to. Defaults to 1,000,000. ``None`` disables the limit. The value must be a
+   positive integer or ``None``, otherwise a ``SigmaPolicyError`` is raised. Both limits are
+   absolute limits for a whole rule, see :doc:`/reference/transformations` for the details.
+
+``max_collection_expansion``
+   Maximum number of nodes that the ``global`` and ``repeat`` collection actions may add to a
+   collection by merging documents into the following rules. Defaults to 500,000 (about one
+   second of parse time). ``None`` disables the limit. The value must be a positive integer or
+   ``None``, otherwise a ``SigmaPolicyError`` is raised. Applies to ``SigmaCollection.from_dicts``,
+   ``from_yaml`` and ``load_ruleset`` called with this policy, see :doc:`/reference/collection`.
+
+``max_condition_nodes``
+   Maximum number of condition tree nodes that a rule may create by referencing detections
+   multiple times, in addition to one reference to each detection. Only multiple references
+   multiply the values of a detection, a single reference to a detection with many values doesn't
+   count. Defaults to 50,000. ``None`` disables the limit. The value must be a positive integer
+   or ``None``. Applies to the policy that the rule was parsed with, see
+   :doc:`/reference/rules`.
+
+``max_correlation_query_length``
+   Maximum total length in characters of the converted queries of the rules that a correlation
+   rule references. Defaults to 10,000,000. ``None`` disables the limit. The value must be a
+   positive integer or ``None``. The limit is applied by ``TextQueryBackend`` based backends
+   only. Backends that are not based on it must implement their own limit. It is read from the
+   policy of the processing pipeline of the backend, see :doc:`/reference/correlations`.
+
+``max_modifier_growth``
+   Maximum number of characters that the modifiers of a detection item may add to the total
+   length of its string values. Defaults to 100,000. ``None`` disables the limit. The value must
+   be a positive integer or ``None``. Applies to the policy that the rule was parsed with, see
+   :doc:`/reference/modifiers`.
+
+``max_query_size``
+   Maximum length in characters of a query that results from a query postprocessing item.
+   The size is checked after each postprocessing item, including nested items, ``template`` and
+   ``simple_template`` items. The output of ``replace`` items and the formatted fields of
+   ``simple_template`` items are checked while they are built. Defaults to 10,000,000. ``None``
+   disables the limit. The value must be a positive integer or ``None``.
+
+``max_output_size``
+   Maximum length in characters of the output that results from a finalizer. The size is checked
+   after each finalizer, including nested finalizers and ``template`` finalizers. The ``concat``
+   finalizer checks the resulting size before it concatenates. Defaults to 100,000,000. ``None``
+   disables the limit. The value must be a positive integer or ``None``.
+
+If two pipelines with different policies are added, the stricter limit wins: the smaller value is
+used for each of the eight limits above independently and ``None`` (no limit) counts as infinity,
+so ``None`` and 500 result in 500 and 100 and 500 in 100. This doesn't depend on the order of the
+pipelines. Policy differences in other settings are handled as before.
+
+The ``indent`` of the ``json`` finalizer must be an integer between 0 and 16 or a string of at
+most 16 characters. The width and precision of format specifications in simple templates and
+query expressions (e.g. ``{id:>1000}``) is limited to 1000.
+
+.. note::
+
+   The output size limits check the *result* of postprocessing items and finalizers. Where an
+   item can build its result incrementally (``replace``, ``simple_template``) the limit is
+   enforced while the result is built, otherwise after the result exists. In particular, the
+   limits do **not** restrict the memory and CPU time that a Jinja ``template`` or finalizer
+   uses while it is rendered (e.g. ``{{ 'x' * 1000000000 }}`` is only rejected after the string
+   was allocated), and they are no time limit. Do not run templates from untrusted pipelines
+   without additional resource limits of the process.
+
 Effective Policy Resolution
 ---------------------------
 
 Processing components prefer the policy attached to the active
 ``ProcessingPipeline`` and fall back to ``sigma.policy.default_policy`` only when no explicit policy
-was provided.
+was provided. Parsing of rules and collections happens without a pipeline. These components use
+the ``policy`` parameter of ``SigmaCollection.from_dicts``, ``SigmaCollection.from_yaml``,
+``SigmaCollection.load_ruleset``, ``SigmaRule.from_yaml`` and ``SigmaRule.from_dict`` and fall
+back to ``sigma.policy.default_policy``.
 
 pySigma ships with these predefined profiles:
 

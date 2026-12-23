@@ -1,7 +1,13 @@
 import pytest
 from sigma.backends.test import TextQueryTestBackend
 from sigma.collection import SigmaCollection
-from sigma.exceptions import SigmaBackendError, SigmaConversionError
+from sigma.exceptions import (
+    SigmaBackendError,
+    SigmaConversionError,
+    SigmaFeatureNotSupportedByBackendError,
+    SigmaRuleLocation,
+)
+from sigma.policy import SigmaPolicy
 from sigma.processing.pipeline import ProcessingPipeline, QueryPostprocessingItem
 from sigma.processing.postprocessing import EmbedQueryTransformation
 from .test_conversion_base import test_backend
@@ -509,6 +515,43 @@ def test_correlation_not_supported(monkeypatch, test_backend, event_count_correl
         test_backend.convert(event_count_correlation_rule)
 
 
+def test_correlation_not_supported_collect_errors(
+    monkeypatch, test_backend, event_count_correlation_rule
+):
+    monkeypatch.setattr(test_backend, "correlation_methods", None)
+    test_backend.collect_errors = True
+    correlation_rule = event_count_correlation_rule.rules[1]
+    correlation_rule.source = SigmaRuleLocation("correlation.yml")
+
+    assert test_backend.convert(event_count_correlation_rule) == []
+    assert len(test_backend.errors) == 1
+    rule, error = test_backend.errors[0]
+    assert rule == correlation_rule
+    assert isinstance(error, SigmaFeatureNotSupportedByBackendError)
+    assert error.source == SigmaRuleLocation("correlation.yml")
+
+
+def test_correlation_not_supported_raises_with_location(
+    monkeypatch, test_backend, event_count_correlation_rule
+):
+    monkeypatch.setattr(test_backend, "correlation_methods", None)
+    event_count_correlation_rule.rules[1].source = SigmaRuleLocation("correlation.yml")
+    with pytest.raises(
+        SigmaFeatureNotSupportedByBackendError, match="Backend does not support correlation rules"
+    ) as error:
+        test_backend.convert(event_count_correlation_rule)
+    assert error.value.source == SigmaRuleLocation("correlation.yml")
+
+
+def test_correlation_method_not_supported_collect_errors(
+    test_backend, event_count_correlation_rule
+):
+    test_backend.collect_errors = True
+    assert test_backend.convert(event_count_correlation_rule, correlation_method="invalid") == []
+    assert len(test_backend.errors) == 1
+    assert isinstance(test_backend.errors[0][1], SigmaConversionError)
+
+
 def test_correlation_method_not_supported(test_backend, event_count_correlation_rule):
     with pytest.raises(SigmaConversionError, match="Correlation method 'invalid' is not supported"):
         test_backend.convert(event_count_correlation_rule, correlation_method="invalid")
@@ -575,6 +618,66 @@ def test_correlation_subqueries_finalization(monkeypatch, event_count_correlatio
     assert test_backend.convert(event_count_correlation_rule) == ["""[ [ EventID=4625 ]
 | aggregate window=5min count() as event_count by TargetUserName, TargetDomainName, fieldB
 | where event_count >= 10 ]"""]
+
+
+@pytest.fixture
+def generated_event_count_correlation_rule():
+    return SigmaCollection.from_yaml("""
+title: Failed logon
+name: failed_logon
+status: test
+logsource:
+    product: windows
+    service: security
+detection:
+    selection:
+        EventID: 4625
+    condition: selection
+---
+title: Multiple failed logons
+status: test
+correlation:
+    type: event_count
+    rules:
+        - failed_logon
+    generate: true
+    group-by:
+        - TargetUserName
+    timespan: 5m
+    condition:
+        gte: 10
+            """)
+
+
+def test_correlation_generated_rule_output_is_finalized(
+    test_backend, generated_event_count_correlation_rule
+):
+    # With generate: true the referenced rule is also output on its own, so that output gets the
+    # output format finalization, while the query embedded in the correlation does not.
+    assert test_backend.convert(generated_event_count_correlation_rule, "test") == [
+        "[ EventID=4625 ]",
+        """[ EventID=4625
+| aggregate window=5min count() as event_count by TargetUserName
+| where event_count >= 10 ]""",
+    ]
+
+
+def test_correlation_generated_rule_output_is_postprocessed(
+    generated_event_count_correlation_rule,
+):
+    test_backend = TextQueryTestBackend(
+        ProcessingPipeline(
+            postprocessing_items=[
+                QueryPostprocessingItem(EmbedQueryTransformation(prefix="[ ", suffix=" ]"))
+            ]
+        )
+    )
+    assert test_backend.convert(generated_event_count_correlation_rule) == [
+        "[ EventID=4625 ]",
+        """[ EventID=4625
+| aggregate window=5min count() as event_count by TargetUserName
+| where event_count >= 10 ]""",
+    ]
 
 
 # Tests for new correlation types: value_sum, value_avg, value_percentile
@@ -1260,3 +1363,72 @@ correlation:
 
     # Verify no results were returned (both rule and correlation skipped)
     assert len(result) == 0
+
+
+def nested_correlation_collection(levels: int) -> SigmaCollection:
+    """Two correlation rules per level, each referencing both rules of the level below."""
+    documents = [f"""title: base {name}
+name: {name}0
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+""" for name in ("a", "b")]
+    for level in range(1, levels + 1):
+        for name in ("a", "b"):
+            documents.append(f"""title: level {level} {name}
+name: {name}{level}
+correlation:
+    type: event_count
+    rules:
+        - a{level - 1}
+        - b{level - 1}
+    group-by:
+        - User
+    timespan: 1m
+    condition:
+        gte: 1
+""")
+    return SigmaCollection.from_yaml("---\n".join(documents))
+
+
+def small_query_backend(max_length: int | None = 10000) -> TextQueryTestBackend:
+    pipeline = ProcessingPipeline(policy=SigmaPolicy(max_correlation_query_length=max_length))
+    return TextQueryTestBackend(processing_pipeline=pipeline)
+
+
+def test_correlation_nested_query_length_limit():
+    with pytest.raises(SigmaConversionError, match="maximum total length of 10000 characters"):
+        small_query_backend().convert(nested_correlation_collection(10))
+
+
+def test_correlation_nested_query_length_below_limit():
+    queries = small_query_backend().convert(nested_correlation_collection(3))
+    assert len(queries) == 2
+
+
+def test_correlation_nested_query_length_limit_disabled():
+    queries = small_query_backend(None).convert(nested_correlation_collection(10))
+    assert len(queries) == 2
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_correlation_nested_query_length_limit_of_merged_pipelines(order):
+    pipelines = [
+        ProcessingPipeline(policy=SigmaPolicy(max_correlation_query_length=max_length))
+        for max_length in (None, 10000)
+    ][::order]
+    merged = pipelines[0] + pipelines[1]
+    assert merged.resolve_policy().max_correlation_query_length == 10000
+    backend = TextQueryTestBackend(processing_pipeline=merged)
+    with pytest.raises(SigmaConversionError, match="maximum total length of 10000 characters"):
+        backend.convert(nested_correlation_collection(10))
+    assert backend.last_processing_pipeline.resolve_policy().max_correlation_query_length == 10000
+
+
+def test_correlation_nested_query_length_default_limit():
+    # Each nesting level doubles the query, the default limit stops this early.
+    with pytest.raises(SigmaConversionError, match="maximum total length of 10000000 characters"):
+        TextQueryTestBackend().convert(nested_correlation_collection(40))

@@ -29,7 +29,7 @@ from sigma.modifiers import (
 )
 from sigma.processing.tracking import ProcessingItemTrackingMixin
 from sigma.rule.base import check_alias_expansion
-from sigma.types import SigmaNull, SigmaString, SigmaType, sigma_type
+from sigma.types import SigmaExpansion, SigmaNull, SigmaString, SigmaType, sigma_type
 
 if TYPE_CHECKING:
     from sigma.processing.pipeline import ProcessingItemBase
@@ -93,23 +93,58 @@ class SigmaDetectionItem(ProcessingItemTrackingMixin, ParentChainMixin):
         """
         Applies modifiers to detection and values
         """
+        from sigma.policy import default_policy
+
+        max_growth = (self.policy or default_policy).max_modifier_growth
         applied_modifiers: list[type[SigmaModifier[Any, Any]]] = list()
+        original_length = length = self._values_length(self.value)
+
+        def check_growth() -> None:
+            if max_growth is not None and length - original_length > max_growth:
+                raise sigma_exceptions.SigmaModifierError(
+                    f"Modifiers grow the values by more than {max_growth} characters",
+                    source=self.source,
+                )
+
         for modifier in self.modifiers:
             modifier_instance = modifier(self, applied_modifiers, self.source)
             if isinstance(
                 modifier_instance, SigmaValueModifier
             ):  # Value modifiers are applied to each value separately
-                self.value = [item for val in self.value for item in modifier_instance.apply(val)]
+                modified_values: list[SigmaType] = []
+                for val in self.value:
+                    new_values = modifier_instance.apply(val)
+                    modified_values.extend(new_values)
+                    if max_growth is not None:  # reject growth early, while modifying the values
+                        length += self._values_length(new_values) - self._values_length([val])
+                        check_growth()
+                self.value = modified_values
             elif isinstance(
                 modifier_instance, SigmaListModifier
             ):  # List modifiers are applied to the whole value list at once
                 self.value = modifier_instance.apply(self.value)
+                if max_growth is not None:
+                    length = self._values_length(self.value)
+                    check_growth()
             else:  # pragma: no cover
                 raise SigmaTypeError(
                     "Instance of SigmaValueModifier or SigmaListModifier was expected",
                     source=self.source,
                 )  # This should only happen if wrong mapping is defined, therefore no test for this case
             applied_modifiers.append(modifier)
+
+    @staticmethod
+    def _values_length(values: list[SigmaType]) -> int:
+        """Total length of all string values, including values of expansions."""
+        total_length = 0
+        stack: list[SigmaType] = list(values)
+        while stack:
+            val = stack.pop()
+            if isinstance(val, SigmaExpansion):
+                stack.extend(val.values)
+            elif isinstance(val, SigmaString):
+                total_length += len(val)
+        return total_length
 
     @classmethod
     def from_mapping(
@@ -145,13 +180,24 @@ class SigmaDetectionItem(ProcessingItemTrackingMixin, ParentChainMixin):
         else:
             val_list = val
 
+        # Regular expressions are kept as raw strings, so they must be strings in the rule. Other
+        # types are rejected instead of converted because the conversion would be lossy, e.g. YAML
+        # true would become "True" and 1.50 would become "1.5".
+        if SigmaRegularExpressionModifier in modifiers:
+            for v in val_list:
+                if not isinstance(v, str):
+                    raise sigma_exceptions.SigmaTypeError(
+                        "Regular expression modifier requires a string value, got "
+                        + f"{type(v).__name__} value '{v}'. Quote the value to use it as "
+                        + "regular expression.",
+                        source=source,
+                    )
+
         # Map Python types to Sigma typing classes
         sigma_val = [
             (
-                SigmaString.from_str(
-                    cast("str", v),
-                )  # The string type is ensured previously by the 're' modifier.
-                if SigmaRegularExpressionModifier in modifiers
+                SigmaString.from_str(v)
+                if SigmaRegularExpressionModifier in modifiers and isinstance(v, str)
                 else sigma_type(v)
             )
             for v in val_list
@@ -360,7 +406,14 @@ class SigmaDetection(ParentChainMixin):
     def to_plain(
         self: Self,
     ) -> SigmaDetectionPlainTypes:
-        """Returns a dictionary or list representation of the detection."""
+        """
+        Returns a dictionary or list representation of the detection.
+
+        AND-linked detection items become a dictionary, OR-linked ones a list. Detections created
+        by processing may contain structures without a representation in a Sigma rule, for example
+        several AND-linked sub-detections. For these a SigmaValueError is raised instead of
+        returning a representation with a different meaning.
+        """
         self_detection_item_types = {
             type(detection_item) for detection_item in self.detection_items
         }
@@ -383,6 +436,26 @@ class SigmaDetection(ParentChainMixin):
         if self_detection_item_types == {
             SigmaDetection
         }:  # if the items are SigmaDetections, they originate from a list and therefore must not be merged.
+            if self.item_linking is ConditionAND and len(detection_items) > 1:
+                # A list means OR in Sigma, so AND-linked sub-detections can't be returned as one.
+                # Parsed rules don't contain such detections, but processing can create them, e.g. a
+                # field mapping of several fields of one selection to multiple fields each.
+                raise sigma_exceptions.SigmaValueError(
+                    "Can't convert detection into plain value because it links several sub-detections with AND, which can't be expressed in a Sigma rule.",
+                    source=self.source,
+                )
+            # A sub-detection converted into a list stands for OR-linked alternatives. They are
+            # inserted into this list instead of nesting lists, which Sigma rules don't use.
+            flattened: list[Any] = []
+            for detection_item_converted in detection_items:
+                if isinstance(detection_item_converted, list):
+                    flattened.extend(detection_item_converted)
+                else:
+                    flattened.append(detection_item_converted)
+            return flattened
+        elif self.item_linking is ConditionOR and len(detection_items) > 1:
+            # OR-linked detection items, e.g. created by a field mapping of one field to multiple
+            # fields. Merging them into a dict would turn the OR into an AND, while a list keeps it.
             return detection_items
         else:  # SigmaDetectionItems must be merged into a dict, where they originally were created from.
             detection_items_types = {  # create set of types for decision what has to be returned

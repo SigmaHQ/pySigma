@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from typing import Self
 from typing import ClassVar, cast
+from uuid import UUID
 from pyparsing import (
     Word,
     alphas,
@@ -82,6 +83,15 @@ class SigmaRuleReference:
             sigma_exceptions.SigmaRuleNotFoundError: If the referenced rule cannot be found in the given rule collection.
         """
         self.rule = rule_collection[self.reference]
+
+    def refers_to(self, rule: SigmaRule | SigmaCorrelationRule) -> bool:
+        """Check if this is a reference to the given rule, by its name or by its identifier."""
+        if self.reference == rule.name:
+            return True
+        try:
+            return rule.id is not None and UUID(self.reference) == rule.id
+        except ValueError:  # the reference is a name
+            return False
 
     @classmethod
     def from_parsed(cls, s: str, l: int, t: ParseResults) -> list["SigmaRuleReference"]:

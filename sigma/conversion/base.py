@@ -2703,7 +2703,7 @@ class TextQueryBackend(Backend):
                     )
                     for alias in aliases
                     for alias_rule_reference, field in alias.mapping.items()
-                    if alias_rule_reference == rule_reference
+                    if alias_rule_reference.refers_to(rule_reference.rule)
                 )
             )
 

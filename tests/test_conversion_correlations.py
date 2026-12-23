@@ -1283,6 +1283,55 @@ correlation:
 | where value_count >= 10"""]
 
 
+LOGON_RULE_IDS = (
+    "8a5b6a14-9f0a-4c31-8f6e-1b6f4e3f0a11",
+    "8a5b6a14-9f0a-4c31-8f6e-1b6f4e3f0a12",
+)
+LOGON_RULE_NAMES = ("failed_logon", "successful_logon")
+
+
+@pytest.mark.parametrize(
+    "rules, alias_rules",
+    [
+        (LOGON_RULE_NAMES, LOGON_RULE_NAMES),
+        (LOGON_RULE_IDS, LOGON_RULE_IDS),
+        (LOGON_RULE_IDS, LOGON_RULE_NAMES),
+        (LOGON_RULE_NAMES, LOGON_RULE_IDS),
+        (LOGON_RULE_IDS, tuple(rule_id.upper() for rule_id in LOGON_RULE_IDS)),
+    ],
+    ids=["names", "ids", "ids-names", "names-ids", "ids-uppercase"],
+)
+def test_correlation_alias_rule_references(test_backend, rules, alias_rules):
+    """An alias applies to a rule regardless of whether the rule is referenced by name or id."""
+    collection = SigmaCollection.from_dicts(
+        [
+            {
+                "title": name,
+                "name": name,
+                "id": rule_id,
+                "logsource": {"category": "test"},
+                "detection": {"selection": {"Event": name}, "condition": "selection"},
+            }
+            for name, rule_id in zip(LOGON_RULE_NAMES, LOGON_RULE_IDS)
+        ]
+        + [
+            {
+                "title": "Successful logon after failed logon",
+                "correlation": {
+                    "type": "temporal_ordered",
+                    "rules": list(rules),
+                    "group-by": ["user"],
+                    "timespan": "5m",
+                    "aliases": {"user": dict(zip(alias_rules, ("TargetUser", "LogonUser")))},
+                },
+            }
+        ]
+    )
+    query = test_backend.convert(collection)[0]
+    assert 'set event_type="failed_logon" | set user=TargetUser' in query
+    assert 'set event_type="successful_logon" | set user=LogonUser' in query
+
+
 def test_correlation_alias_mapping_field_is_escaped(test_backend):
     rule_collection = SigmaCollection.from_yaml("""
 title: Rule one

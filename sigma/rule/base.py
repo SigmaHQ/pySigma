@@ -141,6 +141,53 @@ def check_alias_expansion(
     return expanded.get(id(obj), 1)
 
 
+_LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+
+# Number of characters shown on each side of a lone surrogate in the error message.
+_SURROGATE_CONTEXT = 20
+
+
+def check_lone_surrogates(
+    obj: Any,
+    error_class: type[sigma_exceptions.SigmaError] = sigma_exceptions.SigmaError,
+    source: sigma_exceptions.SigmaRuleLocation | None = None,
+) -> None:
+    """
+    Raise error_class if a string in the parsed YAML structure obj, including the keys of
+    mappings, contains a lone surrogate (U+D800 to U+DFFF).
+
+    The YAML escape ``"\\uD800"`` gives such a string. It can't be encoded as UTF-8, so regular
+    expression matching with RE2, the encoding modifiers and writing the converted query would
+    raise UnicodeEncodeError, which isn't a SigmaError. Visits every container and searches every
+    long string once, no matter how often aliases reference it, and therefore runs in time linear
+    in the size of the parsed structure.
+    """
+    visited: set[int] = set()  # ids of containers and long strings
+    stack: list[Any] = [obj]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            if len(node) >= ALIAS_EXPANSION_CHARS_PER_NODE:
+                if id(node) in visited:
+                    continue
+                visited.add(id(node))
+            match = _LONE_SURROGATE_RE.search(node)
+            if match is not None:
+                start = max(0, match.start() - _SURROGATE_CONTEXT)
+                raise error_class(
+                    f"Text {node[start : match.end() + _SURROGATE_CONTEXT]!r} contains the lone "
+                    f"surrogate U+{ord(match[0]):04X}, which can't be encoded as UTF-8",
+                    source=source,
+                )
+        elif isinstance(node, _YAML_CONTAINER_TYPES) and id(node) not in visited:
+            visited.add(id(node))
+            if isinstance(node, dict):
+                stack.extend(node.keys())
+                stack.extend(node.values())
+            else:
+                stack.extend(node)
+
+
 @dataclass
 class SigmaRuleBase:
     title: str = ""
@@ -235,6 +282,31 @@ class SigmaRuleBase:
         """
         try:
             check_alias_expansion(rule, error_class, source)
+        except sigma_exceptions.SigmaError as e:
+            if not collect_errors:
+                raise
+            return e
+        return None
+
+    @classmethod
+    def document_error(
+        cls: type[Self],
+        rule: Any,
+        collect_errors: bool = False,
+        source: SigmaRuleLocation | None = None,
+        error_class: type[SigmaError] = sigma_exceptions.SigmaError,
+    ) -> SigmaError | None:
+        """
+        Check the whole parsed document before any part of it is parsed: with
+        :meth:`alias_expansion_error` first, then with :func:`check_lone_surrogates`. Raise the
+        error if collect_errors is False, else return it. The from_dict methods return an object
+        that only carries this error.
+        """
+        error = cls.alias_expansion_error(rule, collect_errors, source, error_class)
+        if error is not None:
+            return error
+        try:
+            check_lone_surrogates(rule, error_class, source)
         except sigma_exceptions.SigmaError as e:
             if not collect_errors:
                 raise

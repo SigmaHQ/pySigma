@@ -1136,3 +1136,29 @@ def test_sigmafilter_collect_errors_false_raises():
     """Without collect_errors the first recognized error is raised as a SigmaError."""
     with pytest.raises(SigmaLogsourceError):
         SigmaFilter.from_dict({"title": "Test"}, collect_errors=False)
+
+
+def test_filter_without_logsource_is_not_applied():
+    """A filter whose log source is missing carries an error and must not break the other rules."""
+    collection = SigmaCollection.from_yaml(
+        """
+title: Rule
+logsource:
+    category: test
+detection:
+    sel:
+        field: value
+    condition: sel
+---
+title: Filter
+filter:
+    rules: any
+    excluded:
+        user: admin
+    condition: not excluded
+""",
+        collect_errors=True,
+    )
+    assert [type(e) for e in collection.errors] == [SigmaLogsourceError]
+    assert len(collection.rules) == 1
+    assert list(collection.rules[0].detection.detections) == ["sel"]

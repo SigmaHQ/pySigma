@@ -708,6 +708,25 @@ detection:
         assert len(self._match(yaml_str, {"field": None})) == 0
         assert len(self._match(yaml_str, {"field": True})) == 0
 
+    @pytest.mark.parametrize("value", ["9007199254740993", "9007199254740993.0"])
+    def test_large_whole_number_string_value(self, value):
+        # 2**53 + 1 is not representable as float and must not be rounded to 2**53.
+        yaml_str = """
+title: Test
+name: test
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        Bytes{modifier}: 9007199254740992
+    condition: selection
+"""
+        assert len(self._match(yaml_str.format(modifier="|gt"), {"Bytes": value})) == 1
+        assert len(self._match(yaml_str.format(modifier="|lte"), {"Bytes": value})) == 0
+        assert len(self._match(yaml_str.format(modifier=""), {"Bytes": value})) == 0
+
     def test_compare_missing_field(self):
         yaml_str = """
 title: Test

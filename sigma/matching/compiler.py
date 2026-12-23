@@ -474,10 +474,13 @@ def _to_number(value: Any) -> Any:
     """
     if not isinstance(value, str):
         return value
-    try:
-        return int(value)
-    except ValueError:
-        pass
+    # Parse whole numbers as int, also if written like "42.0": float() rounds large ones.
+    whole, _, fraction = value.strip().partition(".")
+    if not fraction.strip("0"):
+        try:
+            return int(whole)
+        except ValueError:
+            pass
     try:
         return float(value)
     except ValueError:

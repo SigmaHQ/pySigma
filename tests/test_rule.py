@@ -1,4 +1,5 @@
 import pytest
+import yaml
 from datetime import date, datetime
 from uuid import UUID
 from sigma import conditions
@@ -1974,10 +1975,12 @@ def test_sigmarule_to_dict(sigma_rule: SigmaRule):
         {"license": "MIT"},
         {"taxonomy": "custom"},
         {
+            "license": "MIT",
+            "taxonomy": "on",
             "related": [
-                {"id": "65048a0f-1636-43fd-ac6c-6c40633a481d", "type": "derived"},
                 {"id": "65c4e7a8-f59f-4c23-9035-aabe1a633583", "type": "similar"},
-            ]
+                {"id": "65048a0f-1636-43fd-ac6c-6c40633a481d", "type": "derived"},
+            ],
         },
         {"related": []},
         {},
@@ -1994,6 +1997,7 @@ def test_sigmarule_metadata_round_trip(metadata):
     exported = rule.to_dict()
     assert exported == definition
     assert SigmaRule.from_dict(exported) == rule
+    assert SigmaRule.from_yaml(yaml.safe_dump(exported)).to_dict() == definition
 
 
 @pytest.mark.parametrize("taxonomy", [["custom"], "", "\t"])

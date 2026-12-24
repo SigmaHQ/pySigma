@@ -418,6 +418,26 @@ class SigmaCorrelationFieldAlias:
     alias: str
     mapping: dict[SigmaRuleReference, str]
 
+    def field_of(self: Self, rule: SigmaRule | SigmaCorrelationRule) -> str | None:
+        """
+        Get the field that the alias stands for in the events of the given rule.
+
+        Returns:
+            The field name, or None if the alias isn't defined for the rule.
+
+        Raises:
+            sigma_exceptions.SigmaCorrelationRuleError: If the rule is listed by its name and by its identifier with different fields.
+        """
+        fields = {
+            field_name for rule_ref, field_name in self.mapping.items() if rule_ref.refers_to(rule)
+        }
+        if len(fields) > 1:
+            raise sigma_exceptions.SigmaCorrelationRuleError(
+                f"Alias '{self.alias}' has different fields for the same rule '{rule.name or rule.id}': "
+                + ", ".join(sorted(fields))
+            )
+        return fields.pop() if fields else None
+
     def resolve_rule_references(self: Self, rule_collection: SigmaCollection) -> None:
         """
         Resolves all rule references in the mapping property to actual Sigma rules.

@@ -4,6 +4,7 @@ from sigma.collection import SigmaCollection
 from sigma.exceptions import (
     SigmaBackendError,
     SigmaConversionError,
+    SigmaCorrelationRuleError,
     SigmaFeatureNotSupportedByBackendError,
     SigmaRuleLocation,
 )
@@ -1290,20 +1291,9 @@ LOGON_RULE_IDS = (
 LOGON_RULE_NAMES = ("failed_logon", "successful_logon")
 
 
-@pytest.mark.parametrize(
-    "rules, alias_rules",
-    [
-        (LOGON_RULE_NAMES, LOGON_RULE_NAMES),
-        (LOGON_RULE_IDS, LOGON_RULE_IDS),
-        (LOGON_RULE_IDS, LOGON_RULE_NAMES),
-        (LOGON_RULE_NAMES, LOGON_RULE_IDS),
-        (LOGON_RULE_IDS, tuple(rule_id.upper() for rule_id in LOGON_RULE_IDS)),
-    ],
-    ids=["names", "ids", "ids-names", "names-ids", "ids-uppercase"],
-)
-def test_correlation_alias_rule_references(test_backend, rules, alias_rules):
-    """An alias applies to a rule regardless of whether the rule is referenced by name or id."""
-    collection = SigmaCollection.from_dicts(
+def logon_correlation(rules, user):
+    """Two logon rules and their correlation by an alias with the given fields."""
+    return SigmaCollection.from_dicts(
         [
             {
                 "title": name,
@@ -1322,14 +1312,48 @@ def test_correlation_alias_rule_references(test_backend, rules, alias_rules):
                     "rules": list(rules),
                     "group-by": ["user"],
                     "timespan": "5m",
-                    "aliases": {"user": dict(zip(alias_rules, ("TargetUser", "LogonUser")))},
+                    "aliases": {"user": user},
                 },
             }
         ]
     )
+
+
+@pytest.mark.parametrize(
+    "rules, alias_rules",
+    [
+        (LOGON_RULE_NAMES, LOGON_RULE_NAMES),
+        (LOGON_RULE_IDS, LOGON_RULE_IDS),
+        (LOGON_RULE_IDS, LOGON_RULE_NAMES),
+        (LOGON_RULE_NAMES, LOGON_RULE_IDS),
+        (LOGON_RULE_IDS, tuple(rule_id.upper() for rule_id in LOGON_RULE_IDS)),
+    ],
+    ids=["names", "ids", "ids-names", "names-ids", "ids-uppercase"],
+)
+def test_correlation_alias_rule_references(test_backend, rules, alias_rules):
+    """An alias applies to a rule regardless of whether the rule is referenced by name or id."""
+    collection = logon_correlation(rules, dict(zip(alias_rules, ("TargetUser", "LogonUser"))))
     query = test_backend.convert(collection)[0]
     assert 'set event_type="failed_logon" | set user=TargetUser' in query
     assert 'set event_type="successful_logon" | set user=LogonUser' in query
+
+
+@pytest.mark.parametrize("name_first", [True, False], ids=["name-first", "id-first"])
+@pytest.mark.parametrize("rules", [LOGON_RULE_NAMES, LOGON_RULE_IDS], ids=["names", "ids"])
+def test_correlation_alias_rule_listed_twice(test_backend, rules, name_first):
+    """A rule can be listed by its name and by its id in an alias, but not with different fields."""
+
+    def user(field_by_name, field_by_id):
+        fields = [(LOGON_RULE_NAMES[0], field_by_name), (LOGON_RULE_IDS[0], field_by_id)]
+        return dict((fields if name_first else fields[::-1]) + [(LOGON_RULE_NAMES[1], "LogonUser")])
+
+    query = test_backend.convert(logon_correlation(rules, user("TargetUser", "TargetUser")))[0]
+    assert query.count("set user=TargetUser") == 1
+    with pytest.raises(
+        SigmaCorrelationRuleError,
+        match="Alias 'user' has different fields for the same rule 'failed_logon': SubjectUser, TargetUser",
+    ):
+        test_backend.convert(logon_correlation(rules, user("TargetUser", "SubjectUser")))
 
 
 def test_correlation_alias_mapping_field_is_escaped(test_backend):

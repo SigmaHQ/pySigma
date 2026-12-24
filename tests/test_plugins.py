@@ -16,6 +16,8 @@ from sigma.pipelines.test import dummy_test_pipeline
 import importlib.metadata
 from packaging.specifiers import Specifier
 import pytest
+import requests
+import json
 
 from sigma.processing.pipeline import ProcessingItem, ProcessingPipeline
 from tests.test_processing_pipeline import TransformationAppend
@@ -403,3 +405,22 @@ def test_sigma_plugin_directory_get_plugins_compatible(
     sigma_plugin = SigmaPlugin.from_dict(sigma_plugin_dict_incompatible)
     plugin_directory.register_plugin(sigma_plugin)
     assert plugin_directory.get_plugins(compatible_only=True) < plugin_directory.get_plugins()
+
+
+@pytest.mark.parametrize(
+    "kwargs, expected",
+    [({"timeout": 7}, 7), ({"timeout": None}, None), ({}, (3.05, 10))],
+)
+def test_sigma_plugin_directory_from_url(kwargs, expected, monkeypatch):
+    calls = []
+
+    def get(url: str, *args: Any, **kwargs: Any) -> requests.Response:
+        calls.append(kwargs)
+        response = requests.Response()
+        response.status_code = 200
+        response._content = json.dumps({"plugins": {}}).encode("utf-8")
+        return response
+
+    monkeypatch.setattr(requests, "get", get)
+    SigmaPluginDirectory.from_url("https://example.com/plugins.json", **kwargs)
+    assert calls[0]["timeout"] == expected

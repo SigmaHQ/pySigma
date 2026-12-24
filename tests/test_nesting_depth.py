@@ -220,6 +220,7 @@ def test_condition_depth_limit_applies_to_cached_parse_tree() -> None:
         ("((sel))", 0),
         ("1 of sel*", 0),
         ("not sel", 1),
+        ("not sel and not not sel", 3),
         ("sel and sel and sel and sel", 1),
         ("sel or sel and not sel", 3),
         ("sel and (sel or not 1 of sel*) and sel", 3),

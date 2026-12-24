@@ -25,6 +25,11 @@ The operators ``and``, ``or`` and ``not`` of an extended condition may be nested
 :doc:`/reference/rules`. Exceeding the limit raises a ``SigmaCorrelationConditionError`` when the
 correlation rule is parsed, and so does a condition that is nested too deeply for the parser.
 
+The limit applies to correlation rules that are loaded from YAML or from dicts. A
+``SigmaExtendedCorrelationCondition`` that is created directly in Python is trusted and its depth
+isn't checked. If it is nested very deeply, further steps like the conversion can raise a
+``RecursionError``.
+
 SigmaCorrelationRule
 --------------------
 

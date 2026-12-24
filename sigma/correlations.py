@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import InitVar, dataclass, field
+from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -268,6 +268,10 @@ class SigmaExtendedCorrelationCondition:
     """
     Extended correlation condition supporting boolean expressions with 'and', 'or', and 'not' operators.
     Uses pyparsing to parse the condition string into a structured representation.
+
+    The nesting depth of the operators isn't limited here: SigmaCorrelationRule.from_dict checks it
+    when a correlation rule is loaded. A condition that is created directly in Python is trusted. If
+    it is nested very deeply, further steps like the conversion can raise a RecursionError.
     """
 
     expression: str
@@ -275,16 +279,9 @@ class SigmaExtendedCorrelationCondition:
     _parsed: CorrelationConditionItem | SigmaRuleReference = field(
         init=False, repr=False, compare=False
     )
-    # Only used for the check of the nesting depth and not stored
-    policy: InitVar["SigmaPolicy | None"] = None
 
-    def __post_init__(self: Self, policy: "SigmaPolicy | None") -> None:
-        """
-        Parse and validate the extended condition expression. Its operators may be nested at most
-        max_condition_depth (limit of the policy) levels deep.
-        """
-        from sigma.policy import default_policy
-
+    def __post_init__(self: Self) -> None:
+        """Parse and validate the extended condition expression."""
         try:
             self._parsed = self.parse(self.expression)
         except ParseException as e:
@@ -297,12 +294,6 @@ class SigmaExtendedCorrelationCondition:
                 "Extended condition expression is nested too deeply to be parsed",
                 source=self.source,
             ) from None
-        limit = (policy or default_policy).max_condition_depth
-        if limit is not None and condition_depth(self._parsed, (CorrelationConditionItem,)) > limit:
-            raise sigma_exceptions.SigmaCorrelationConditionError(
-                f"Extended condition expression is nested more than {limit} levels deep",
-                source=self.source,
-            )
 
     @classmethod
     def parse(cls, expression: str) -> CorrelationConditionItem | SigmaRuleReference:
@@ -749,10 +740,25 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
                     )
                 else:
                     # Extended condition - parse as SigmaExtendedCorrelationCondition
+                    from sigma.policy import default_policy
+
                     try:
-                        condition = SigmaExtendedCorrelationCondition(
-                            condition_value, source=source, policy=policy
+                        extended_condition = SigmaExtendedCorrelationCondition(
+                            condition_value, source=source
                         )
+                        # Checked before anything else walks the parse tree, because these steps
+                        # call themselves for each level.
+                        depth = condition_depth(
+                            extended_condition.parsed, (CorrelationConditionItem,)
+                        )
+                        limit = (policy or default_policy).max_condition_depth
+                        if limit is not None and depth > limit:
+                            raise sigma_exceptions.SigmaCorrelationConditionError(
+                                f"Extended condition expression is nested more than {limit} levels"
+                                + " deep",
+                                source=source,
+                            )
+                        condition = extended_condition
                     except sigma_exceptions.SigmaCorrelationConditionError as e:
                         errors.append(e)
             else:

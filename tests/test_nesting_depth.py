@@ -5,6 +5,8 @@ could reach that point only check the type of the error and not its message.
 """
 
 import copy
+import dataclasses
+import inspect
 import pickle
 from collections.abc import Callable
 from pathlib import Path
@@ -18,7 +20,12 @@ from sigma.collection import SigmaCollection
 from sigma.conditions import SigmaCondition
 from sigma.conditions import condition as condition_parser
 from sigma.conditions import condition_depth
-from sigma.correlations import SigmaCorrelationRule, SigmaExtendedCorrelationCondition
+from sigma.correlations import (
+    CorrelationConditionItem,
+    SigmaCorrelationCondition,
+    SigmaCorrelationRule,
+    SigmaExtendedCorrelationCondition,
+)
 from sigma.exceptions import (
     SigmaCollectionError,
     SigmaConditionError,
@@ -119,6 +126,16 @@ def make_condition(condition: str, policy: SigmaPolicy | None = None) -> SigmaCo
     return rule.detection.parsed_condition[0]
 
 
+def load_correlation_condition(
+    condition: str, policy: SigmaPolicy | None = None
+) -> SigmaExtendedCorrelationCondition:
+    rule = SigmaCorrelationRule.from_dict(
+        yaml.safe_load(correlation_yaml(condition)), source=SOURCE, policy=policy
+    )
+    assert isinstance(rule.condition, SigmaExtendedCorrelationCondition)
+    return rule.condition
+
+
 def convert(collection: SigmaCollection) -> tuple[list[Any], list[SigmaError]]:
     """Convert the rules that were loaded without errors, collecting conversion errors."""
     backend = TextQueryTestBackend(collect_errors=True)
@@ -165,15 +182,15 @@ def test_condition_depth_limit_disabled() -> None:
 
 def test_correlation_condition_depth_limit_disabled() -> None:
     policy = SigmaPolicy(max_condition_depth=None)
-    condition = SigmaExtendedCorrelationCondition(bare_not(51, "a"), policy=policy)
+    condition = load_correlation_condition(bare_not(51, "a"), policy)
     assert condition.get_referenced_rules() == ["a"]
 
 
 def test_policy_doesnt_affect_equality_of_correlation_conditions() -> None:
     policies = [None, SigmaPolicy(max_condition_depth=3), SigmaPolicy(max_condition_depth=None)]
-    conditions = [SigmaExtendedCorrelationCondition("a and b", policy=p) for p in policies]
+    conditions = [load_correlation_condition("a and b", policy) for policy in policies]
     assert conditions[0] == conditions[1] == conditions[2]
-    assert conditions[0] != SigmaExtendedCorrelationCondition("a or b")
+    assert conditions[0] != load_correlation_condition("a or b")
 
 
 def test_correlation_rule_loaded_with_policy_can_be_copied() -> None:
@@ -326,7 +343,7 @@ def test_each_filter_adds_one_level() -> None:
 @pytest.mark.parametrize("shape", CONDITION_SHAPES)
 def test_deep_correlation_condition_rejected(shape: Callable[..., str], levels: int) -> None:
     with pytest.raises(SigmaCorrelationConditionError) as excinfo:
-        SigmaExtendedCorrelationCondition(shape(levels, "a"), source=SOURCE)
+        load_correlation_condition(shape(levels, "a"))
     assert excinfo.value.source == SOURCE
     with pytest.raises(SigmaCorrelationConditionError):
         SigmaCorrelationRule.from_yaml(correlation_yaml(shape(levels, "a")))
@@ -335,10 +352,10 @@ def test_deep_correlation_condition_rejected(shape: Callable[..., str], levels: 
 @pytest.mark.parametrize("shape", CONDITION_SHAPES)
 def test_correlation_condition_depth_limit_is_exact(shape: Callable[..., str]) -> None:
     policy = SigmaPolicy(max_condition_depth=3)
-    condition = SigmaExtendedCorrelationCondition(shape(3, "a"), policy=policy)
+    condition = load_correlation_condition(shape(3, "a"), policy)
     assert condition.get_referenced_rules() == ["a"]
     with pytest.raises(SigmaCorrelationConditionError) as excinfo:
-        SigmaExtendedCorrelationCondition(shape(4, "a"), source=SOURCE, policy=policy)
+        load_correlation_condition(shape(4, "a"), policy)
     assert excinfo.value == SigmaCorrelationConditionError(
         "Extended condition expression is nested more than 3 levels deep", source=SOURCE
     )
@@ -377,6 +394,67 @@ def test_correlation_condition_depth_limit_from_collection_policy() -> None:
     assert SigmaCollection.from_yaml(text, policy=SigmaPolicy(max_condition_depth=3)).errors == []
     with pytest.raises(SigmaCorrelationConditionError, match="nested more than 2 levels deep"):
         SigmaCollection.from_yaml(text, policy=SigmaPolicy(max_condition_depth=2))
+
+
+def test_deep_correlation_condition_not_kept_in_rule() -> None:
+    rule = SigmaCorrelationRule.from_yaml(
+        correlation_yaml("not not a"),
+        collect_errors=True,
+        policy=SigmaPolicy(max_condition_depth=1),
+    )
+    assert rule.errors == [
+        SigmaCorrelationConditionError(
+            "Extended condition expression is nested more than 1 levels deep"
+        )
+    ]
+    assert isinstance(rule.condition, SigmaCorrelationCondition)
+
+
+def test_depth_of_correlation_condition_created_in_python_not_limited() -> None:
+    # Every pyparsing version can parse 51 levels of "not" without parentheses.
+    condition = SigmaExtendedCorrelationCondition(bare_not(51, "a"))
+    assert condition_depth(condition.parsed, (CorrelationConditionItem,)) == 51
+
+
+# SigmaExtendedCorrelationCondition can be used and subclassed as in pySigma 2.5.0
+
+
+def test_extended_correlation_condition_signature_of_pysigma_2_5_0() -> None:
+    cls = SigmaExtendedCorrelationCondition
+    assert list(inspect.signature(cls).parameters) == ["expression", "source"]
+    assert list(inspect.signature(cls.__post_init__).parameters) == ["self"]
+    assert cls.__match_args__ == ("expression", "source")
+    assert [field.name for field in dataclasses.fields(cls)] == ["expression", "source", "_parsed"]
+    assert not hasattr(cls("a"), "policy")
+
+
+def test_extended_correlation_condition_subclass_with_post_init() -> None:
+    @dataclasses.dataclass
+    class Condition(SigmaExtendedCorrelationCondition):
+        def __post_init__(self) -> None:
+            super().__post_init__()
+            self.names = self.get_referenced_rules()
+
+    assert Condition("a and not b").names == ["a", "b"]
+
+
+@pytest.mark.parametrize("name", ["extra", "policy"])
+def test_extended_correlation_condition_subclass_with_positional_field(name: str) -> None:
+    subclass = dataclasses.make_dataclass(
+        "Condition",
+        [(name, str, dataclasses.field(default="default"))],
+        bases=(SigmaExtendedCorrelationCondition,),
+    )
+    condition = subclass("a and b", SOURCE, "own")
+    assert (condition.source, getattr(condition, name)) == (SOURCE, "own")
+    assert condition.get_referenced_rules() == ["a", "b"]
+
+
+def test_replace_on_correlation_condition_loaded_without_limit() -> None:
+    condition = load_correlation_condition(bare_not(51, "a"), SigmaPolicy(max_condition_depth=None))
+    replaced = dataclasses.replace(condition, source=None)
+    assert replaced.source is None
+    assert replaced == condition
 
 
 # Chains of correlation rules

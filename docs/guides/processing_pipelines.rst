@@ -456,7 +456,8 @@ These are the ``type`` values for the ``transformations`` section.
      - Remove a field from the rule's fields list.
    * - ``set_field``
      - ``SetFieldTransformation``
-     - Set a field in detection items to a specific name.
+     - Replace the rule's output ``fields`` list. Each rule gets its own copy, so later
+       ``add_field`` and ``remove_field`` steps affect only the rules they match.
 
 **Value Transformations:**
 

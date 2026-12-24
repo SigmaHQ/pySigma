@@ -575,12 +575,13 @@ class SigmaPluginDirectory:
         )
 
     @classmethod
-    def from_url(
-        cls, url: str, *args: list[Any], **kwargs: dict[str, Any]
-    ) -> "SigmaPluginDirectory":
+    def from_url(cls, url: str, *args: Any, **kwargs: Any) -> "SigmaPluginDirectory":
         """Loads the plugin directory from an arbitrary location. All further
         arguments are passed to requests.get()."""
-        response = requests.get(url, *args, **kwargs, timeout=(3.05, 10))  # type: ignore
+        if "timeout" in kwargs:
+            response = requests.get(url, *args, **kwargs)
+        else:
+            response = requests.get(url, *args, **kwargs, timeout=(3.05, 10))
         response.raise_for_status()
         return cls.from_dict(response.json())
 

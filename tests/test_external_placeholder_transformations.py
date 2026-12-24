@@ -240,6 +240,16 @@ class TestExternalValueSourceParsers:
         with pytest.raises(SigmaConfigurationError, match="jq_expression"):
             t._parse_data("key: val")
 
+    def test_yaml_nesting_depth_not_limited(self):
+        """Rules are limited to 50 nested levels, but not the data for placeholders."""
+        t = FilePlaceholderTransformation(
+            path=PLAINTEXT_FILE,
+            policy=_ALLOW_EXTERNAL_POLICY,
+            format="yaml",
+            jq_expression=".hosts | flatten[]",
+        )
+        assert t._parse_data("hosts: " + "[" * 54 + "host1, host2" + "]" * 54) == ["host1", "host2"]
+
     def test_yaml_alias_bomb_raises(self):
         lines = ["v0: &v0 [host1]", "hosts: &hosts0 [*v0, *v0]"]
         lines += [f"hosts{i}: &hosts{i} [*hosts{i-1}, *hosts{i-1}]" for i in range(1, 20)]

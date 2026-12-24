@@ -5,7 +5,7 @@ import re
 from abc import abstractmethod
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
 import yaml
@@ -80,7 +80,7 @@ def check_alias_expansion(
     error_class: type[sigma_exceptions.SigmaError] = sigma_exceptions.SigmaError,
     source: sigma_exceptions.SigmaRuleLocation | None = None,
     max_expansion: int | None = None,
-    max_depth: int | None = MAX_NESTING_DEPTH,
+    max_depth: int | None | Literal["default"] = "default",
 ) -> int:
     """
     Raise error_class if the parsed YAML structure obj contains reference cycles or if expanding
@@ -89,8 +89,8 @@ def check_alias_expansion(
     one node per ALIAS_EXPANSION_CHARS_PER_NODE characters. Structures without shared references
     always pass this check.
 
-    Raise error_class as well if the containers of obj are nested more than max_depth levels deep,
-    where obj itself is the first level. None disables this check.
+    Raise error_class as well if the containers of obj are nested more than max_depth levels deep
+    (default: MAX_NESTING_DEPTH), where obj itself is the first level. None disables this check.
 
     Runs without recursion and in time linear in the size of the parsed structure.
 
@@ -98,6 +98,8 @@ def check_alias_expansion(
     """
     if max_expansion is None:
         max_expansion = MAX_ALIAS_EXPANSION
+    if max_depth == "default":
+        max_depth = MAX_NESTING_DEPTH
     expanded: dict[int, int] = {}  # id of container -> size of its expansion as a tree
     depths: dict[int, int] = {}  # id of container -> number of nested levels, itself included
     unique = 0  # size of the structure counting every distinct container and string only once

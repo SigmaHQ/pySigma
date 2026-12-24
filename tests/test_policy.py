@@ -528,6 +528,26 @@ def test_stricter_limit(a: int | None, b: int | None, expected: int | None) -> N
     assert stricter_limit(a, b) == expected
 
 
+def test_policy_positional_arguments_of_pysigma_2_5_0() -> None:
+    engine = PythonRegexEngine()
+    policy = SigmaPolicy(engine, True, ("/x",), True, 1, 2, 3, 4, 5, 6, 7, 8)
+    assert policy == SigmaPolicy(
+        regex_engine=engine,
+        allow_template_vars=True,
+        vars_allowed_paths=("/x",),
+        allow_external_sources=True,
+        max_rule_elements=1,
+        max_rule_string_length=2,
+        max_collection_expansion=3,
+        max_condition_nodes=4,
+        max_correlation_query_length=5,
+        max_modifier_growth=6,
+        max_query_size=7,
+        max_output_size=8,
+    )
+    assert policy.max_condition_depth == 50
+
+
 def test_policy_limit_fields() -> None:
     assert SigmaPolicy.limit_fields == ALL_LIMITS
     assert len(set(SigmaPolicy.limit_fields)) == 9

@@ -48,11 +48,12 @@ class SigmaPolicy:
     max_rule_string_length: int | None = 1_000_000
     max_collection_expansion: int | None = 500_000
     max_condition_nodes: int | None = 50_000
-    max_condition_depth: int | None = 50
     max_correlation_query_length: int | None = 10_000_000
     max_modifier_growth: int | None = 100_000
     max_query_size: int | None = 10_000_000
     max_output_size: int | None = 100_000_000
+    # New fields go to the end, so that positional arguments keep their meaning.
+    max_condition_depth: int | None = 50
 
     #: Names of the numeric limit fields. If two policies are combined, the stricter (smaller)
     #: value of each of these fields is used, see with_stricter_limits. Add new limit fields here.

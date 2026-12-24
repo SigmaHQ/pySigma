@@ -254,6 +254,9 @@ class SigmaCollection:
                                 policy=policy,
                             )
                         )
+                        # The policy is only needed for parsing. It isn't kept in the rule, because
+                        # policies with the RE2 engine can't be copied with copy.deepcopy.
+                        parsed_correlation_rule.policy = None
                         parsed_rules.append(parsed_correlation_rule)
                         errors.extend(parsed_correlation_rule.errors)  # Propagate errors from rule
                     elif "filter" in rule:  # filter - no global rule merge

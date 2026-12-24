@@ -4,6 +4,8 @@ The number of levels at which a parser runs out of stack depends on its version,
 could reach that point only check the type of the error and not its message.
 """
 
+import copy
+import pickle
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -154,7 +156,35 @@ def test_condition_depth_limit_is_exact(shape: Callable[[int], str]) -> None:
 
 
 def test_condition_depth_limit_disabled() -> None:
-    assert make_condition(nested_and(4), SigmaPolicy(max_condition_depth=None)).parsed is not None
+    # Every pyparsing version can parse 51 levels of "not" without parentheses.
+    condition = make_condition(bare_not(51), SigmaPolicy(max_condition_depth=None))
+    parsed = condition.parse(False)
+    assert condition_depth(parsed) == 51
+    assert condition.parsed is not None
+
+
+def test_correlation_condition_depth_limit_disabled() -> None:
+    policy = SigmaPolicy(max_condition_depth=None)
+    condition = SigmaExtendedCorrelationCondition(bare_not(51, "a"), policy=policy)
+    assert condition.get_referenced_rules() == ["a"]
+
+
+def test_policy_doesnt_affect_equality_of_correlation_conditions() -> None:
+    policies = [None, SigmaPolicy(max_condition_depth=3), SigmaPolicy(max_condition_depth=None)]
+    conditions = [SigmaExtendedCorrelationCondition("a and b", policy=p) for p in policies]
+    assert conditions[0] == conditions[1] == conditions[2]
+    assert conditions[0] != SigmaExtendedCorrelationCondition("a or b")
+
+
+def test_correlation_rule_loaded_with_policy_can_be_copied() -> None:
+    """A policy with the default regex engine can't be copied, so it must not be kept."""
+    collection = SigmaCollection.from_yaml(
+        correlation_yaml(), resolve_references=False, policy=SigmaPolicy(max_condition_depth=1)
+    )
+    rule = collection.rules[0]
+    for copied in (copy.deepcopy(rule), pickle.loads(pickle.dumps(rule))):
+        assert copied == rule
+        assert copied is not rule
 
 
 def test_condition_depth_limit_applies_to_cached_parse_tree() -> None:
@@ -312,9 +342,6 @@ def test_correlation_condition_depth_limit_is_exact(shape: Callable[..., str]) -
     assert excinfo.value == SigmaCorrelationConditionError(
         "Extended condition expression is nested more than 3 levels deep", source=SOURCE
     )
-    unlimited = SigmaPolicy(max_condition_depth=None)
-    condition = SigmaExtendedCorrelationCondition(shape(4, "a"), policy=unlimited)
-    assert condition.get_referenced_rules() == ["a"]
 
 
 def test_correlation_condition_too_deep_for_parser(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -373,6 +400,20 @@ def test_long_chain_of_correlation_rules_loaded_in_reference_order() -> None:
     documents.append({**yaml.safe_load(GOOD_RULE), "name": "r0"})
     collection = SigmaCollection.from_dicts(documents)
     assert [rule.name for rule in collection.rules] == [f"r{i}" for i in range(count + 1)]
+
+
+def test_references_of_referenced_rule_keep_their_order() -> None:
+    def correlation(name: str, *rules: str) -> str:
+        return (
+            f"title: Correlation\nname: {name}\ncorrelation: {{type: temporal, "
+            f"rules: [{', '.join(rules)}], timespan: 5m}}\n"
+        )
+
+    rules = [rule_yaml(extra=f"name: {name}\n") for name in ("r1", "r2")]
+    collection = SigmaCollection.from_yaml(
+        join(correlation("outer", "inner"), correlation("inner", "r1", "r2"), *rules)
+    )
+    assert [rule.name for rule in collection.rules] == ["r1", "r2", "inner", "outer"]
 
 
 # YAML documents
@@ -553,8 +594,15 @@ def test_nesting_depth_of_shared_container_counts_deepest_use() -> None:
             check_alias_expansion(obj, max_depth=4)
 
 
-def test_nesting_depth_check_disabled() -> None:
+def test_nesting_depth_constant_is_read_at_each_call(monkeypatch: pytest.MonkeyPatch) -> None:
     assert MAX_NESTING_DEPTH == 50
+    monkeypatch.setattr("sigma.rule.base.MAX_NESTING_DEPTH", 3)
+    check_alias_expansion(lists(3))
+    with pytest.raises(SigmaError, match="nested more than 3 levels deep"):
+        check_alias_expansion(lists(4))
+
+
+def test_nesting_depth_check_disabled() -> None:
     assert check_alias_expansion(lists(5000), max_depth=None) == 5001
 
 

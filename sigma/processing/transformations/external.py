@@ -208,7 +208,8 @@ class ExternalSourceBaseTransformation(BasePlaceholderTransformation):
             parsed = yaml.safe_load(data)
         except yaml.YAMLError as e:
             raise SigmaValueError(f"Failed to parse YAML data: {e}") from e
-        check_alias_expansion(parsed, SigmaValueError)
+        # The nesting depth isn't limited: this is data, only the values selected by jq are used.
+        check_alias_expansion(parsed, SigmaValueError, max_depth=None)
         try:
             result = jq.all(self.jq_expression, parsed)
         except ValueError as e:

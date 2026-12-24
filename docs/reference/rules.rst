@@ -21,13 +21,17 @@ The operators ``and``, ``or`` and ``not`` of a condition may be nested at most
 ``max_condition_depth`` levels deep. This is a setting of the
 :doc:`SigmaPolicy </guides/sigma_policy>` that the rule was parsed with (default 50, ``None``
 disables the limit). ``sel1 and sel2 and sel3`` has one level, ``sel1 and not (sel2 or sel3)`` has
-three. Parentheses alone don't add a level. Each :doc:`filter </guides/filters>` that is applied to
-a rule adds one, because it combines the condition of the rule and its own condition with ``and``.
+three. Parentheses alone don't add a level.
+
+Applying a :doc:`filter </guides/filters>` combines the condition of the rule and the condition of
+the filter with ``and``, so the result has one level more than the deeper one of the two. The
+``add_condition`` transformation combines conditions in the same way and adds a level as well.
 
 Exceeding the limit raises a ``SigmaConditionError`` when the condition is parsed, e.g. while the
 rule is converted. Most versions of the pyparsing library parse nested conditions recursively and
 can reach the recursion limit of Python before the depth is known, in some cases at less than 20
-levels. This raises a ``SigmaConditionError`` as well.
+levels. This raises a ``SigmaConditionError`` as well. The parser also needs a level for each pair of
+nested parentheses, so many of them can be too deep for it although they don't count for the limit.
 
 YAML Nesting Depth Limit
 ------------------------
@@ -42,7 +46,8 @@ several hundred levels. None of the documents of the text can be loaded in this 
 is a ``SigmaCollectionError``. With ``SigmaCollection.load_ruleset`` and ``collect_errors``, the
 other files are still loaded.
 
-The definitions of processing pipelines and validators have the same limit of 50 levels.
+The definitions of processing pipelines and validators have the same limit of 50 levels. YAML data
+that a pipeline loads from external sources has no such limit.
 
 SigmaRule
 ---------

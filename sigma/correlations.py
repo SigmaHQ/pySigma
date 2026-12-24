@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -275,9 +275,10 @@ class SigmaExtendedCorrelationCondition:
     _parsed: CorrelationConditionItem | SigmaRuleReference = field(
         init=False, repr=False, compare=False
     )
-    policy: "SigmaPolicy | None" = field(default=None, compare=False, repr=False)
+    # Only used for the check of the nesting depth and not stored
+    policy: InitVar["SigmaPolicy | None"] = None
 
-    def __post_init__(self: Self) -> None:
+    def __post_init__(self: Self, policy: "SigmaPolicy | None") -> None:
         """
         Parse and validate the extended condition expression. Its operators may be nested at most
         max_condition_depth (limit of the policy) levels deep.
@@ -296,7 +297,7 @@ class SigmaExtendedCorrelationCondition:
                 "Extended condition expression is nested too deeply to be parsed",
                 source=self.source,
             ) from None
-        limit = (self.policy or default_policy).max_condition_depth
+        limit = (policy or default_policy).max_condition_depth
         if limit is not None and condition_depth(self._parsed, (CorrelationConditionItem,)) > limit:
             raise sigma_exceptions.SigmaCorrelationConditionError(
                 f"Extended condition expression is nested more than {limit} levels deep",

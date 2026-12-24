@@ -16,10 +16,11 @@ from sigma.collection import SigmaCollection
 from sigma.conditions import SigmaCondition
 from sigma.conditions import condition as condition_parser
 from sigma.conditions import condition_depth
-from sigma.correlations import SigmaCorrelationRule
+from sigma.correlations import SigmaCorrelationRule, SigmaExtendedCorrelationCondition
 from sigma.exceptions import (
     SigmaCollectionError,
     SigmaConditionError,
+    SigmaCorrelationConditionError,
     SigmaCorrelationRuleError,
     SigmaDetectionError,
     SigmaError,
@@ -286,6 +287,92 @@ def test_each_filter_adds_one_level() -> None:
     assert parse(3) is not None
     with pytest.raises(SigmaConditionError, match="nested more than 3 levels deep"):
         parse(4)
+
+
+# Conditions of correlation rules
+
+
+@pytest.mark.parametrize("levels", [51, 200, 1500])
+@pytest.mark.parametrize("shape", CONDITION_SHAPES)
+def test_deep_correlation_condition_rejected(shape: Callable[..., str], levels: int) -> None:
+    with pytest.raises(SigmaCorrelationConditionError) as excinfo:
+        SigmaExtendedCorrelationCondition(shape(levels, "a"), source=SOURCE)
+    assert excinfo.value.source == SOURCE
+    with pytest.raises(SigmaCorrelationConditionError):
+        SigmaCorrelationRule.from_yaml(correlation_yaml(shape(levels, "a")))
+
+
+@pytest.mark.parametrize("shape", CONDITION_SHAPES)
+def test_correlation_condition_depth_limit_is_exact(shape: Callable[..., str]) -> None:
+    policy = SigmaPolicy(max_condition_depth=3)
+    condition = SigmaExtendedCorrelationCondition(shape(3, "a"), policy=policy)
+    assert condition.get_referenced_rules() == ["a"]
+    with pytest.raises(SigmaCorrelationConditionError) as excinfo:
+        SigmaExtendedCorrelationCondition(shape(4, "a"), source=SOURCE, policy=policy)
+    assert excinfo.value == SigmaCorrelationConditionError(
+        "Extended condition expression is nested more than 3 levels deep", source=SOURCE
+    )
+    unlimited = SigmaPolicy(max_condition_depth=None)
+    condition = SigmaExtendedCorrelationCondition(shape(4, "a"), policy=unlimited)
+    assert condition.get_referenced_rules() == ["a"]
+
+
+def test_correlation_condition_too_deep_for_parser(monkeypatch: pytest.MonkeyPatch) -> None:
+    """See test_condition_too_deep_for_parser."""
+
+    class ExhaustedParser:
+        def parse_string(self, *args: Any, **kwargs: Any) -> Any:
+            raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr("sigma.correlations.infix_notation", lambda *args: ExhaustedParser())
+    with pytest.raises(SigmaCorrelationConditionError) as excinfo:
+        SigmaExtendedCorrelationCondition("a and b", source=SOURCE)
+    assert excinfo.value == SigmaCorrelationConditionError(
+        "Extended condition expression is nested too deeply to be parsed", source=SOURCE
+    )
+
+
+def test_deep_correlation_condition_collected_and_other_rules_converted() -> None:
+    named = [rule_yaml(value=name, extra=f"name: {name}\n") for name in ("a", "b")]
+    collection = SigmaCollection.from_yaml(
+        join(*named, correlation_yaml(nested_and(1500, "a")), GOOD_RULE),
+        collect_errors=True,
+        source=SOURCE,
+    )
+    assert [type(error) for error in collection.errors] == [SigmaCorrelationConditionError]
+    assert collection.errors[0].source == SOURCE
+    assert convert(collection) == (['field="a"', 'field="b"', GOOD_QUERY], [])
+
+
+def test_correlation_condition_depth_limit_from_collection_policy() -> None:
+    rules = [rule_yaml(value=name, extra=f"name: {name}\n") for name in ("a", "b")]
+    text = join(*rules, correlation_yaml("a and (b or not a)"))
+    assert SigmaCollection.from_yaml(text, policy=SigmaPolicy(max_condition_depth=3)).errors == []
+    with pytest.raises(SigmaCorrelationConditionError, match="nested more than 2 levels deep"):
+        SigmaCollection.from_yaml(text, policy=SigmaPolicy(max_condition_depth=2))
+
+
+# Chains of correlation rules
+
+
+def test_long_chain_of_correlation_rules_loaded_in_reference_order() -> None:
+    count = 1500
+    documents: list[dict[str, Any]] = [
+        {
+            "title": f"Rule {i}",
+            "name": f"r{i}",
+            "correlation": {
+                "type": "event_count",
+                "rules": [f"r{i - 1}"],
+                "timespan": "5m",
+                "condition": {"gte": 1},
+            },
+        }
+        for i in range(count, 0, -1)  # every rule before the one it refers to
+    ]
+    documents.append({**yaml.safe_load(GOOD_RULE), "name": "r0"})
+    collection = SigmaCollection.from_dicts(documents)
+    assert [rule.name for rule in collection.rules] == [f"r{i}" for i in range(count + 1)]
 
 
 # YAML documents

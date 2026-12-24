@@ -21,7 +21,7 @@ from pyparsing import (
 from abc import ABC
 
 import sigma.exceptions as sigma_exceptions
-from sigma.conditions import unwrap_parse_result_operand
+from sigma.conditions import condition_depth, unwrap_parse_result_operand
 from sigma.exceptions import SigmaRuleLocation, SigmaTimespanError
 from sigma.processing.tracking import ProcessingItemTrackingMixin
 from sigma.rule import EnumLowercaseStringMixin, SigmaRule, SigmaRuleBase
@@ -275,14 +275,31 @@ class SigmaExtendedCorrelationCondition:
     _parsed: CorrelationConditionItem | SigmaRuleReference = field(
         init=False, repr=False, compare=False
     )
+    policy: "SigmaPolicy | None" = field(default=None, compare=False, repr=False)
 
     def __post_init__(self: Self) -> None:
-        """Parse and validate the extended condition expression."""
+        """
+        Parse and validate the extended condition expression. Its operators may be nested at most
+        max_condition_depth (limit of the policy) levels deep.
+        """
+        from sigma.policy import default_policy
+
         try:
             self._parsed = self.parse(self.expression)
         except ParseException as e:
             raise sigma_exceptions.SigmaCorrelationConditionError(
                 f"Failed to parse extended condition expression: {str(e)}",
+                source=self.source,
+            )
+        except RecursionError:  # most pyparsing versions call themselves for each nesting level
+            raise sigma_exceptions.SigmaCorrelationConditionError(
+                "Extended condition expression is nested too deeply to be parsed",
+                source=self.source,
+            ) from None
+        limit = (self.policy or default_policy).max_condition_depth
+        if limit is not None and condition_depth(self._parsed, (CorrelationConditionItem,)) > limit:
+            raise sigma_exceptions.SigmaCorrelationConditionError(
+                f"Extended condition expression is nested more than {limit} levels deep",
                 source=self.source,
             )
 
@@ -733,7 +750,7 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
                     # Extended condition - parse as SigmaExtendedCorrelationCondition
                     try:
                         condition = SigmaExtendedCorrelationCondition(
-                            condition_value, source=source
+                            condition_value, source=source, policy=policy
                         )
                     except sigma_exceptions.SigmaCorrelationConditionError as e:
                         errors.append(e)

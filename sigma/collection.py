@@ -139,16 +139,23 @@ class SigmaCollection:
         ordered: list[SigmaRule | SigmaCorrelationRule] = []
         placed: set[int] = set()
 
-        def place(rule: SigmaRule | SigmaCorrelationRule) -> None:
-            if id(rule) in placed:
-                return
-            placed.add(id(rule))
-            for referenced in refers_to.get(id(rule), []):
-                place(referenced)
-            ordered.append(rule)
-
-        for rule in rules:
-            place(rule)
+        # Depth-first walk with a stack instead of recursion, because a chain of rules that refer to
+        # each other can be longer than the recursion limit of Python. Each entry is a rule and an
+        # iterator over the rules it refers to that still have to be placed before it.
+        for first in rules:
+            if id(first) in placed:
+                continue
+            placed.add(id(first))
+            stack = [(first, iter(refers_to.get(id(first), [])))]
+            while stack:
+                rule, remaining = stack[-1]
+                referenced = next(remaining, None)
+                if referenced is None:
+                    ordered.append(rule)
+                    stack.pop()
+                elif id(referenced) not in placed:
+                    placed.add(id(referenced))
+                    stack.append((referenced, iter(refers_to.get(id(referenced), []))))
         return ordered
 
     @classmethod
@@ -244,6 +251,7 @@ class SigmaCollection:
                                 rule,
                                 collect_errors,
                                 source,
+                                policy=policy,
                             )
                         )
                         parsed_rules.append(parsed_correlation_rule)

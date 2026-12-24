@@ -32,6 +32,7 @@ class SigmaPolicy:
     transformation may grow a rule to. *max_collection_expansion* limits the nodes that the
     ``global`` and ``repeat`` collection actions add to a collection, *max_condition_nodes* the
     condition tree nodes that multiple references to detections add to a rule,
+    *max_condition_depth* the nesting depth of the condition of a rule or correlation rule,
     *max_correlation_query_length* the total length of the queries referenced by a correlation
     rule and *max_modifier_growth* the characters that the modifiers of a detection item add to
     its values. *max_query_size* limits the length of a query produced by a query postprocessing
@@ -47,6 +48,7 @@ class SigmaPolicy:
     max_rule_string_length: int | None = 1_000_000
     max_collection_expansion: int | None = 500_000
     max_condition_nodes: int | None = 50_000
+    max_condition_depth: int | None = 50
     max_correlation_query_length: int | None = 10_000_000
     max_modifier_growth: int | None = 100_000
     max_query_size: int | None = 10_000_000
@@ -59,6 +61,7 @@ class SigmaPolicy:
         "max_rule_string_length",
         "max_collection_expansion",
         "max_condition_nodes",
+        "max_condition_depth",
         "max_correlation_query_length",
         "max_modifier_growth",
         "max_query_size",

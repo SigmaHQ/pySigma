@@ -14,6 +14,21 @@ create about 99,000 additional nodes. A single reference to a detection doesn't 
 values the detection has. All conditions of a rule are counted together. Exceeding the limit
 raises a ``SigmaConditionError`` when the condition is parsed. ``None`` disables the limit.
 
+Condition Depth Limit
+---------------------
+
+The operators ``and``, ``or`` and ``not`` of a condition may be nested at most
+``max_condition_depth`` levels deep. This is a setting of the
+:doc:`SigmaPolicy </guides/sigma_policy>` that the rule was parsed with (default 50, ``None``
+disables the limit). ``sel1 and sel2 and sel3`` has one level, ``sel1 and not (sel2 or sel3)`` has
+three. Parentheses alone don't add a level. Each :doc:`filter </guides/filters>` that is applied to
+a rule adds one, because it combines the condition of the rule and its own condition with ``and``.
+
+Exceeding the limit raises a ``SigmaConditionError`` when the condition is parsed, e.g. while the
+rule is converted. Most versions of the pyparsing library parse nested conditions recursively and
+can reach the recursion limit of Python before the depth is known, in some cases at less than 20
+levels. This raises a ``SigmaConditionError`` as well.
+
 SigmaRule
 ---------
 

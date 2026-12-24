@@ -441,6 +441,7 @@ RULE_GROWTH_LIMITS = ("max_rule_elements", "max_rule_string_length")
 RULE_EXPANSION_LIMITS = (
     "max_collection_expansion",
     "max_condition_nodes",
+    "max_condition_depth",
     "max_correlation_query_length",
     "max_modifier_growth",
 )
@@ -458,6 +459,7 @@ def test_rule_expansion_limit_defaults_in_profiles() -> None:
     for policy in (SigmaPolicy(), SafePolicy, TrustedPolicy, default_policy):
         assert policy.max_collection_expansion == 500_000
         assert policy.max_condition_nodes == 50_000
+        assert policy.max_condition_depth == 50
         assert policy.max_correlation_query_length == 10_000_000
         assert policy.max_modifier_growth == 100_000
 
@@ -528,7 +530,7 @@ def test_stricter_limit(a: int | None, b: int | None, expected: int | None) -> N
 
 def test_policy_limit_fields() -> None:
     assert SigmaPolicy.limit_fields == ALL_LIMITS
-    assert len(set(SigmaPolicy.limit_fields)) == 8
+    assert len(set(SigmaPolicy.limit_fields)) == 9
 
 
 @pytest.mark.parametrize(

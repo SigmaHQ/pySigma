@@ -87,6 +87,13 @@ Settings
    or ``None``. Applies to the policy that the rule was parsed with, see
    :doc:`/reference/rules`.
 
+``max_condition_depth``
+   Maximum nesting depth of the ``and``, ``or`` and ``not`` operators in the condition of a rule
+   and in the extended condition of a correlation rule. Defaults to 50. ``None`` disables the
+   limit, a deeply nested condition can then exceed the recursion limit of Python and raise a
+   ``RecursionError``. The value must be a positive integer or ``None``. Applies to the policy
+   that the rule was parsed with, see :doc:`/reference/rules` and :doc:`/reference/correlations`.
+
 ``max_correlation_query_length``
    Maximum total length in characters of the converted queries of the rules that a correlation
    rule references. Defaults to 10,000,000. ``None`` disables the limit. The value must be a
@@ -114,7 +121,7 @@ Settings
    disables the limit. The value must be a positive integer or ``None``.
 
 If two pipelines with different policies are added, the stricter limit wins: the smaller value is
-used for each of the eight limits above independently and ``None`` (no limit) counts as infinity,
+used for each of the nine limits above independently and ``None`` (no limit) counts as infinity,
 so ``None`` and 500 result in 500 and 100 and 500 in 100. This doesn't depend on the order of the
 pipelines. Policy differences in other settings are handled as before.
 

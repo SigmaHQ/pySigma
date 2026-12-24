@@ -29,6 +29,21 @@ rule is converted. Most versions of the pyparsing library parse nested condition
 can reach the recursion limit of Python before the depth is known, in some cases at less than 20
 levels. This raises a ``SigmaConditionError`` as well.
 
+YAML Nesting Depth Limit
+------------------------
+
+The mappings and lists of a rule, correlation rule or filter may be nested at most 50 levels deep
+(``sigma.rule.base.MAX_NESTING_DEPTH``), where the document itself is the first level. A deeper
+document is rejected with a ``SigmaError`` when it is parsed. With ``collect_errors``,
+``SigmaCollection`` adds this error to its errors and loads the other documents.
+
+The YAML parser that ``SigmaCollection.from_yaml`` uses reaches the recursion limit of Python at
+several hundred levels. None of the documents of the text can be loaded in this case, and the error
+is a ``SigmaCollectionError``. With ``SigmaCollection.load_ruleset`` and ``collect_errors``, the
+other files are still loaded.
+
+The definitions of processing pipelines and validators have the same limit of 50 levels.
+
 SigmaRule
 ---------
 

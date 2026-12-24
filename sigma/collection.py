@@ -328,9 +328,23 @@ class SigmaCollection:
         in the errors property individually for each Sigma rule and the whole SigmaCollection.
 
         If collect_filters is set, filters are only collected in the collection but not yet applied to the rules.
+
+        A document that is nested more than sigma.rule.base.MAX_NESTING_DEPTH levels deep is
+        rejected with a SigmaCollectionError and the other documents are loaded if collect_errors
+        is set. If the nesting is too deep for the YAML parser itself, none of the documents can
+        be loaded: the SigmaCollectionError is raised or the only content of the collection.
         """
+        try:
+            documents = list(yaml.safe_load_all(yaml_str))
+        except RecursionError:  # the YAML parser calls itself for each nesting level
+            nesting_error = SigmaCollectionError(
+                "YAML is nested too deeply to be parsed", source=source
+            )
+            if not collect_errors:
+                raise nesting_error from None
+            return cls(init_rules=[], errors=[nesting_error])
         return cls.from_dicts(
-            list(yaml.safe_load_all(yaml_str)),
+            documents,
             collect_errors,
             source,
             collect_filters,

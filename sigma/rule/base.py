@@ -40,6 +40,11 @@ class SigmaYAMLLoader(yaml.CSafeLoader):
 # the structure as a tree, so a chain of aliases ("billion laughs") expands exponentially.
 MAX_ALIAS_EXPANSION = 10000
 
+# Maximum nesting depth of the containers (mappings, lists, tuples and sets) of a parsed YAML
+# document, the document itself included. Parsing a rule and many later steps call themselves for
+# each nesting level and would exceed the recursion limit of Python for a deeper document.
+MAX_NESTING_DEPTH = 50
+
 # Strings weigh one node plus one node per this many characters, so that repeating a long anchored
 # string through many aliases counts against MAX_ALIAS_EXPANSION.
 ALIAS_EXPANSION_CHARS_PER_NODE = 100
@@ -75,19 +80,26 @@ def check_alias_expansion(
     error_class: type[sigma_exceptions.SigmaError] = sigma_exceptions.SigmaError,
     source: sigma_exceptions.SigmaRuleLocation | None = None,
     max_expansion: int | None = None,
+    max_depth: int | None = MAX_NESTING_DEPTH,
 ) -> int:
     """
     Raise error_class if the parsed YAML structure obj contains reference cycles or if expanding
     shared (aliased) containers (mappings, lists, tuples and sets) and strings into a tree adds
     more than max_expansion nodes (default: MAX_ALIAS_EXPANSION). A string weighs one node plus
     one node per ALIAS_EXPANSION_CHARS_PER_NODE characters. Structures without shared references
-    always pass. Runs in time linear in the size of the parsed structure.
+    always pass this check.
+
+    Raise error_class as well if the containers of obj are nested more than max_depth levels deep,
+    where obj itself is the first level. None disables this check.
+
+    Runs without recursion and in time linear in the size of the parsed structure.
 
     Returns the number of nodes of obj expanded as a tree.
     """
     if max_expansion is None:
         max_expansion = MAX_ALIAS_EXPANSION
     expanded: dict[int, int] = {}  # id of container -> size of its expansion as a tree
+    depths: dict[int, int] = {}  # id of container -> number of nested levels, itself included
     unique = 0  # size of the structure counting every distinct container and string only once
     seen_strings: set[int] = set()  # ids of strings counted in unique with their full weight
     on_stack: set[int] = set()
@@ -102,10 +114,12 @@ def check_alias_expansion(
         children = list(node.values()) if isinstance(node, dict) else node
         if children_done:
             size = 1
+            depth = 1
             unique += 1
             for child in children:
                 if isinstance(child, _YAML_CONTAINER_TYPES):
                     size += expanded[id(child)]
+                    depth = max(depth, depths[id(child)] + 1)
                     continue
                 size += 1
                 unique += 1
@@ -116,7 +130,12 @@ def check_alias_expansion(
                         seen_strings.add(id(child))
                         unique += weight
             expanded[node_id] = size
+            depths[node_id] = depth
             on_stack.discard(node_id)
+            if max_depth is not None and depth > max_depth:
+                raise error_class(
+                    f"YAML structure is nested more than {max_depth} levels deep", source=source
+                )
             if size - unique > max_expansion:
                 raise error_class(
                     "YAML aliases expand to too many nodes (possible 'billion laughs' attack)",

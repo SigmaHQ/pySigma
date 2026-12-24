@@ -9,20 +9,29 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 from sigma.backends.test import TextQueryTestBackend
 from sigma.collection import SigmaCollection
 from sigma.conditions import SigmaCondition
 from sigma.conditions import condition as condition_parser
 from sigma.conditions import condition_depth
+from sigma.correlations import SigmaCorrelationRule
 from sigma.exceptions import (
+    SigmaCollectionError,
     SigmaConditionError,
+    SigmaCorrelationRuleError,
+    SigmaDetectionError,
     SigmaError,
+    SigmaFilterError,
     SigmaRuleLocation,
 )
+from sigma.filters import SigmaFilter
 from sigma.policy import SigmaPolicy
 from sigma.policy.regex_engine import PythonRegexEngine
+from sigma.processing.pipeline import ProcessingPipeline
 from sigma.rule import SigmaRule
+from sigma.rule.base import MAX_NESTING_DEPTH, check_alias_expansion
 
 SOURCE = SigmaRuleLocation(Path("rule.yml"))
 YAML_DEPTH_ERROR = "YAML structure is nested more than 50 levels deep"
@@ -277,3 +286,192 @@ def test_each_filter_adds_one_level() -> None:
     assert parse(3) is not None
     with pytest.raises(SigmaConditionError, match="nested more than 3 levels deep"):
         parse(4)
+
+
+# YAML documents
+
+
+def block_mappings(levels: int) -> str:
+    return "\n".join(" " * i + "k:" for i in range(levels)) + " v\n"
+
+
+def alias_lists(levels: int) -> str:
+    """Key with nested lists that are built from aliases, the last one has the given depth."""
+    lines = ["aliases:", "  - &l1 [x]"]
+    lines += [f"  - &l{i} [*l{i - 1}]" for i in range(2, levels)]
+    return "\n".join(lines) + "\n"
+
+
+# Function that returns a rule document with the given depth, which is at least 4.
+DOCUMENTS = {
+    "detection": lambda depth: rule_yaml(detection=flow_lists(depth - 3, "{field: good}")),
+    "unknown key": lambda depth: GOOD_RULE + f"custom: {flow_lists(depth - 1)}\n",
+    "block style": lambda depth: GOOD_RULE + block_mappings(depth),
+    "aliases": lambda depth: GOOD_RULE + alias_lists(depth - 1),
+}
+
+
+@pytest.mark.parametrize("document", DOCUMENTS.values(), ids=DOCUMENTS.keys())
+def test_yaml_at_depth_limit_accepted(document: Callable[[int], str]) -> None:
+    collection = SigmaCollection.from_yaml(document(50))
+    assert convert(collection) == ([GOOD_QUERY], [])
+    assert convert(SigmaCollection([SigmaRule.from_yaml(document(50))])) == ([GOOD_QUERY], [])
+
+
+@pytest.mark.parametrize("document", DOCUMENTS.values(), ids=DOCUMENTS.keys())
+def test_yaml_over_depth_limit_rejected(document: Callable[[int], str]) -> None:
+    text = join(document(51), GOOD_RULE)
+    with pytest.raises(SigmaCollectionError) as excinfo:
+        SigmaCollection.from_yaml(text, source=SOURCE)
+    expected = SigmaCollectionError(YAML_DEPTH_ERROR, source=SOURCE)
+    assert excinfo.value == expected
+    collection = SigmaCollection.from_yaml(text, collect_errors=True, source=SOURCE)
+    assert collection.errors == [expected]
+    assert convert(collection) == ([GOOD_QUERY], [])
+
+
+def test_deep_value_rejected() -> None:
+    detection = f"{{field: {flow_lists(48)}}}"  # below the document, detection and sel
+    with pytest.raises(SigmaCollectionError, match=YAML_DEPTH_ERROR):
+        SigmaCollection.from_yaml(rule_yaml(detection=detection))
+
+
+@pytest.mark.parametrize("levels", [50, 1200])
+@pytest.mark.parametrize(
+    "rule_class,document,error_class",
+    [
+        (SigmaRule, GOOD_RULE, SigmaError),
+        (SigmaCorrelationRule, correlation_yaml(), SigmaCorrelationRuleError),
+        (SigmaFilter, filter_yaml(), SigmaFilterError),
+    ],
+    ids=["rule", "correlation", "filter"],
+)
+def test_deep_document_rejected_by_rule_classes(
+    rule_class: type[Any], document: str, error_class: type[SigmaError], levels: int
+) -> None:
+    parsed = yaml.safe_load(document)
+    assert rule_class.from_dict({**parsed, "custom": lists(49)}).errors == []
+    deep = {**parsed, "custom": lists(levels)}
+    with pytest.raises(error_class) as excinfo:
+        rule_class.from_dict(deep, source=SOURCE)
+    assert excinfo.value == error_class(YAML_DEPTH_ERROR, source=SOURCE)
+    rule = rule_class.from_dict(deep, collect_errors=True, source=SOURCE)
+    assert rule.errors == [error_class(YAML_DEPTH_ERROR, source=SOURCE)]
+    assert rule.custom_attributes == {}
+
+
+@pytest.mark.parametrize("rule_class", [SigmaRule, SigmaCorrelationRule, SigmaFilter])
+def test_deep_document_rejected_by_from_yaml_of_rule_classes(rule_class: type[Any]) -> None:
+    text = {
+        SigmaRule: GOOD_RULE,
+        SigmaCorrelationRule: correlation_yaml(),
+        SigmaFilter: filter_yaml(),
+    }[rule_class] + "custom: "
+    assert rule_class.from_yaml(text + flow_lists(49)).errors == []
+    with pytest.raises(SigmaError, match=YAML_DEPTH_ERROR):
+        rule_class.from_yaml(text + flow_lists(50))
+    rule = rule_class.from_yaml(text + flow_lists(50), collect_errors=True)
+    assert [str(error) for error in rule.errors] == [YAML_DEPTH_ERROR]
+
+
+@pytest.mark.parametrize("levels", [50, 1200])
+def test_deep_detection_rejected_as_detection_error(levels: int) -> None:
+    rule = yaml.safe_load(GOOD_RULE)
+    rule["detection"]["sel"] = lists(levels, {"field": "value"})
+    with pytest.raises(SigmaDetectionError, match=YAML_DEPTH_ERROR):
+        SigmaRule.from_dict(rule)
+
+
+@pytest.mark.parametrize("levels", [49, 200])
+def test_deep_filter_detection_rejected(levels: int) -> None:
+    text = join(GOOD_RULE, filter_yaml(detection=flow_lists(levels, "{field: x}")))
+    with pytest.raises(SigmaCollectionError, match=YAML_DEPTH_ERROR):
+        SigmaCollection.from_yaml(text)
+    collection = SigmaCollection.from_yaml(text, collect_errors=True)
+    assert collection.errors == [SigmaCollectionError(YAML_DEPTH_ERROR)]
+    assert convert(collection) == ([GOOD_QUERY], [])
+
+
+@pytest.mark.parametrize("levels", [50, 1200])
+def test_deep_document_rejected_by_from_dicts(levels: int) -> None:
+    documents = [
+        {**yaml.safe_load(GOOD_RULE), "custom": lists(levels)},
+        yaml.safe_load(GOOD_RULE),
+    ]
+    with pytest.raises(SigmaCollectionError, match=YAML_DEPTH_ERROR):
+        SigmaCollection.from_dicts(documents)
+    collection = SigmaCollection.from_dicts(documents, collect_errors=True)
+    assert collection.errors == [SigmaCollectionError(YAML_DEPTH_ERROR)]
+    assert convert(collection) == ([GOOD_QUERY], [])
+
+
+# Lists in the document, and chained merge keys, which the parser also resolves with recursion.
+TOO_DEEP_FOR_YAML_PARSER = {
+    "lists": f"custom: {flow_lists(1200)}\n",
+    "merge keys": (
+        "aliases:\n  - &m0 {k: v}\n"
+        + "".join(f"  - &m{i}\n    <<: *m{i - 1}\n" for i in range(1, 1200))
+        + "<<: *m1199\n"
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "extra", TOO_DEEP_FOR_YAML_PARSER.values(), ids=TOO_DEEP_FOR_YAML_PARSER.keys()
+)
+def test_yaml_too_deep_for_parser(extra: str) -> None:
+    text = join(GOOD_RULE + extra, GOOD_RULE)
+    expected = SigmaCollectionError("YAML is nested too deeply to be parsed", source=SOURCE)
+    with pytest.raises(SigmaCollectionError) as excinfo:
+        SigmaCollection.from_yaml(text, source=SOURCE)
+    assert excinfo.value == expected
+    collection = SigmaCollection.from_yaml(text, collect_errors=True, source=SOURCE)
+    assert collection.errors == [expected]
+    assert collection.rules == []
+
+
+@pytest.mark.parametrize("levels", [50, 1200])
+def test_load_ruleset_loads_other_files(tmp_path: Path, levels: int) -> None:
+    bad, good = tmp_path / "bad.yml", tmp_path / "good.yml"
+    bad.write_text(GOOD_RULE + f"custom: {flow_lists(levels)}\n", encoding="utf-8")
+    good.write_text(GOOD_RULE, encoding="utf-8")
+    with pytest.raises(SigmaCollectionError) as excinfo:
+        SigmaCollection.load_ruleset([bad, good])
+    assert excinfo.value.source == SigmaRuleLocation(bad)
+    collection = SigmaCollection.load_ruleset([bad, good], collect_errors=True)
+    assert [type(error) for error in collection.errors] == [SigmaCollectionError]
+    assert collection.errors[0].source == SigmaRuleLocation(bad)
+    assert convert(collection) == ([GOOD_QUERY], [])
+
+
+@pytest.mark.parametrize(
+    "container",
+    [list, tuple, lambda x: {"k": x[0]}, frozenset],
+    ids=["list", "tuple", "dict", "frozenset"],
+)
+def test_nesting_depth_of_all_containers(container: Callable[[list[Any]], Any]) -> None:
+    obj: Any = "x"
+    for _ in range(4):
+        obj = container([obj])
+    check_alias_expansion(obj, max_depth=4)
+    with pytest.raises(SigmaError, match="YAML structure is nested more than 3 levels deep"):
+        check_alias_expansion(obj, max_depth=3)
+
+
+def test_nesting_depth_of_shared_container_counts_deepest_use() -> None:
+    shared = lists(2)
+    for obj in ([shared, [[shared]]], [[[shared]], shared]):  # three lists around the shared one
+        check_alias_expansion(obj, max_depth=5)
+        with pytest.raises(SigmaError, match="nested more than 4 levels deep"):
+            check_alias_expansion(obj, max_depth=4)
+
+
+def test_nesting_depth_check_disabled() -> None:
+    assert MAX_NESTING_DEPTH == 50
+    assert check_alias_expansion(lists(5000), max_depth=None) == 5001
+
+
+def test_deep_pipeline_rejected() -> None:
+    """Pipeline definitions pass through the same check of the parsed document."""
+    with pytest.raises(SigmaError, match=YAML_DEPTH_ERROR):
+        ProcessingPipeline.from_dict({"name": "Test", "vars": {"v": lists(49)}})

@@ -720,6 +720,26 @@ def test_correlation_rule_generate():
     )
 
 
+@pytest.mark.parametrize("generate", [True, False])
+def test_correlation_rule_generate_to_dict(generate):
+    rule = SigmaCorrelationRule.from_dict(
+        {
+            "title": "Valid correlation",
+            "correlation": {
+                "type": "event_count",
+                "rules": "failed_login",
+                "generate": generate,
+                "group-by": "user",
+                "timespan": "10m",
+                "condition": {"gte": 10},
+            },
+        }
+    )
+    rule_dict = rule.to_dict()
+    assert ("generate" in rule_dict["correlation"]) is generate
+    assert SigmaCorrelationRule.from_dict(rule_dict).generate is generate
+
+
 def test_correlation_invalid_generate():
     with pytest.raises(
         SigmaCorrelationRuleError, match="Sigma correlation generate definition must be a boolean"

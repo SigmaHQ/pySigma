@@ -435,7 +435,7 @@ These are the ``type`` values for the ``transformations`` section.
      - Description
    * - ``field_name_mapping``
      - ``FieldMappingTransformation``
-     - Map field names using a dictionary. Supports one-to-many mappings.
+     - Map field names using a dictionary. Supports one-to-many mappings: the target fields are OR-linked, for ``neq`` items none of them may match.
    * - ``field_name_prefix_mapping``
      - ``FieldPrefixMappingTransformation``
      - Map field name prefixes (e.g., ``win.`` → ``windows.``).

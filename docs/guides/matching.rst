@@ -311,6 +311,11 @@ by id.
 The correlation matcher maintains a sliding time window and emits a new
 :class:`~sigma.matching.SigmaMatch` whenever its condition is satisfied.
 
+If the base rules use different field names for the same value, define an alias in
+``correlation.aliases`` and use it in ``group-by``. For example, mapping ``user`` to
+``TargetUserName`` for one rule and ``User`` for another groups events by username.
+The resulting ``group_values`` uses the alias ``user`` as the key.
+
 For extended ``temporal_ordered`` conditions, positive operands of ``and`` must match in
 timestamp order, including operands within parentheses. Repeated events can provide a later
 valid occurrence: ``failed_logon and successful_logon`` matches a failure followed by a

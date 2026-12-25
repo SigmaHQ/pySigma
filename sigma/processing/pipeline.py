@@ -584,7 +584,7 @@ class ProcessingItem(ProcessingItemBase):
 
     def match_detection_item(self, detection_item: SigmaDetectionItem) -> bool:
         """
-        Evalutates detection item and field name conditions from processing item to detection item
+        Evaluates detection item and field name conditions from processing item to detection item
         and returns result.
         """
         if (
@@ -855,7 +855,7 @@ class ProcessingPipeline:
             )
         ]
         if custom_keys:
-            raise SigmaConfigurationError(f"Unkown keys {custom_keys}")
+            raise SigmaConfigurationError(f"Unknown keys {custom_keys}")
 
         import sigma as _sigma
 

@@ -21,6 +21,7 @@ from sigma.processing.transformations import (
 from sigma.exceptions import (
     SigmaBackendError,
     SigmaConditionError,
+    SigmaConversionError,
     SigmaError,
     SigmaFeatureNotSupportedByBackendError,
     SigmaPlaceholderError,
@@ -1976,6 +1977,50 @@ detection: {{sel: {{A: two}}, condition: sel}}
     assert len(collection.errors) == 1
     assert backend.convert(collection) == ['A="one"', 'A="two"']
     assert backend.errors == []
+
+
+@pytest.mark.parametrize(
+    ("refs", "expected"),
+    [
+        ("bad", ['A="good"', 'A="keep"']),
+        ("good, bad", ['A="keep"']),
+    ],
+)
+def test_correlation_referencing_invalid_detection(refs, expected):
+    collection = SigmaCollection.from_yaml(
+        f"""
+title: Invalid
+name: bad
+logsource: {{category: test}}
+detection: {{sel: {{A|nosuchmodifier: b}}, condition: sel}}
+---
+title: Valid
+name: good
+logsource: {{category: test}}
+detection: {{sel: {{A: good}}, condition: sel}}
+---
+title: Related
+correlation:
+    type: event_count
+    rules: [{refs}]
+    group-by: [A]
+    timespan: 5m
+    condition: {{gte: 2}}
+---
+title: Independent
+logsource: {{category: test}}
+detection: {{sel: {{A: keep}}, condition: sel}}
+""",
+        collect_errors=True,
+    )
+    backend = TextQueryTestBackend(collect_errors=True)
+
+    assert backend.convert(collection) == expected
+    assert len(collection.errors) == 1
+    ((rule, error),) = backend.errors
+    assert rule.title == "Related"
+    assert isinstance(error, SigmaConversionError)
+    assert "Invalid" in str(error)
 
 
 def test_convert_unsupported_feature_collect_errors(test_backend, monkeypatch):

@@ -43,7 +43,7 @@ from sigma.exceptions import (
 )
 from sigma.processing.pipeline import ProcessingPipeline
 from sigma.rule import SigmaRule
-from sigma.rule.detection import SigmaDetection, SigmaDetectionItem
+from sigma.rule.detection import EmptySigmaDetections, SigmaDetection, SigmaDetectionItem
 from sigma.types import (
     CompareOperators,
     SigmaBool,
@@ -746,6 +746,16 @@ class Backend(ABC):
                 rule.source,
                 f"Correlation method '{method}' is not supported by backend '{self.name}'.",
             )
+        for referenced in rule.flatten_rules(include_correlations=False):
+            if isinstance(referenced, SigmaRule) and isinstance(
+                referenced.detection, EmptySigmaDetections
+            ):
+                raise SigmaConversionError(
+                    rule,
+                    rule.source,
+                    f"Referenced rule '{referenced.title}' has an invalid detection.",
+                )
+
         self.last_processing_pipeline.apply(rule)
 
         # Determine which conversion method to use based on type and condition type

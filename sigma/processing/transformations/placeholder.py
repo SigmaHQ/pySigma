@@ -15,6 +15,7 @@ from sigma.exceptions import (
 )
 from sigma.types import (
     Placeholder,
+    SigmaExpansion,
     SigmaString,
     SigmaType,
     SigmaRegularExpression,
@@ -50,6 +51,8 @@ class BasePlaceholderTransformation(ValueTransformation, PlaceholderIncludeExclu
     later transformations.
     """
 
+    skip_base64offset: ClassVar[bool] = True
+
     def __post_init__(self) -> None:
         self.check_exclusivity()
         return super().__post_init__()
@@ -62,7 +65,11 @@ class BasePlaceholderTransformation(ValueTransformation, PlaceholderIncludeExclu
         | Iterable[SigmaString]
         | SigmaRegularExpression
         | Iterable[SigmaRegularExpression]
+        | SigmaExpansion
+        | list[SigmaType]
     ):
+        if isinstance(val, SigmaExpansion):
+            return self.apply_value_to_expansion(field, val)
         if isinstance(val, (SigmaString, SigmaRegularExpression)) and val.contains_placeholder(
             self.include, self.exclude
         ):

@@ -182,7 +182,8 @@ class MatchCompiler:
 
         elif isinstance(value, SigmaBool):
             bool_val = bool(value)
-            return f"(data.get({field_name!r}) is {bool_val})"
+            closures["_bool_equals"] = _bool_equals
+            return f"_bool_equals(data.get({field_name!r}), {bool_val})"
 
         elif isinstance(value, SigmaExists):
             if value.exists:
@@ -224,7 +225,8 @@ class MatchCompiler:
                 CompareOperators.NEQ: "!=",
             }
             op_str = op_map[value.op]
-            return _present(field_name, f"data[{field_name!r}] {op_str} {num_val!r}")
+            closures["_to_number"] = _to_number
+            return _present(field_name, f"_to_number(data[{field_name!r}]) {op_str} {num_val!r}")
 
         elif isinstance(value, SigmaCIDRExpression):
             var_name = f"_cidr_{len(closures)}"
@@ -257,7 +259,8 @@ class MatchCompiler:
 
         elif isinstance(value, SigmaNumber):
             num = value.number
-            return f"(data.get({field_name!r}) == {num!r})"
+            closures["_to_number"] = _to_number
+            return f"(_to_number(data.get({field_name!r})) == {num!r})"
 
         elif isinstance(value, SigmaCasedString):
             # Case-sensitive matching
@@ -462,6 +465,35 @@ def _search(pattern: Any, value: Any, full: bool = False) -> bool:
     except UnicodeEncodeError:
         text = text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
         return (pattern.fullmatch(text) if full else pattern.search(text)) is not None
+
+
+def _to_number(value: Any) -> Any:
+    """Convert a numeric string to a number and return any other value unchanged.
+
+    Events parsed from XML or text, like Windows event logs, carry numbers as strings.
+    """
+    if not isinstance(value, str):
+        return value
+    # Parse whole numbers as int, also if written like "42.0": float() rounds large ones.
+    whole, _, fraction = value.strip().partition(".")
+    if not fraction.strip("0"):
+        try:
+            return int(whole)
+        except ValueError:
+            pass
+    try:
+        return float(value)
+    except ValueError:
+        return value
+
+
+def _bool_equals(value: Any, expected: bool) -> bool:
+    """Check if an event value equals a Sigma boolean, accepting "true" and "false" strings."""
+    if isinstance(value, bool):
+        return value is expected
+    if isinstance(value, str):
+        return value.strip().lower() == ("true" if expected else "false")
+    return False
 
 
 def _try_cidr(value: Any, network: Any) -> bool:

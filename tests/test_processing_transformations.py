@@ -4579,3 +4579,73 @@ def test_rule_growth_budget_restored_after_nested_apply(monkeypatch):
     Reentrant().apply(limits_rule())
     assert seen[0] is not None
     assert seen[1] is True
+
+
+@pytest.mark.parametrize(
+    "transformation, expected",
+    [
+        (CaseTransformation(method="upper"), ["*-ENC*", "*/ENC*"]),
+        (ReplaceStringTransformation(regex="enc", replacement="e"), ["*-e*", "*/e*"]),
+        (MapStringTransformation(mapping={"*-enc*": "-e", "*/enc*": "/e"}), ["-e", "/e"]),
+    ],
+)
+def test_string_value_transformation_expansion(transformation, expected):
+    detection_item = SigmaDetectionItem(
+        "field", [], [SigmaExpansion([SigmaString("*-enc*"), SigmaString("*/enc*")])]
+    )
+    transformation.apply_detection_item(detection_item)
+    assert detection_item.value == [SigmaExpansion([SigmaString(value) for value in expected])]
+
+
+def test_string_value_transformation_expansion_unchanged():
+    detection_item = SigmaDetectionItem("field", [], [SigmaExpansion([SigmaString("-enc")])])
+    transformation = ReplaceStringTransformation(regex="foo", replacement="bar")
+    assert transformation.apply_detection_item(detection_item) is None
+
+
+@pytest.mark.parametrize("modifiers", ["expand|windash", "windash|expand"])
+def test_placeholder_transformation_expansion(modifiers):
+    pipeline = ProcessingPipeline(
+        [ProcessingItem(ValueListPlaceholderTransformation())], vars={"tool": ["a", "b"]}
+    )
+    rule = SigmaRule.from_yaml(f"""
+title: Test
+logsource:
+    category: test
+detection:
+    sel:
+        field|{modifiers}: "%tool% -x"
+    condition: sel
+""")
+    assert TextQueryTestBackend(pipeline).convert(SigmaCollection([rule])) == [
+        " or ".join(
+            f'field="{tool} {dash}x"' for dash in ["-", "/", "–", "—", "―"] for tool in "ab"
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "modifiers", ["base64offset|contains", "windash|base64offset|contains", "base64offset|windash"]
+)
+@pytest.mark.parametrize(
+    "transformation",
+    [
+        lambda: CaseTransformation(method="lower"),
+        lambda: ReplaceStringTransformation(regex="[A-Z]", replacement="x"),
+        lambda: RegexTransformation(method="ignore_case_flag"),
+    ],
+)
+def test_string_value_transformation_keeps_base64offset(modifiers, transformation):
+    rule = f"""
+title: Test
+logsource:
+    category: test
+detection:
+    sel:
+        field|{modifiers}: " -enc "
+    condition: sel
+"""
+    pipeline = ProcessingPipeline([ProcessingItem(transformation())])
+    assert TextQueryTestBackend(pipeline).convert(
+        SigmaCollection.from_yaml(rule)
+    ) == TextQueryTestBackend().convert(SigmaCollection.from_yaml(rule))

@@ -1946,6 +1946,38 @@ def test_feature_not_supported_error_is_not_implemented_error():
     assert issubclass(SigmaFeatureNotSupportedByBackendError, NotImplementedError)
 
 
+@pytest.mark.parametrize(
+    "detection",
+    [
+        "",
+        "detection: {sel: {A: b}}",
+        "detection: {sel: {A|nosuchmodifier: b}, condition: sel}",
+    ],
+)
+def test_convert_collection_with_invalid_detection(detection):
+    collection = SigmaCollection.from_yaml(
+        f"""
+title: First
+logsource: {{category: test}}
+detection: {{sel: {{A: one}}, condition: sel}}
+---
+title: Invalid
+logsource: {{category: test}}
+{detection}
+---
+title: Last
+logsource: {{category: test}}
+detection: {{sel: {{A: two}}, condition: sel}}
+""",
+        collect_errors=True,
+    )
+    backend = TextQueryTestBackend(collect_errors=True)
+
+    assert len(collection.errors) == 1
+    assert backend.convert(collection) == ['A="one"', 'A="two"']
+    assert backend.errors == []
+
+
 def test_convert_unsupported_feature_collect_errors(test_backend, monkeypatch):
     monkeypatch.setattr(test_backend, "field_null_expression", None)
     test_backend.collect_errors = True

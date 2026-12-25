@@ -170,6 +170,10 @@ a SIEM):
 Error Handling
 --------------
 
+If you load rules with ``SigmaCollection.from_yaml(..., collect_errors=True)`` and a detection
+fails to parse, the rule stays in the collection with its error recorded in ``collection.errors``.
+It produces no query, so the backend can still convert the other rules.
+
 By default, conversion raises exceptions on errors. You can collect errors instead:
 
 .. code-block:: python

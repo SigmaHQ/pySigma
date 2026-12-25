@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
@@ -10,8 +11,11 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 import yaml
 
+from sigma.backends.test import TextQueryTestBackend
+from sigma.collection import SigmaCollection
 from sigma.exceptions import SigmaConfigurationError, SigmaSecurityError, SigmaValueError
 from sigma.processing.pipeline import ProcessingPipeline
 from sigma.processing.transformations.external import (
@@ -35,16 +39,32 @@ YAML_FILE = str(FILES_DIR / "placeholder_values.yaml")
 _ALLOW_EXTERNAL_POLICY = SigmaPolicy(regex_engine=RE2RegexEngine(), allow_external_sources=True)
 
 
-def _streaming_response(body: bytes, *, chunk_size: int = 8192) -> MagicMock:
+def _streaming_response(
+    body: bytes, *, chunk_size: int = 8192, content_type: str | None = None
+) -> MagicMock:
     """Build a mock ``requests`` response usable as a streaming context manager."""
     resp = MagicMock()
     resp.__enter__.return_value = resp
     resp.__exit__.return_value = False
-    resp.encoding = "utf-8"
+    resp.headers = {} if content_type is None else {"Content-Type": content_type}
+    resp.encoding = requests.utils.get_encoding_from_headers(
+        requests.structures.CaseInsensitiveDict(resp.headers)
+    )
     resp.raise_for_status = MagicMock()
     resp.iter_content.return_value = [
         body[i : i + chunk_size] for i in range(0, len(body), chunk_size)
     ]
+    return resp
+
+
+def _real_response(body: bytes, content_type: str | None) -> requests.Response:
+    """Build a real ``requests`` response, whose body can be streamed only once."""
+    resp = requests.Response()
+    resp.status_code = 200
+    resp.raw = io.BytesIO(body)
+    if content_type is not None:
+        resp.headers["Content-Type"] = content_type
+    resp.encoding = requests.utils.get_encoding_from_headers(resp.headers)
     return resp
 
 
@@ -370,6 +390,24 @@ class TestFilePlaceholderTransformation:
         values = t._get_values()
         assert values == ["yaml_val1", "yaml_val2", "yaml_val3"]
 
+    @pytest.mark.parametrize(
+        "content, options",
+        [
+            (b"\xef\xbb\xbfval1\nval2\n", {}),
+            (
+                b"\xef\xbb\xbfvalue,actor\nval1,x\nval2,y\n",
+                {"format": "csv", "csv_column": "value"},
+            ),
+        ],
+        ids=["plaintext", "csv"],
+    )
+    def test_byte_order_mark_removed(self, dummy_pipeline, tmp_path, content, options):
+        path = tmp_path / "values"
+        path.write_bytes(content)
+        t = FilePlaceholderTransformation(path=str(path), policy=_ALLOW_EXTERNAL_POLICY, **options)
+        t.set_pipeline(dummy_pipeline)
+        assert t._get_values() == ["val1", "val2"]
+
     def test_values_are_cached(self, dummy_pipeline):
         t = FilePlaceholderTransformation(path=PLAINTEXT_FILE, policy=_ALLOW_EXTERNAL_POLICY)
         t.set_pipeline(dummy_pipeline)
@@ -582,6 +620,49 @@ class TestHTTPPlaceholderTransformation:
             with pytest.raises(SigmaValueError, match="exceeds max_body_size"):
                 t._get_values()
 
+    @pytest.mark.parametrize(
+        "content_type, body_encoding",
+        [
+            ("text/plain", "utf-8"),
+            ("text/plain", "iso-8859-1"),
+            ("text/plain; charset=windows-1252", "windows-1252"),
+            ("text/plain; charset='windows-1252'", "windows-1252"),
+            ("text/plain; charset=unknown", "utf-8"),
+            ("application/octet-stream", "utf-8"),
+            (None, "utf-8"),
+        ],
+        ids=[
+            "no-charset",
+            "undeclared-latin-1",
+            "windows-1252",
+            "quoted-windows-1252",
+            "unknown-charset",
+            "octet-stream",
+            "no-content-type",
+        ],
+    )
+    def test_http_decoding(self, dummy_pipeline, content_type, body_encoding):
+        # The euro sign differs between windows-1252 and the ISO-8859-1 fallback.
+        name = "M\u00fcller\u20ac.exe" if body_encoding != "iso-8859-1" else "M\u00fcller.exe"
+        body = f"{name}\nbad.exe\n".encode(body_encoding)
+        t = HTTPPlaceholderTransformation(
+            url="http://example.com/values", policy=_ALLOW_EXTERNAL_POLICY
+        )
+        t.set_pipeline(dummy_pipeline)
+        with patch("requests.request", return_value=_real_response(body, content_type)):
+            assert t._get_values() == [name, "bad.exe"]
+
+    def test_http_byte_order_mark_removed(self, dummy_pipeline):
+        t = HTTPPlaceholderTransformation(
+            url="http://example.com/values", policy=_ALLOW_EXTERNAL_POLICY
+        )
+        t.set_pipeline(dummy_pipeline)
+        response = _streaming_response(
+            b"\xef\xbb\xbfbad.exe\n", content_type="text/plain; charset=utf-8"
+        )
+        with patch("requests.request", return_value=response):
+            assert t._get_values() == ["bad.exe"]
+
 
 class TestCommandPlaceholderTransformation:
     def test_runs_command_string(self, dummy_pipeline):
@@ -700,6 +781,24 @@ transformations:
         )
         rule = SigmaRule.from_yaml(self._rule_yaml())
         pipeline.apply(rule)
+
+    def test_http_values_in_converted_query(self):
+        pipeline = ProcessingPipeline.from_yaml(
+            """
+transformations:
+  - type: http_placeholders
+    url: http://example.com/values
+""",
+            policy=_ALLOW_EXTERNAL_POLICY,
+        )
+        response = _streaming_response(
+            "M\u00fcller.exe\nbad.exe\n".encode("utf-8"), content_type="text/plain"
+        )
+        with patch("requests.request", return_value=response):
+            queries = TextQueryTestBackend(pipeline).convert(
+                SigmaCollection.from_yaml(self._rule_yaml())
+            )
+        assert queries == ['field in ("M\u00fcller.exe", "bad.exe")']
 
     def test_allow_external_sources_stripped_from_yaml(self):
         """allow_external_sources in pipeline YAML must not be accepted as a top-level key."""

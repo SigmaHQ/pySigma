@@ -571,7 +571,9 @@ These are the ``type`` values for the ``transformations`` section.
      - Replace placeholders with values from external files.
    * - ``http_placeholders``
      - ``HTTPPlaceholderTransformation``
-     - Replace placeholders with values from HTTP endpoints.
+     - Replace placeholders with values from HTTP endpoints. The response is decoded with the
+       charset declared in its ``Content-Type`` header, or as UTF-8 (with ISO-8859-1 as fallback)
+       if there is no known one.
    * - ``command_placeholders``
      - ``CommandPlaceholderTransformation``
      - Replace placeholders with values from external command outputs.

@@ -2189,6 +2189,39 @@ def test_set_fields_transformation(dummy_pipeline, sigma_rule):
     assert sigma_rule.fields == ["field1", "field2", "field3"]
 
 
+@pytest.mark.parametrize(
+    ("operation", "field", "expected"),
+    [
+        ("add_field", "Image", ["User", "Host", "Image"]),
+        ("remove_field", "Host", ["User"]),
+    ],
+)
+def test_set_fields_isolated_between_rules(sigma_rule, operation, field, expected):
+    pipeline = ProcessingPipeline.from_dict(
+        {
+            "transformations": [
+                {"type": "set_field", "fields": ["User", "Host"]},
+                {
+                    "type": operation,
+                    "field": field,
+                    "rule_conditions": [{"type": "logsource", "category": "process_creation"}],
+                },
+            ]
+        }
+    )
+    process_rule = deepcopy(sigma_rule)
+    process_rule.logsource = SigmaLogSource(category="process_creation")
+    later_rule = deepcopy(sigma_rule)
+
+    pipeline.apply(sigma_rule)
+    pipeline.apply(process_rule)
+    pipeline.apply(later_rule)
+
+    assert process_rule.fields == expected
+    assert sigma_rule.fields == ["User", "Host"]
+    assert later_rule.fields == ["User", "Host"]
+
+
 def test_replace_string_simple(dummy_pipeline, sigma_rule: SigmaRule):
     transformation = ReplaceStringTransformation("value", "test")
     transformation.set_pipeline(dummy_pipeline)

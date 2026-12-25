@@ -43,6 +43,23 @@ DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 SUPPORTED_FORMATS = ("plaintext", "csv", "json", "yaml")
 
 
+def _decode_http_body(content: bytes, charset: str | None) -> str:
+    """Decode an HTTP response body with the declared *charset*.
+
+    If there is none or it is unknown, the body is decoded as UTF-8, or as ISO-8859-1 if it isn't
+    valid UTF-8.
+    """
+    if charset is not None:
+        try:
+            return content.decode(charset, errors="replace")
+        except LookupError:  # unknown charset
+            pass
+    try:
+        return content.decode("utf-8")
+    except UnicodeDecodeError:
+        return content.decode("iso-8859-1")
+
+
 @dataclass
 class ExternalSourceBaseTransformation(BasePlaceholderTransformation):
     """Base class for placeholder transformations that fetch replacement values from
@@ -61,6 +78,10 @@ class ExternalSourceBaseTransformation(BasePlaceholderTransformation):
     regardless of format; only values that match (via :func:`re.search`) are kept.
     Values that do not match are silently dropped.  An invalid regex pattern raises
     :class:`~sigma.exceptions.SigmaConfigurationError` at pipeline-load time.
+
+    Files are read as UTF-8. HTTP responses are decoded with the charset declared in the
+    ``Content-Type`` header; without a known one, UTF-8 is tried first, then ISO-8859-1. A
+    leading byte order mark is removed.
 
     **Security**: external-source transformations are disabled by default.
     Enable them by setting ``allow_external_sources=True`` in the
@@ -127,7 +148,7 @@ class ExternalSourceBaseTransformation(BasePlaceholderTransformation):
                 f"{PYSIGMA_ALLOW_EXTERNAL_SOURCES_ENV}=1."
             )
 
-        data = self._fetch_data()
+        data = self._fetch_data().removeprefix("\ufeff")  # byte order mark
         values = self._parse_data(data)
         if self._filter_pattern is not None:
             values = [v for v in values if self._filter_pattern.search(v)]
@@ -361,8 +382,9 @@ class HTTPPlaceholderTransformation(ExternalSourceBaseTransformation):
                             f"HTTPPlaceholderTransformation: response from '{self.url}' "
                             f"exceeds max_body_size ({self.max_body_size} bytes)"
                         )
-                encoding = response.encoding or response.apparent_encoding or "utf-8"
-                return content.decode(encoding, errors="replace")
+                # Without a declared charset, response.encoding is only a guess by requests.
+                declared = "charset" in response.headers.get("Content-Type", "").lower()
+                return _decode_http_body(bytes(content), response.encoding if declared else None)
         except requests.RequestException as e:
             raise SigmaValueError(
                 f"HTTPPlaceholderTransformation: failed to fetch '{self.url}': {e}"

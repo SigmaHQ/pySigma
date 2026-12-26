@@ -332,6 +332,13 @@ def test_sigmadetectionitem_keyword_single_to_plain():
     assert SigmaDetectionItem(None, [], [SigmaString("value*")]).to_plain() == "value*"
 
 
+@pytest.mark.parametrize("key", ["field", "field|contains|all"])
+def test_sigmadetectionitem_empty_list_to_plain(key):
+    item = SigmaDetectionItem.from_mapping(key, [])
+    assert item.to_plain() == {key: []}
+    assert SigmaDetectionItem.from_mapping(key, item.to_plain()[key]) == item
+
+
 def test_sigmadetectionitem_disabled_to_plain():
     detection_item = SigmaDetectionItem(
         None,

@@ -657,15 +657,18 @@ class ConditionTransformation(PreprocessingTransformation):
     def apply(self, rule: SigmaRule | SigmaCorrelationRule) -> None:
         super().apply(rule)
         if isinstance(rule, SigmaRule):
-            for i, condition in enumerate(rule.detection.parsed_condition):
+            changed = False
+            for condition in rule.detection.parsed_condition:
                 condition_before = condition.condition
                 self.apply_condition(condition)
-                if (
-                    condition.condition != condition_before
-                ):  # Condition was changed by transformation,
-                    self.processing_item_applied(
-                        condition
-                    )  # mark as processed by processing item containing this transformation
+                if condition.condition != condition_before:
+                    changed = True
+                    self.processing_item_applied(condition)
+            if changed:
+                # Keep the exported conditions in sync without mutating the caller's input list.
+                rule.detection.condition = [
+                    cond.condition for cond in rule.detection.parsed_condition
+                ]
 
     @abstractmethod
     def apply_condition(self, cond: "SigmaCondition") -> None:

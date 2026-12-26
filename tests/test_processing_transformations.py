@@ -2,7 +2,7 @@ import dataclasses
 import inspect
 import threading
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import pytest
 
@@ -22,6 +22,7 @@ from sigma.exceptions import (
     SigmaTransformationError,
     SigmaValueError,
     SigmaTypeError,
+    SigmaRuleLocation,
 )
 from sigma.modifiers import SigmaExpandModifier, SigmaRegularExpressionModifier
 from sigma.processing.conditions import (
@@ -2123,6 +2124,41 @@ def test_changelogsource(dummy_pipeline, sigma_rule: SigmaRule):
     assert sigma_rule.logsource == SigmaLogSource(
         "test_category", "test_product", "test_service"
     ) and sigma_rule.was_processed_by("test")
+
+
+def test_changelogsource_and_preserve_logsource(dummy_pipeline, sigma_rule: SigmaRule):
+    source = SigmaRuleLocation(path="test_rule.yml")
+    custom_attributes = {"custom_key": "custom_value"}
+
+    sigma_rule.logsource = replace(
+        sigma_rule.logsource,
+        definition="A test definition",
+        custom_attributes=custom_attributes,
+        source=source,
+        product="test_product",
+        category="test_category",
+        service="test_service",
+    )
+
+    processing_item = ProcessingItem(
+        ChangeLogsourceTransformation(
+            product="test_product_updated",
+            preserve_logsource=True,
+        ),
+        identifier="test",
+    )
+    processing_item.set_pipeline(dummy_pipeline)
+    processing_item.apply(sigma_rule)
+
+    assert sigma_rule.logsource == SigmaLogSource(
+        category="test_category",
+        product="test_product_updated",
+        service="test_service",
+        definition="A test definition",
+    )
+    assert sigma_rule.logsource.custom_attributes == custom_attributes
+    assert sigma_rule.logsource.source == source
+    assert sigma_rule.was_processed_by("test")
 
 
 def test_changelogsource_correlation_rule(sigma_correlation_rule, dummy_pipeline):

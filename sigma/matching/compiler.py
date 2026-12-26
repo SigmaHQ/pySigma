@@ -427,6 +427,20 @@ def _field_exists(data: dict[str, Any], field_name: str) -> bool:
     return field_name in data or bool(_nested_values(data, field_name.split("."), False))
 
 
+def field_values(data: dict[str, Any], field_name: str) -> list[Any]:
+    """Scalar values of a field, resolved like the field of a detection item.
+
+    A top-level key with the field name takes precedence over nested objects. Lists are expanded to
+    their elements. None, objects and lists within lists are skipped, they can't be grouped or
+    counted.
+    """
+    if field_name in data:
+        values = _nested_values(data[field_name], [])
+    else:
+        values = _nested_values(data, field_name.split("."))
+    return [value for value in values if value is not None and not isinstance(value, (dict, list))]
+
+
 def _match_values(
     data: dict[str, Any], field_name: str, predicate: Callable[[dict[str, Any]], bool]
 ) -> bool:

@@ -3,6 +3,7 @@ from __future__ import annotations
 from bisect import bisect_left
 from collections import defaultdict
 from datetime import datetime
+from itertools import product
 from statistics import median
 from typing import Any
 from uuid import UUID
@@ -20,6 +21,7 @@ from sigma.correlations import (
     SigmaRuleReference,
 )
 from sigma.exceptions import SigmaConfigurationError
+from sigma.matching.compiler import field_values
 from sigma.matching.event import Event
 from sigma.matching.match import SigmaMatch
 from sigma.matching.state import SlidingWindowState, normalize_timestamp
@@ -119,28 +121,31 @@ class SigmaCorrelationRuleMatcher:
 
     def receive_match(self, match: SigmaMatch, source_rule_name: str) -> list[SigmaMatch]:
         """Process an incoming match from a base rule and return correlation matches if any."""
-        group_key = self._extract_group_key(match)
-        self._state.add(group_key, match)
-
-        window_matches = self._state.get_window(group_key, match.timestamp)
-        result = self._evaluate(window_matches, group_key, match.timestamp)
+        result: list[SigmaMatch] = []
+        for group_key in self._extract_group_keys(match):
+            self._state.add(group_key, match)
+            window_matches = self._state.get_window(group_key, match.timestamp)
+            result.extend(self._evaluate(window_matches, group_key, match.timestamp))
         return result
 
-    def _extract_group_key(self, match: SigmaMatch) -> tuple[Any, ...]:
-        """Extract group-by field values from match events."""
-        if not self.rule.group_by:
-            return ()
+    def _extract_group_keys(self, match: SigmaMatch) -> list[tuple[Any, ...]]:
+        """Extract group-by field values from match events.
 
-        values: list[Any] = []
+        A match belongs to multiple groups if a group-by field has multiple values (lists).
+        """
+        if not self.rule.group_by:
+            return [()]
+
+        values: list[list[Any]] = []
         event = match.events[0] if match.events else None
         if event is None:
-            return tuple(None for _ in self.rule.group_by)
+            return [tuple(None for _ in self.rule.group_by)]
 
         for field_name in self.rule.group_by:
             # Check aliases
             resolved_field = self._resolve_alias(field_name, match)
-            values.append(event.data.get(resolved_field))
-        return tuple(values)
+            values.append(field_values(event.data, resolved_field) or [None])
+        return list(dict.fromkeys(product(*values)))
 
     def _resolve_alias(self, field_name: str, match: SigmaMatch) -> str:
         """Resolve field alias to actual field name based on source rule."""
@@ -256,9 +261,7 @@ class SigmaCorrelationRuleMatcher:
         values: set[tuple[Any, ...]] = set()
         for m in matches:
             for e in m.events:
-                val = tuple(e.data.get(field_name) for field_name in fields)
-                if all(item is not None for item in val):
-                    values.add(val)
+                values.update(product(*(field_values(e.data, name) for name in fields)))
         if self._compare(condition.op, len(values), condition.count):
             return [
                 SigmaMatch(
@@ -416,8 +419,7 @@ class SigmaCorrelationRuleMatcher:
         values: list[float] = []
         for m in matches:
             for e in m.events:
-                val = e.data.get(field_ref)  # type: ignore[arg-type]
-                if val is not None:
+                for val in field_values(e.data, field_ref):  # type: ignore[arg-type]
                     try:
                         values.append(float(val))
                     except (ValueError, TypeError):

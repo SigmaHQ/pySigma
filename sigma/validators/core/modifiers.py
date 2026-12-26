@@ -6,6 +6,7 @@ from sigma.modifiers import (
     SigmaBase64OffsetModifier,
     SigmaContainsModifier,
     SigmaModifier,
+    SigmaRegularExpressionModifier,
     SigmaWindowsDashModifier,
 )
 from sigma.rule import SigmaDetectionItem
@@ -60,11 +61,13 @@ class InvalidModifierCombinationsValidator(SigmaDetectionItemValidator):
     ) -> list[SigmaValidationIssue]:
         issues: list[SigmaValidationIssue] = []
 
-        # Check for 'all' without 'contains' modifier
+        # Check for 'all' without 'contains' modifier. Regular expressions are excluded because
+        # several of them can match the same value.
         if (
             detection_item.field is not None
             and SigmaAllModifier in detection_item.modifiers
             and SigmaContainsModifier not in detection_item.modifiers
+            and SigmaRegularExpressionModifier not in detection_item.modifiers
         ):
             issues.append(AllWithoutContainsModifierIssue([self.rule], detection_item))
 

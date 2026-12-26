@@ -2,6 +2,7 @@ import pytest
 from datetime import date, datetime
 from uuid import UUID
 from sigma import conditions
+from sigma.collection import SigmaCollection
 from sigma.rule import (
     SigmaRuleTag,
     SigmaLogSource,
@@ -1283,6 +1284,38 @@ def test_sigmarule_fields_non_string_item_collected():
     )
     assert [error.__class__ for error in parsed.errors] == [sigma_exceptions.SigmaFieldsError]
     assert parsed.fields == []
+
+
+@pytest.mark.parametrize(
+    "item, expected_errors",
+    [
+        ("on", {sigma_exceptions.SigmaFieldsError, sigma_exceptions.SigmaConditionError}),
+        ("'on'", set()),
+    ],
+)
+def test_sigmarule_fields_and_condition_errors_collected(item, expected_errors):
+    rule = """title: {title}
+logsource:
+    product: windows
+detection:
+    sel:
+        Status: active
+    'on':
+        Status: enabled
+    condition: [sel, {item}]
+fields: [Status, {item}]
+"""
+    rules = "---\n".join(
+        [
+            rule.format(title="First", item="'on'"),
+            rule.format(title="Middle", item=item),
+            rule.format(title="Last", item="'on'"),
+        ]
+    )
+    first, middle, last = SigmaCollection.from_yaml(rules, collect_errors=True).rules
+    assert first.errors == []
+    assert {error.__class__ for error in middle.errors} == expected_errors
+    assert last.errors == []
 
 
 def test_sigmarule_bad_uuid():

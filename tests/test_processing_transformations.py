@@ -3052,6 +3052,43 @@ def test_set_custom_attribute_correlation_rule(dummy_pipeline, sigma_correlation
     assert sigma_correlation_rule.was_processed_by("test")
 
 
+def test_set_custom_attribute_reuses_pipeline_independent_value():
+    transformation = SetCustomAttributeTransformation("custom_key", ["original"])
+    processing_pipeline = ProcessingPipeline(
+        [ProcessingItem(transformation, identifier="test")]
+    )
+
+    rule1 = SigmaRule.from_yaml(
+        """
+title: Rule 1
+logsource:
+    category: test
+detection:
+    sel:
+        field: value
+    condition: sel
+"""
+    )
+    rule2 = SigmaRule.from_yaml(
+        """
+title: Rule 2
+logsource:
+    category: test
+detection:
+    sel:
+        field: value
+    condition: sel
+"""
+    )
+
+    processing_pipeline.apply(rule1)
+    rule1.custom_attributes["custom_key"].append("mutated")
+    processing_pipeline.apply(rule2)
+
+    assert rule2.custom_attributes["custom_key"] == ["original"]
+    assert rule1.custom_attributes["custom_key"] is not rule2.custom_attributes["custom_key"]
+
+
 @pytest.fixture
 def nested_pipeline_transformation():
     return NestedProcessingTransformation(

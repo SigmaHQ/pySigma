@@ -3,6 +3,7 @@ from typing import (
     Optional,
     Union,
 )
+from copy import deepcopy
 from dataclasses import dataclass, field
 from sigma.correlations import SigmaCorrelationRule
 from sigma.processing.transformations.base import (
@@ -37,4 +38,4 @@ class SetCustomAttributeTransformation(PreprocessingTransformation):
 
     def apply(self, rule: SigmaRule | SigmaCorrelationRule) -> None:
         super().apply(rule)
-        rule.custom_attributes[self.attribute] = self.value
+        rule.custom_attributes[self.attribute] = deepcopy(self.value)

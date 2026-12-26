@@ -113,7 +113,9 @@ class DanglingConditionValidator(SigmaRuleValidator):
         :return: Set of unknown referenced detection identifiers.
         :rtype: set[str]
         """
-        if isinstance(cond, ConditionSelector):  # Resolve all referenced ids and return
+        if isinstance(cond, ConditionIdentifier):
+            return {cond.identifier} if cond.identifier not in detections.detections else set()
+        elif isinstance(cond, ConditionSelector):  # Resolve all referenced ids and return
             resolved_detections = {
                 cond.identifier for cond in cond.resolve_referenced_detections(detections)
             }

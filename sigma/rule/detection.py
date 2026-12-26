@@ -663,5 +663,4 @@ class EmptySigmaDetections(SigmaDetections):
     condition: list[str] = field(default_factory=list)
 
     def __post_init__(self: Self) -> None:
-        # Skip all checks and initializations
-        pass
+        self.parsed_condition = []

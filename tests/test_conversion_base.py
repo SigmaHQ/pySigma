@@ -21,6 +21,7 @@ from sigma.processing.transformations import (
 from sigma.exceptions import (
     SigmaBackendError,
     SigmaConditionError,
+    SigmaConversionError,
     SigmaError,
     SigmaFeatureNotSupportedByBackendError,
     SigmaPlaceholderError,
@@ -1981,6 +1982,82 @@ detection:
 def test_feature_not_supported_error_is_not_implemented_error():
     assert issubclass(SigmaFeatureNotSupportedByBackendError, SigmaError)
     assert issubclass(SigmaFeatureNotSupportedByBackendError, NotImplementedError)
+
+
+@pytest.mark.parametrize(
+    "detection",
+    [
+        "",
+        "detection: {sel: {A: b}}",
+        "detection: {sel: {A|nosuchmodifier: b}, condition: sel}",
+    ],
+)
+def test_convert_collection_with_invalid_detection(detection):
+    collection = SigmaCollection.from_yaml(
+        f"""
+title: First
+logsource: {{category: test}}
+detection: {{sel: {{A: one}}, condition: sel}}
+---
+title: Invalid
+logsource: {{category: test}}
+{detection}
+---
+title: Last
+logsource: {{category: test}}
+detection: {{sel: {{A: two}}, condition: sel}}
+""",
+        collect_errors=True,
+    )
+    backend = TextQueryTestBackend(collect_errors=True)
+
+    assert len(collection.errors) == 1
+    assert backend.convert(collection) == ['A="one"', 'A="two"']
+    assert backend.errors == []
+
+
+@pytest.mark.parametrize(
+    ("refs", "expected"),
+    [
+        ("bad", ['A="good"', 'A="keep"']),
+        ("good, bad", ['A="keep"']),
+    ],
+)
+def test_correlation_referencing_invalid_detection(refs, expected):
+    collection = SigmaCollection.from_yaml(
+        f"""
+title: Invalid
+name: bad
+logsource: {{category: test}}
+detection: {{sel: {{A|nosuchmodifier: b}}, condition: sel}}
+---
+title: Valid
+name: good
+logsource: {{category: test}}
+detection: {{sel: {{A: good}}, condition: sel}}
+---
+title: Related
+correlation:
+    type: event_count
+    rules: [{refs}]
+    group-by: [A]
+    timespan: 5m
+    condition: {{gte: 2}}
+---
+title: Independent
+logsource: {{category: test}}
+detection: {{sel: {{A: keep}}, condition: sel}}
+""",
+        collect_errors=True,
+    )
+    backend = TextQueryTestBackend(collect_errors=True)
+
+    assert backend.convert(collection) == expected
+    assert len(collection.errors) == 1
+    ((rule, error),) = backend.errors
+    assert rule.title == "Related"
+    assert isinstance(error, SigmaConversionError)
+    assert "Invalid" in str(error)
 
 
 def test_convert_unsupported_feature_collect_errors(test_backend, monkeypatch):

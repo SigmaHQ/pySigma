@@ -328,7 +328,8 @@ is applied.
      - The rule is a correlation rule.
    * - ``rule_attribute``
      - ``RuleAttributeCondition``
-     - Match by rule attribute (title, id, status, level, etc.).
+     - Match by rule attribute (title, id, status, level, etc.). Use ``in`` and ``not_in``
+       only with list-valued attributes.
    * - ``tag``
      - ``RuleTagCondition``
      - Match by rule tag.

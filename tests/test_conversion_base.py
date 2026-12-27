@@ -1691,6 +1691,75 @@ def test_convert_or_in_list_with_wildcards_disabled(test_backend):
                 """)) == ['mappedA="value1" or mappedA="value2" or mappedA match "val*ue3"']
 
 
+def test_convert_or_in_list_cased(test_backend):
+    assert test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA|cased:
+                                - value1
+                                - value2
+                        condition: sel
+                """)) == ['mappedA casematch "value1" or mappedA casematch "value2"']
+
+
+def test_convert_or_in_list_cased_allowed(test_backend, monkeypatch):
+    monkeypatch.setattr(test_backend, "in_expressions_allow_cased", True)
+    assert test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA|cased:
+                                - value1
+                                - value2
+                        condition: sel
+                """)) == ['mappedA in ("value1", "value2")']
+
+
+@pytest.mark.parametrize("allow_cased", [False, True])
+def test_convert_or_in_list_partly_cased(test_backend, monkeypatch, allow_cased):
+    monkeypatch.setattr(test_backend, "in_expressions_allow_cased", allow_cased)
+    assert test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel1:
+                            fieldA|cased: value1
+                        sel2:
+                            fieldA: value2
+                        condition: sel1 or sel2
+                """)) == ['mappedA casematch "value1" or mappedA="value2"']
+
+
+def test_convert_or_in_list_cased_not_supported(test_backend, monkeypatch):
+    monkeypatch.setattr(test_backend, "case_sensitive_match_expression", None)
+    with pytest.raises(NotImplementedError, match="Case-sensitive"):
+        test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA|cased:
+                                - value1
+                                - value2
+                        condition: sel
+                """))
+
+
 def test_convert_or_in_separate(test_backend):
     assert test_backend.convert(SigmaCollection.from_yaml("""
                     title: Test

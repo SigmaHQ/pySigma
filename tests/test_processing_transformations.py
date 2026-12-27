@@ -2696,6 +2696,33 @@ def test_map_string_transformation_correlation_rule(
     assert sigma_correlation_rule == orig_correlation_rule
 
 
+@pytest.mark.parametrize(
+    ("mapped", "query"),
+    [
+        ("Foo", 'field casematch "Foo"'),
+        (["Foo", "Bar"], 'field casematch "Foo" or field casematch "Bar"'),
+    ],
+)
+def test_map_string_preserves_cased_values(mapped, query):
+    rule = SigmaRule.from_dict(
+        {
+            "title": "Test",
+            "logsource": {"category": "test"},
+            "detection": {"sel": {"field|cased": "Original"}, "condition": "sel"},
+        }
+    )
+    pipeline = ProcessingPipeline(
+        [ProcessingItem(MapStringTransformation(mapping={"Original": mapped}))]
+    )
+    pipeline.apply(rule)
+
+    values = rule.detection.detections["sel"].detection_items[0].value
+    assert all(isinstance(value, SigmaCasedString) for value in values)
+    backend = TextQueryTestBackend()
+    backend.convert_or_as_in = False  # Expose the match operator for each mapped value.
+    assert backend.convert(SigmaCollection([rule])) == [query]
+
+
 def test_map_string_transformation_to_dict(dummy_pipeline):
     """Test that to_dict() works after applying a map_string transformation (issue #496)."""
     rule = SigmaRule.from_dict(

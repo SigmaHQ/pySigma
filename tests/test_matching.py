@@ -1509,15 +1509,15 @@ correlation:
             matcher, "failed_logon", now + timedelta(seconds=1)
         )
 
-    def test_mixed_name_and_id_references(self):
+    def _mixed_matcher(self, correlation_type: str) -> SigmaMatcher:
         rules = self.BASE_RULES.replace(
             f"id: {self.SUCCESS_ID}", f"id: {self.SUCCESS_ID}\nname: successful_logon"
         )
-        matcher = SigmaMatcher(SigmaCollection.from_yaml(rules + f"""---
+        return SigmaMatcher(SigmaCollection.from_yaml(rules + f"""---
 title: Logon After Failure
 status: test
 correlation:
-    type: temporal
+    type: {correlation_type}
     rules:
         - {self.FAILED_ID}
         - successful_logon
@@ -1525,9 +1525,26 @@ correlation:
         - user
     timespan: 5m
 """))
+
+    @pytest.mark.parametrize("correlation_type", ["temporal", "temporal_ordered"])
+    def test_mixed_name_and_id_references(self, correlation_type):
+        matcher = self._mixed_matcher(correlation_type)
         now = datetime.now(tz=timezone.utc)
         self._fire(matcher, "failed_logon", now)
-        assert self._fire(matcher, "successful_logon", now).count("Logon After Failure") == 1
+        assert (
+            self._fire(matcher, "successful_logon", now + timedelta(seconds=1)).count(
+                "Logon After Failure"
+            )
+            == 1
+        )
+
+    def test_mixed_name_and_id_references_ordered_wrong_order(self):
+        matcher = self._mixed_matcher("temporal_ordered")
+        now = datetime.now(tz=timezone.utc)
+        self._fire(matcher, "successful_logon", now)
+        assert "Logon After Failure" not in self._fire(
+            matcher, "failed_logon", now + timedelta(seconds=1)
+        )
 
 
 _group_state_yaml = """
@@ -2385,6 +2402,36 @@ correlation:
             self._fire(matcher, "suspicious", ts=t2)
             matches = self._fire(matcher, "successful_logon", ts=t3)
             assert not any(m.rule.name == "ext_ordered3_corr" for m in matches)
+
+    def test_group_by_aliases(self):
+        collection = self._make_collection("""
+title: Logon After Failure
+name: logon_after_failure
+correlation:
+    type: temporal
+    condition: failed_logon and successful_logon
+    timespan: 5m
+    group-by: user
+    aliases:
+        user:
+            failed_logon: TargetUserName
+            successful_logon: User
+""")
+        now = datetime.now(tz=timezone.utc)
+        source = EventLogSource(category="test", product="test")
+        with SigmaMatcher(collection) as matcher:
+            matcher.match(Event(now, source, {"event": "failed_logon", "TargetUserName": "alice"}))
+            matches = matcher.match(
+                Event(now, source, {"event": "successful_logon", "User": "bob"})
+            )
+            assert not any(m.rule.name == "logon_after_failure" for m in matches)
+
+            matches = matcher.match(
+                Event(now, source, {"event": "successful_logon", "User": "alice"})
+            )
+            assert [m.group_values for m in matches if m.rule.name == "logon_after_failure"] == [
+                {"user": "alice"}
+            ]
 
     def test_group_by_isolation(self):
         """Extended AND: group-by keeps user windows separate."""

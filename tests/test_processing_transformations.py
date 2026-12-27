@@ -638,6 +638,36 @@ def test_field_mapping_one_to_many_and_linked_to_dict_raises(selection):
         )
 
 
+@pytest.mark.parametrize(
+    "selection,expected_selection",
+    [
+        (
+            {"CommandLine|neq": "whoami"},
+            {"cmd1|neq": "whoami", "cmd2|neq": "whoami"},
+        ),
+        (
+            {"CommandLine|neq": ["whoami", "id"]},
+            {"cmd1|neq": ["whoami", "id"], "cmd2|neq": ["whoami", "id"]},
+        ),
+        (
+            {"CommandLine|contains|all|neq": ["who", "ami"]},
+            {
+                "cmd1|contains|all|neq": ["*who*", "*ami*"],
+                "cmd2|contains|all|neq": ["*who*", "*ami*"],
+            },
+        ),
+    ],
+)
+def test_field_mapping_one_to_many_neq(selection, expected_selection):
+    """neq excludes the value from all fields: "not (cmd1=x or cmd2=x)" and not "not cmd1=x or
+    not cmd2=x", which matches as soon as one of the fields has another value."""
+    result, expected, roundtrip = _field_mapping_to_dict_roundtrip(
+        selection, {"CommandLine": ["cmd1", "cmd2"]}
+    )
+    assert result == [expected_selection]
+    assert roundtrip == expected
+
+
 def test_hashes_transformation_to_dict_keeps_or(hashes_transformation):
     rule = SigmaRule.from_dict(
         {
@@ -2187,6 +2217,39 @@ def test_set_fields_transformation(dummy_pipeline, sigma_rule):
     transformation.set_pipeline(dummy_pipeline)
     transformation.apply(sigma_rule)
     assert sigma_rule.fields == ["field1", "field2", "field3"]
+
+
+@pytest.mark.parametrize(
+    ("operation", "field", "expected"),
+    [
+        ("add_field", "Image", ["User", "Host", "Image"]),
+        ("remove_field", "Host", ["User"]),
+    ],
+)
+def test_set_fields_isolated_between_rules(sigma_rule, operation, field, expected):
+    pipeline = ProcessingPipeline.from_dict(
+        {
+            "transformations": [
+                {"type": "set_field", "fields": ["User", "Host"]},
+                {
+                    "type": operation,
+                    "field": field,
+                    "rule_conditions": [{"type": "logsource", "category": "process_creation"}],
+                },
+            ]
+        }
+    )
+    process_rule = deepcopy(sigma_rule)
+    process_rule.logsource = SigmaLogSource(category="process_creation")
+    later_rule = deepcopy(sigma_rule)
+
+    pipeline.apply(sigma_rule)
+    pipeline.apply(process_rule)
+    pipeline.apply(later_rule)
+
+    assert process_rule.fields == expected
+    assert sigma_rule.fields == ["User", "Host"]
+    assert later_rule.fields == ["User", "Host"]
 
 
 def test_replace_string_simple(dummy_pipeline, sigma_rule: SigmaRule):

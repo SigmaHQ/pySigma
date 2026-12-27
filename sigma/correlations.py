@@ -165,7 +165,7 @@ class SigmaCorrelationCondition:
             cond_percentile = int(d["percentile"])
         except KeyError:
             cond_percentile = None
-        except ValueError:
+        except (TypeError, ValueError, OverflowError):
             raise sigma_exceptions.SigmaCorrelationConditionError(
                 f"'{ d['percentile'] }' is no valid Sigma correlation condition percentile",
                 source=source,
@@ -546,6 +546,10 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
             }
             and isinstance(self.condition, SigmaCorrelationCondition)
             and self.condition.fieldref is None
+            and not any(
+                isinstance(error, sigma_exceptions.SigmaCorrelationConditionError)
+                for error in self.errors
+            )
         ):
             # Format type name for error message (special case for VALUE_COUNT to match existing tests)
             if self.type == SigmaCorrelationType.VALUE_COUNT:
@@ -814,7 +818,7 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
 
     def resolve_rule_references(self: Self, rule_collection: SigmaCollection) -> None:
         """
-        Resolves all rule references in the rules property to actual Sigma rules.
+        Resolves rule references in the rules and aliases properties to actual Sigma rules.
         If rules is None and an extended condition is defined, extracts rule references
         from the condition. Populates the referenced_rules list with resolved references.
 
@@ -837,6 +841,8 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
             rule.add_backreference(self)
             if not self.generate:
                 rule.disable_output()
+
+        self.aliases.resolve_rule_references(rule_collection)
 
     def flatten_rules(
         self: Self, include_correlations: bool = True

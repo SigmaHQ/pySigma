@@ -14,6 +14,7 @@ from sigma.exceptions import (
     SigmaCorrelationRuleError,
     SigmaCorrelationTypeError,
     SigmaRuleNotFoundError,
+    SigmaRuleLocation,
     SigmaTimespanError,
 )
 
@@ -1514,12 +1515,73 @@ def test_extended_condition_parse_deeply_nested():
     }
 
 
-def test_correlation_condition_invalid_percentile():
+@pytest.mark.parametrize("percentile", ["not_a_number", None, [], {}, float("inf"), float("-inf")])
+def test_correlation_condition_invalid_percentile(percentile):
     """Test that invalid percentile value raises error."""
-    with pytest.raises(SigmaCorrelationConditionError, match="no valid.*percentile"):
+    source = SigmaRuleLocation("correlation.yml")
+    with pytest.raises(SigmaCorrelationConditionError, match="no valid.*percentile") as exc:
         SigmaCorrelationCondition.from_dict(
-            {"gte": 10, "field": "testfield", "percentile": "not_a_number"}
+            {"gte": 10, "field": "testfield", "percentile": percentile}, source=source
         )
+    assert exc.value.source is source
+
+
+@pytest.mark.parametrize("percentile", [None, [], {}, float("inf"), float("-inf")])
+@pytest.mark.parametrize("collect_errors", [False, True])
+def test_correlation_invalid_percentile_error_handling(percentile, collect_errors):
+    rule_dict = correlation_rule_dict(
+        type="value_percentile",
+        condition={"gte": 10, "field": "testfield", "percentile": percentile},
+    )
+    if collect_errors:
+        rule = SigmaCorrelationRule.from_dict(rule_dict, collect_errors=True)
+        assert len(rule.errors) == 1
+        assert isinstance(rule.errors[0], SigmaCorrelationConditionError)
+        assert "no valid Sigma correlation condition percentile" in str(rule.errors[0])
+    else:
+        with pytest.raises(SigmaCorrelationConditionError, match="no valid.*percentile"):
+            SigmaCorrelationRule.from_dict(rule_dict)
+
+
+def test_correlation_invalid_percentile_collection_continues(rule_collection):
+    invalid_rule = correlation_rule_dict(
+        type="value_percentile",
+        condition={"gte": 10, "field": "testfield", "percentile": None},
+    )
+    collection = SigmaCollection.from_dicts(
+        [invalid_rule, rule_collection.rules[0].to_dict()], collect_errors=True
+    )
+    assert len(collection.rules) == 2
+    assert len(collection.errors) == 1
+    assert isinstance(collection.errors[0], SigmaCorrelationConditionError)
+    healthy_rule = next(rule for rule in collection.rules if rule.name == "failed_login")
+    assert healthy_rule.errors == []
+
+
+@pytest.mark.parametrize(
+    "correlation_type",
+    ["value_count", "value_sum", "value_avg", "value_median", "value_percentile"],
+)
+def test_correlation_invalid_aggregate_condition_collect_errors(correlation_type):
+    rule = SigmaCorrelationRule.from_dict(
+        correlation_rule_dict(
+            type=correlation_type, condition={"gte": "invalid", "field": "testfield"}
+        ),
+        collect_errors=True,
+    )
+    assert len(rule.errors) == 1
+    assert isinstance(rule.errors[0], SigmaCorrelationConditionError)
+    assert "no valid Sigma correlation condition count" in str(rule.errors[0])
+
+
+@pytest.mark.parametrize(
+    "percentile,expected", [(None, None), (0, 0), (50, 50), (100, 100), ("95", 95)]
+)
+def test_correlation_condition_valid_percentile(percentile, expected):
+    condition = {"gte": 10, "field": "testfield"}
+    if percentile is not None:
+        condition["percentile"] = percentile
+    assert SigmaCorrelationCondition.from_dict(condition).percentile == expected
 
 
 def test_correlation_condition_to_dict_with_percentile():

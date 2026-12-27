@@ -6,7 +6,7 @@ import threading
 import types
 from typing import ClassVar, Any, Iterable, cast, Union, get_type_hints, TYPE_CHECKING
 from dataclasses import dataclass, field, replace
-from sigma.conditions import ConditionOR
+from sigma.conditions import ConditionAND, ConditionOR
 from sigma.modifiers import SigmaBase64OffsetModifier
 from sigma.correlations import SigmaCorrelationCondition, SigmaCorrelationRule
 from sigma.processing.regex import ProcessingRegularExpressionMixin
@@ -513,7 +513,8 @@ class FieldMappingTransformationBase(DetectionItemTransformation):
                         dataclasses.replace(detection_item, field=field, auto_modifiers=False)
                         for field in mapping
                     ],
-                    item_linking=ConditionOR,
+                    # A negated item must match none of the mapped fields.
+                    item_linking=ConditionAND if detection_item.negated else ConditionOR,
                 )
         if field_match or fieldref_match:  # field name was changed or field reference was mapped
             if self._pipeline is not None and mapping is not None:

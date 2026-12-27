@@ -3,7 +3,7 @@ from typing import Any, get_type_hints
 from sigma.backends.test import TextQueryTestBackend
 from sigma.collection import SigmaCollection
 from sigma.conversion.base import TextQueryBackend
-from sigma.conditions import ConditionFieldEqualsValueExpression
+from sigma.conditions import ConditionFieldEqualsValueExpression, ConditionValueExpression
 from sigma.conversion.state import ConversionState
 from sigma.processing.conditions import IncludeFieldCondition
 from sigma.processing.finalization import ConcatenateQueriesFinalizer
@@ -33,6 +33,7 @@ import pytest
 from sigma.processing.transformations.failure import StrictFieldMappingFailure
 from sigma.types import (
     SigmaExpansion,
+    SigmaNumber,
     SigmaRegularExpression,
     SigmaRegularExpressionFlag,
     SigmaString,
@@ -72,6 +73,42 @@ def test_backend() -> TextQueryTestBackend:
             ]
         ),
     )
+
+
+@pytest.mark.parametrize(
+    "convert",
+    [
+        TextQueryBackend.convert_condition_field_eq_val_str,
+        TextQueryBackend.convert_condition_field_eq_val_str_case_sensitive,
+        TextQueryBackend.convert_condition_field_eq_val_bool,
+        TextQueryBackend.convert_condition_field_eq_val_re,
+        TextQueryBackend.convert_condition_field_eq_val_re_contains,
+        TextQueryBackend.convert_condition_field_eq_val_cidr,
+        TextQueryBackend.convert_condition_field_compare_op_val,
+        TextQueryBackend.convert_condition_field_eq_field,
+        TextQueryBackend.convert_condition_field_eq_query_expr,
+    ],
+)
+def test_field_conversion_reports_actual_type(test_backend, convert):
+    cond = ConditionFieldEqualsValueExpression("field", SigmaNumber(42))
+
+    with pytest.raises(TypeError, match="SigmaNumber"):
+        convert(test_backend, cond, ConversionState())
+
+
+@pytest.mark.parametrize(
+    "convert",
+    [
+        TextQueryBackend.convert_condition_val_str,
+        TextQueryBackend.convert_condition_val_re,
+        TextQueryBackend.convert_condition_query_expr,
+    ],
+)
+def test_value_conversion_reports_actual_type(test_backend, convert):
+    cond = ConditionValueExpression(SigmaNumber(42))
+
+    with pytest.raises(TypeError, match="SigmaNumber"):
+        convert(test_backend, cond, ConversionState())
 
 
 def test_backend_pipeline_with_postprocessing():

@@ -1,4 +1,5 @@
 import pytest
+import yaml
 from datetime import date, datetime
 from uuid import UUID
 from sigma import conditions
@@ -1928,6 +1929,7 @@ def test_sigmarule_to_dict(sigma_rule: SigmaRule):
         "title": "Test",
         "id": "9a6cafa7-1481-4e64-89a1-1f69ed08618c",
         "name": "test",
+        "taxonomy": "test",
         "status": "test",
         "description": "This is a test",
         "references": [
@@ -1965,6 +1967,55 @@ def test_sigmarule_to_dict(sigma_rule: SigmaRule):
         "level": "low",
         "scope": ["scope1", "scope2"],
     }
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"license": "MIT"},
+        {"taxonomy": "custom"},
+        {
+            "license": "MIT",
+            "taxonomy": "on",
+            "related": [
+                {"id": "65c4e7a8-f59f-4c23-9035-aabe1a633583", "type": "similar"},
+                {"id": "65048a0f-1636-43fd-ac6c-6c40633a481d", "type": "derived"},
+            ],
+        },
+        {"related": []},
+        {},
+    ],
+)
+def test_sigmarule_metadata_round_trip(metadata):
+    definition = {
+        "title": "Test",
+        "logsource": {"category": "test"},
+        "detection": {"sel": {"field": "value"}, "condition": "sel"},
+        **metadata,
+    }
+    rule = SigmaRule.from_dict(definition)
+    exported = rule.to_dict()
+    assert exported == definition
+    assert SigmaRule.from_dict(exported) == rule
+    assert SigmaRule.from_yaml(yaml.safe_dump(exported)).to_dict() == definition
+
+
+@pytest.mark.parametrize("taxonomy", [["custom"], "", "\t"])
+def test_sigmarule_to_dict_skips_invalid_metadata_when_collecting_errors(taxonomy):
+    rule = SigmaRule.from_dict(
+        {
+            "title": "Test",
+            "license": 123,
+            "taxonomy": taxonomy,
+            "related": [{"type": "derived"}],
+            "logsource": {"category": "test"},
+            "detection": {"sel": {"field": "value"}, "condition": "sel"},
+        },
+        collect_errors=True,
+    )
+    exported = rule.to_dict()
+    assert {"license", "taxonomy", "related"}.isdisjoint(exported)
+    assert SigmaRule.from_dict(exported).taxonomy == "sigma"
 
 
 def test_sanitize_metadata_string_removes_control_characters():
@@ -2010,6 +2061,9 @@ def test_sigmarule_metadata_sanitization_from_dict():
     assert rule.taxonomy == "sigma"
     assert rule.description == "desc"
     assert rule.license == "MIT"
+    exported = rule.to_dict()
+    assert exported["license"] == "MIT"
+    assert "taxonomy" not in exported
     assert rule.references == ["ref1", "ref2"]
     assert rule.tags == [SigmaRuleTag("attack", "execution")]
     assert rule.author == "Thomas"

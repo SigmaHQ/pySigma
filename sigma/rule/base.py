@@ -607,7 +607,18 @@ class SigmaRuleBase:
             if (l := self.__getattribute__(field)) is not None and len(l) > 0:
                 d[field] = sanitize_metadata_value(l.copy())
 
-        # the special cases
+        # With collect_errors=True these attributes may still hold invalid input.
+        if isinstance(self.license, str):
+            d["license"] = sanitize_metadata_string(self.license)
+        if isinstance(self.taxonomy, str):
+            taxonomy = sanitize_metadata_string(self.taxonomy)
+            if taxonomy and taxonomy != "sigma":
+                d["taxonomy"] = taxonomy
+        if isinstance(self.related, SigmaRelated):
+            d["related"] = [
+                {"id": str(item.id), "type": str(item.type)} for item in self.related.related
+            ]
+
         if len(self.tags) > 0:
             d["tags"] = [sanitize_metadata_string(str(tag)) for tag in self.tags]
         if self.date is not None:

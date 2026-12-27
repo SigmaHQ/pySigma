@@ -34,6 +34,12 @@ Correlation Types
 Correlation Conditions
 ----------------------
 
+Malformed ``percentile`` values that cannot be converted to an integer raise
+``SigmaCorrelationConditionError``. This includes null, list, mapping and infinite
+values. With ``collect_errors=True``, the error is recorded on the rule and collection
+instead of interrupting collection loading. Omitting ``percentile`` still leaves it
+unset; accepted integer conversions, including zero, are unchanged.
+
 .. autoclass:: sigma.correlations.SigmaCorrelationCondition
    :members:
    :undoc-members:

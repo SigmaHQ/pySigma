@@ -40,7 +40,7 @@ The simplest conversion workflow involves three steps:
    backend = TextQueryTestBackend()
 
    # Step 3: Convert
-   collection = SigmaCollection(rules=[rule])
+   collection = SigmaCollection([rule])
    result = backend.convert(collection)
 
 The result is a list of queries in the backend's output format.

@@ -225,33 +225,33 @@ Loading Pipelines from YAML
    with open("pipeline.yml") as f:
        pipeline = ProcessingPipeline.from_yaml(f.read(), source_path="pipeline.yml")
 
-  To opt into security-sensitive behavior, pass a ``SigmaPolicy`` explicitly:
+To opt into security-sensitive behavior, pass a ``SigmaPolicy`` explicitly:
 
-  .. code-block:: python
+.. code-block:: python
 
-     from sigma.policy import SigmaPolicy
-     from sigma.policy.regex_engine import RE2RegexEngine
-     from sigma.processing.pipeline import ProcessingPipeline
+   from sigma.policy import SigmaPolicy
+   from sigma.policy.regex_engine import RE2RegexEngine
+   from sigma.processing.pipeline import ProcessingPipeline
 
-     policy = SigmaPolicy(
-       regex_engine=RE2RegexEngine(),
-       allow_template_vars=True,
+   policy = SigmaPolicy(
+     regex_engine=RE2RegexEngine(),
+     allow_template_vars=True,
+   )
+
+   with open("pipeline.yml") as f:
+     pipeline = ProcessingPipeline.from_yaml(
+       f.read(),
+       source_path="pipeline.yml",
+       policy=policy,
      )
 
-     with open("pipeline.yml") as f:
-       pipeline = ProcessingPipeline.from_yaml(
-         f.read(),
-         source_path="pipeline.yml",
-         policy=policy,
-       )
+.. note::
 
-  .. note::
-
-     ``policy``, ``allow_template_vars``, ``vars_allowed_paths``,
-     ``allow_external_sources``, and ``restrict_template_path`` are not part of the
-     trusted YAML schema for pipeline items. pySigma sanitizes these keys when nested
-     transformation or finalizer definitions are loaded from dictionaries or YAML.
-     See :doc:`sigma_policy` for the effective policy model.
+   ``policy``, ``allow_template_vars``, ``vars_allowed_paths``,
+   ``allow_external_sources``, and ``restrict_template_path`` are not part of the
+   trusted YAML schema for pipeline items. pySigma sanitizes these keys when nested
+   transformation or finalizer definitions are loaded from dictionaries or YAML.
+   See :doc:`sigma_policy` for the effective policy model.
 
 Combining Pipelines
 ^^^^^^^^^^^^^^^^^^^

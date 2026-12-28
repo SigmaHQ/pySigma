@@ -1378,10 +1378,16 @@ class TestCorrelationNestedFields:
             return [
                 [
                     m.group_values
-                    for m in matcher.match(Event(now, logsource, {"event": {"type": "login"}, **e}))
+                    for m in matcher.match(
+                        Event(
+                            now + timedelta(seconds=i),
+                            logsource,
+                            {"event": {"type": "login"}, **e},
+                        )
+                    )
                     if m.rule.name == "correlation"
                 ]
-                for e in events
+                for i, e in enumerate(events)
             ]
 
     def test_group_by(self):
@@ -1415,6 +1421,26 @@ class TestCorrelationNestedFields:
             [{"users.name": "bob"}],
             [],
             [{"users.name": None}],
+        ]
+
+    def test_group_by_format_switch_in_window(self):
+        """Groups continue when events switch from nested lists to flat keys within the window."""
+        correlation = {
+            "type": "event_count",
+            "group-by": ["tenant", "service.name"],
+            "condition": {"gte": 2},
+        }
+        events = [
+            {"tenant": "A", "service": [{"name": "web"}, {"name": "web"}]},
+            {"tenant": "B", "service": [{"name": "web"}, {"name": "web"}]},
+            {"tenant": "A", "service": [{"name": "api"}, {"name": "api"}]},
+            {"tenant": "A", "service.name": "web"},
+        ]
+        assert self._correlate(correlation, events) == [
+            [],
+            [],
+            [],
+            [{"tenant": "A", "service.name": "web"}],
         ]
 
     @pytest.mark.parametrize("field", ["user.name", ["user.domain", "user.name"]])

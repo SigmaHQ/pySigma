@@ -328,7 +328,7 @@ is applied.
      - The rule is a correlation rule.
    * - ``rule_attribute``
      - ``RuleAttributeCondition``
-     - Match by rule attribute (title, id, status, level, etc.).
+     - Match by rule attribute (title, id, status, level, etc.). Unset optional attributes do not match.
    * - ``tag``
      - ``RuleTagCondition``
      - Match by rule tag.
@@ -435,7 +435,7 @@ These are the ``type`` values for the ``transformations`` section.
      - Description
    * - ``field_name_mapping``
      - ``FieldMappingTransformation``
-     - Map field names using a dictionary. Supports one-to-many mappings.
+     - Map field names using a dictionary. Supports one-to-many mappings: the target fields are OR-linked, for ``neq`` items none of them may match.
    * - ``field_name_prefix_mapping``
      - ``FieldPrefixMappingTransformation``
      - Map field name prefixes (e.g., ``win.`` → ``windows.``).
@@ -456,7 +456,8 @@ These are the ``type`` values for the ``transformations`` section.
      - Remove a field from the rule's fields list.
    * - ``set_field``
      - ``SetFieldTransformation``
-     - Set a field in detection items to a specific name.
+     - Replace the rule's output ``fields`` list. Each rule gets its own copy, so later
+       ``add_field`` and ``remove_field`` steps affect only the rules they match.
 
 **Value Transformations:**
 
@@ -766,6 +767,57 @@ To create a custom transformation, subclass the appropriate base class:
        def apply_string_value(self, field: str, val: SigmaString) -> SigmaString | None:
            # Return transformed value, or None to keep original
            return val + "_modified"
+
+Filtering External CSV Rows
+---------------------------
+
+The ``file_placeholders``, ``http_placeholders``, and ``command_placeholders``
+transformations can select CSV rows by metadata columns before extracting
+``csv_column``. Set ``csv_filters`` to a mapping of header names to regular
+expressions. Each expression must match its corresponding cell using regex search;
+all configured column filters must match a row. Anchors such as ``^`` and ``$``
+restrict a pattern to the entire cell. Patterns use the regex engine selected by
+:doc:`sigma_policy`.
+
+For example, consider this synthetic threat-intelligence feed:
+
+.. code-block:: text
+
+   indicator,actor,kind
+   one.example,APT-example,domain
+   two.example,other,domain
+   192.0.2.1,APT-example,ip
+
+This pipeline selects ``one.example`` as the replacement for ``%myvar%``:
+
+.. code-block:: yaml
+
+   transformations:
+     - type: http_placeholders
+       include: [myvar]
+       url: https://example.invalid/feed.csv
+       format: csv
+       csv_column: indicator
+       csv_filters:
+         actor: '^APT-example$'
+         kind: '^domain$'
+
+External-source access still requires an explicit policy with
+``allow_external_sources=True`` or ``PYSIGMA_ALLOW_EXTERNAL_SOURCES=1``;
+see :doc:`sigma_policy`. The example URL is illustrative, not a live feed.
+
+``csv_filters`` requires ``format: csv`` and ``csv_has_header: true`` (the default).
+``csv_column`` can still be a header name or a zero-based integer index. Missing
+configured header names and invalid regexes raise ``SigmaConfigurationError``.
+Rows missing a required cell are skipped; an explicitly empty cell can match
+``^$``. An empty source, a header-only source, or no matching rows yields no
+replacement values. An omitted or empty ``csv_filters`` mapping keeps the existing
+CSV parsing behavior.
+
+The existing ``filter`` option remains an extracted-value filter for every format.
+It does not search other CSV columns. When both options are set, ``csv_filters``
+selects rows first, then ``filter`` is applied to the values extracted from
+``csv_column``.
 
 Pipeline Variables
 ------------------

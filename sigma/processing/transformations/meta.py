@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 @dataclass
 class NestedProcessingTransformation(PreprocessingTransformation):
     """Executes a nested processing pipeline as transformation. Main purpose is to apply a
-    whole set of transformations that match the given conditions of the enclosng processing item.
+    whole set of transformations that match the given conditions of the enclosing processing item.
     """
 
     items: InitVar[list[dict[str, Any] | "ProcessingItem"]]

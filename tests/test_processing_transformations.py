@@ -24,6 +24,7 @@ from sigma.exceptions import (
     SigmaTypeError,
 )
 from sigma.modifiers import SigmaExpandModifier, SigmaRegularExpressionModifier
+from sigma.policy.profiles import TrustedPolicy
 from sigma.processing.conditions import (
     FieldNameProcessingItemAppliedCondition,
     IncludeFieldCondition,
@@ -1722,6 +1723,45 @@ def test_valuelist_placeholders_re(sigma_rule_placeholders_simple_re: SigmaRule)
             )
         ]
     )
+
+
+def test_wildcard_placeholders_re(dummy_pipeline, sigma_rule_placeholders_simple_re: SigmaRule):
+    transformation = WildcardPlaceholderTransformation()
+    transformation.set_pipeline(dummy_pipeline)
+    transformation.apply(sigma_rule_placeholders_simple_re)
+    detection_item = (
+        sigma_rule_placeholders_simple_re.detection.detections["test"]
+        .detection_items[0]
+        .detection_items[0]
+    )
+    assert [str(value.regexp) for value in detection_item.value] == ["value.*test.*end"]
+
+
+def test_placeholders_re_multiple_transformations(sigma_rule_placeholders_simple_re: SigmaRule):
+    pipeline = ProcessingPipeline(
+        items=[
+            ProcessingItem(ValueListPlaceholderTransformation(include=["var1"])),
+            ProcessingItem(WildcardPlaceholderTransformation(include=["var2"])),
+        ],
+        vars={"var1": ["val1", "val.*2"]},
+    )
+    pipeline.apply(sigma_rule_placeholders_simple_re)
+    detection_item = (
+        sigma_rule_placeholders_simple_re.detection.detections["test"]
+        .detection_items[0]
+        .detection_items[0]
+    )
+    assert [str(value.regexp) for value in detection_item.value] == [
+        "valueval1test.*end",
+        "valueval.*2test.*end",
+    ]
+
+
+def test_placeholders_re_keep_policy():
+    regexp = SigmaRegularExpression("(?=foo)%var%", policy=TrustedPolicy).insert_placeholders()
+    transformation = WildcardPlaceholderTransformation()
+    result = transformation.apply_value("field", regexp)
+    assert [(str(value.regexp), value.policy) for value in result] == [("(?=foo).*", TrustedPolicy)]
 
 
 def test_valuelist_placeholders_correlation_rule(sigma_correlation_rule, dummy_pipeline):

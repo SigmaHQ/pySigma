@@ -448,14 +448,16 @@ class SigmaUTF16Modifier(SigmaValueModifier[SigmaString, SigmaString]):
 
 class SigmaWindowsDashModifier(SigmaValueModifier[SigmaString, SigmaExpansion]):
     """
-    Expand parameter characters / and - that are often interchangeable in Windows into the other
-    form if it appears between word boundaries. E.g. in -param-name the first dash will be expanded
-    into /param-name while the second dash is left untouched.
+    Expand the parameter characters -, /, en dash, em dash and horizontal bar that are often
+    interchangeable in Windows into the other forms if they appear at the beginning of a word. E.g.
+    in -param-name the first dash will be expanded into /param-name while the second dash is left
+    untouched.
     """
 
     en_dash = chr(int("2013", 16))
     em_dash = chr(int("2014", 16))
     horizontal_bar = chr(int("2015", 16))
+    dash_pattern = re.compile(f"\\B[-/{en_dash}{em_dash}{horizontal_bar}]\\b")
     max_expanded_dashes = 3
 
     def modify(self, val: SigmaString) -> SigmaExpansion:
@@ -467,7 +469,7 @@ class SigmaWindowsDashModifier(SigmaValueModifier[SigmaString, SigmaExpansion]):
             else:
                 yield p
 
-        with_placeholders = val.replace_with_placeholder(re.compile("\\B[-/]\\b"), "_windash")
+        with_placeholders = val.replace_with_placeholder(self.dash_pattern, "_windash")
         expanded_dashes = sum(
             1
             for part in with_placeholders.s

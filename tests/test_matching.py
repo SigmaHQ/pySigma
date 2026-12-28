@@ -15,6 +15,7 @@ from sigma.matching import (
     SigmaMatcher,
     SigmaRuleMatcher,
 )
+from sigma.types import CompareOperators, SigmaCompareExpression, SigmaNumber
 
 
 @pytest.fixture
@@ -183,6 +184,118 @@ detection:
         detection = self._selection("names|fieldref: user")
         assert self._matches(detection, {"names": ["alice", "bob"], "user": "bob"})
         assert not self._matches(detection, {"names": ["alice"], "user": "bob"})
+
+    @pytest.mark.parametrize(
+        "data, expected",
+        [
+            ({"actor.name": "alice", "target.name": "alice"}, True),
+            ({"actor.name": "alice", "target": {"name": "alice"}}, True),
+            ({"actor": {"name": "alice"}, "target": {"name": "alice"}}, True),
+            ({"actor": {"name": "alice"}, "target.name": "alice"}, True),
+            ({"actor.name": "alice", "target.name": ["bob", "alice"]}, True),
+            ({"actor.name": ["bob", "alice"], "target.name": ["carol", "alice"]}, True),
+            ({"actor.name": "alice", "target": [{"name": "bob"}, {"name": "alice"}]}, True),
+            ({"actor": [{"name": "alice"}], "target": [{"name": "alice"}]}, True),
+            ({"actor": {"name": "alice"}, "target": {"name": "bob"}}, False),
+            ({"actor.name": ["alice"], "target.name": ["bob"]}, False),
+            ({"actor.name": "alice", "target": {"name": []}}, False),
+            ({"actor.name": "alice", "target": {"name": None}}, False),
+            ({"actor.name": "alice", "target": {}}, False),
+            ({"actor": {}, "target": {"name": "alice"}}, False),
+            ({"actor": {"name": None}, "target": {"name": None}}, False),
+            (
+                {"actor.name": "alice", "target.name": "bob", "target": {"name": "alice"}},
+                False,
+            ),
+            (
+                {"actor.name": "alice", "target.name": "alice", "target": {"name": "bob"}},
+                True,
+            ),
+        ],
+    )
+    def test_field_reference_target(self, data, expected):
+        from copy import deepcopy
+
+        original = deepcopy(data)
+        item = "actor.name|fieldref: target.name"
+        assert self._matches(self._selection(item), data) is expected
+        assert self._matches(self._selection(item, "not selection"), data) is not expected
+        assert data == original
+
+    @pytest.mark.parametrize(
+        "modifiers, value",
+        [
+            ("fieldref", "ALICE"),
+            ("fieldref|contains", "prefix ALICE suffix"),
+            ("fieldref|startswith", "ALICE suffix"),
+            ("fieldref|endswith", "prefix ALICE"),
+        ],
+    )
+    @pytest.mark.parametrize("cased", [False, True])
+    def test_nested_reference_modifiers(self, modifiers, value, cased):
+        prefix = "cased|" if cased else ""
+        detection = self._selection(f"actor.name|{prefix}{modifiers}: target.name")
+        assert (
+            self._matches(detection, {"actor": {"name": value}, "target": {"name": "alice"}})
+            is not cased
+        )
+        assert self._matches(detection, {"actor": {"name": value}, "target": {"name": "ALICE"}})
+        assert not self._matches(detection, {"actor": {"name": value}, "target": {"name": "bob"}})
+
+    @pytest.mark.parametrize(
+        "data, expected",
+        [
+            ({"actor.name": "alice", "target.user": {"name": "alice"}}, True),
+            ({"actor.name": "alice", "target": {"user.name": "alice"}}, True),
+            ({"actor": {"name": ["bob", "alice"]}}, True),
+            ({"actor": {"name": [None]}}, False),
+        ],
+    )
+    def test_reference_target_dotted_keys_or_self(self, data, expected):
+        target = "target.user.name" if "target" in data or "target.user" in data else "actor.name"
+        assert self._matches(self._selection(f"actor.name|fieldref: {target}"), data) is expected
+
+    @pytest.mark.parametrize("source, target", [("items", "items.name"), ("items.name", "items")])
+    @pytest.mark.parametrize(
+        "data, expected",
+        [
+            ({"items": ["alice", {"name": "alice"}]}, True),
+            ({"items": ["bob", {"name": "alice"}]}, False),
+            ({"items": [None, {"name": None}]}, False),
+            ({"items": []}, False),
+        ],
+    )
+    def test_reference_overlapping_paths(self, source, target, data, expected):
+        item = f"{source}|fieldref: {target}"
+        assert self._matches(self._selection(item), data) is expected
+        assert self._matches(self._selection(item, "not selection"), data) is not expected
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_expanded_field_references(self, nested):
+        from sigma.matching.compiler import MatchCompiler
+        from sigma.rule import SigmaRule
+        from sigma.types import SigmaExpansion, SigmaFieldReference
+
+        rule = SigmaRule.from_dict(
+            {
+                "title": "Expanded references",
+                "logsource": {"product": "test"},
+                "detection": {"selection": {"actor.name": "placeholder"}, "condition": "selection"},
+            }
+        )
+        rule.detection["selection"].detection_items[0].value = [
+            SigmaExpansion([SigmaFieldReference("target.name"), SigmaFieldReference("other.name")])
+        ]
+        matcher = SigmaRuleMatcher(rule, MatchCompiler())
+        data = (
+            {"actor": {"name": "alice"}, "target": {"name": "bob"}, "other": {"name": "alice"}}
+            if nested
+            else {"actor.name": "alice", "target.name": "bob", "other.name": "alice"}
+        )
+        event = Event(
+            datetime(2026, 1, 1, tzinfo=timezone.utc), EventLogSource(product="test"), data
+        )
+        assert matcher.matches(event) is not None
 
     def test_list_and_nested_in_one_rule(self):
         detection = """    selection:
@@ -582,6 +695,64 @@ detection:
         assert len(self._match(yaml_str, {"field": True})) == 1
         assert len(self._match(yaml_str, {"field": False})) == 0
 
+    def test_number_string_value(self):
+        # Events parsed from XML or text (e.g. Windows event logs) carry numbers as strings.
+        yaml_str = """
+title: Test
+name: test
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        field: 42
+    condition: selection
+"""
+        assert len(self._match(yaml_str, {"field": "42"})) == 1
+        assert len(self._match(yaml_str, {"field": 42.0})) == 1
+        assert len(self._match(yaml_str, {"field": "43"})) == 0
+        assert len(self._match(yaml_str, {"field": "42abc"})) == 0
+        assert len(self._match(yaml_str, {"field": True})) == 0
+        assert len(self._match(yaml_str, {"other": 42})) == 0
+
+    def test_boolean_string_value(self):
+        yaml_str = """
+title: Test
+name: test
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        field: true
+    condition: selection
+"""
+        assert len(self._match(yaml_str, {"field": "true"})) == 1
+        assert len(self._match(yaml_str, {"field": "True"})) == 1
+        assert len(self._match(yaml_str, {"field": "false"})) == 0
+        assert len(self._match(yaml_str, {"field": 1})) == 0
+        assert len(self._match(yaml_str, {"other": True})) == 0
+
+    def test_boolean_false_string_value(self):
+        yaml_str = """
+title: Test
+name: test
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        field: false
+    condition: selection
+"""
+        assert len(self._match(yaml_str, {"field": False})) == 1
+        assert len(self._match(yaml_str, {"field": "false"})) == 1
+        assert len(self._match(yaml_str, {"field": "true"})) == 0
+        assert len(self._match(yaml_str, {"other": False})) == 0
+
     def test_regex(self):
         yaml_str = """
 title: Test
@@ -629,6 +800,92 @@ detection:
 """
         assert len(self._match(yaml_str, {"field": 15})) == 1
         assert len(self._match(yaml_str, {"field": 5})) == 0
+
+    def test_compare_string_value(self):
+        yaml_str = """
+title: Test
+name: test
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        field|gt: 10
+    condition: selection
+"""
+        assert len(self._match(yaml_str, {"field": "15"})) == 1
+        assert len(self._match(yaml_str, {"field": "10.5"})) == 1
+        assert len(self._match(yaml_str, {"field": "5"})) == 0
+        assert len(self._match(yaml_str, {"field": None})) == 0
+        assert len(self._match(yaml_str, {"field": True})) == 0
+
+    @pytest.mark.parametrize("value", ["9007199254740993", "9007199254740993.0"])
+    def test_large_whole_number_string_value(self, value):
+        # 2**53 + 1 is not representable as float and must not be rounded to 2**53.
+        yaml_str = """
+title: Test
+name: test
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        Bytes{modifier}: 9007199254740992
+    condition: selection
+"""
+        assert len(self._match(yaml_str.format(modifier="|gt"), {"Bytes": value})) == 1
+        assert len(self._match(yaml_str.format(modifier="|lte"), {"Bytes": value})) == 0
+        assert len(self._match(yaml_str.format(modifier=""), {"Bytes": value})) == 0
+
+    def test_compare_missing_field(self):
+        yaml_str = """
+title: Test
+name: test
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        field|lt: 10
+    condition: selection
+"""
+        assert len(self._match(yaml_str, {"other": 1})) == 0
+        assert len(self._match(yaml_str, {"field": "5"})) == 1
+
+    def test_compare_neq(self):
+        # The neq modifier negates the detection item, so a NEQ compare expression only comes
+        # from code. It must be the exact negation of number equality.
+        collection = SigmaCollection.from_yaml("""
+title: Test
+name: test
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        field: 10
+    condition: selection
+""")
+        detection_item = collection.rules[0].detection.detections["selection"].detection_items[0]
+        detection_item.value = [SigmaCompareExpression(SigmaNumber(10), CompareOperators.NEQ)]
+        with SigmaMatcher(collection) as matcher:
+
+            def matches(data: dict) -> bool:
+                event = Event(
+                    timestamp=datetime.now(tz=timezone.utc),
+                    logsource=EventLogSource(category="test", product="test"),
+                    data=data,
+                )
+                return len(matcher.match(event)) == 1
+
+            assert matches({"field": 5})
+            assert matches({"field": "abc"})
+            assert not matches({"field": 10})
+            assert not matches({"field": "10"})
 
     def test_condition_and(self):
         yaml_str = """

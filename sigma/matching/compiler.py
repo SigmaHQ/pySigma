@@ -155,6 +155,9 @@ class MatchCompiler:
         the comparison matches if it matches one of these values.
         """
         expression = self._compile_field_value(field_name, value, closures)
+        # References must resolve both paths before a source candidate overlays the event.
+        if isinstance(value, (SigmaFieldReference, SigmaExpansion)):
+            return expression
         if isinstance(value, SigmaExists):
             if "." not in field_name:
                 return expression
@@ -182,7 +185,8 @@ class MatchCompiler:
 
         elif isinstance(value, SigmaBool):
             bool_val = bool(value)
-            return f"(data.get({field_name!r}) is {bool_val})"
+            closures["_bool_equals"] = _bool_equals
+            return f"_bool_equals(data.get({field_name!r}), {bool_val})"
 
         elif isinstance(value, SigmaExists):
             if value.exists:
@@ -209,10 +213,16 @@ class MatchCompiler:
                 comparison = f"{field_str}.endswith({ref_str})"
             else:
                 comparison = f"{field_str} == {ref_str}"
-            return (
+            expression = (
                 f"(data.get({field_name!r}) is not None"
                 f" and data.get({ref_field!r}) is not None and {comparison})"
             )
+            predicate = f"_reference_{len(closures)}"
+            closures[predicate] = _compile_predicate(expression, closures)
+            closures["_match_field_reference"] = _match_field_reference
+            wrapped = f"_match_field_reference(data, {field_name!r}, {ref_field!r}, {predicate})"
+            closures["_wrapped"].append((wrapped, expression))
+            return wrapped
 
         elif isinstance(value, SigmaCompareExpression):
             num_val = value.number.number
@@ -224,7 +234,8 @@ class MatchCompiler:
                 CompareOperators.NEQ: "!=",
             }
             op_str = op_map[value.op]
-            return _present(field_name, f"data[{field_name!r}] {op_str} {num_val!r}")
+            closures["_to_number"] = _to_number
+            return _present(field_name, f"_to_number(data[{field_name!r}]) {op_str} {num_val!r}")
 
         elif isinstance(value, SigmaCIDRExpression):
             var_name = f"_cidr_{len(closures)}"
@@ -236,7 +247,7 @@ class MatchCompiler:
             # OR over all expansion values
             sub_parts = []
             for sub_val in value.values:
-                sub_parts.append(self._compile_field_value(field_name, sub_val, closures))
+                sub_parts.append(self._compile_field_item(field_name, sub_val, closures))
             return "(" + " or ".join(sub_parts) + ")"
 
         elif isinstance(value, SigmaRegularExpression):
@@ -257,7 +268,8 @@ class MatchCompiler:
 
         elif isinstance(value, SigmaNumber):
             num = value.number
-            return f"(data.get({field_name!r}) == {num!r})"
+            closures["_to_number"] = _to_number
+            return f"(_to_number(data.get({field_name!r})) == {num!r})"
 
         elif isinstance(value, SigmaCasedString):
             # Case-sensitive matching
@@ -422,6 +434,28 @@ def _nested_values(value: Any, parts: list[str], flatten_lists: bool = True) -> 
     return values
 
 
+def _match_field_reference(
+    data: dict[str, Any],
+    field_name: str,
+    ref_field: str,
+    predicate: Callable[[dict[str, Any]], bool],
+) -> bool:
+    """Resolve both fields on the original event before comparing their values."""
+    values: list[list[Any]] = []
+    for name in (field_name, ref_field):
+        value = data.get(name, _MISSING)
+        values.append(
+            _nested_values(data, name.split("."))
+            if value is _MISSING
+            else _nested_values(value, [])
+        )
+    return any(
+        predicate({**data, field_name: source, ref_field: target})
+        for source in values[0]
+        for target in values[1]
+    )
+
+
 def _field_exists(data: dict[str, Any], field_name: str) -> bool:
     """Check field presence without inspecting or expanding the final value."""
     return field_name in data or bool(_nested_values(data, field_name.split("."), False))
@@ -462,6 +496,35 @@ def _search(pattern: Any, value: Any, full: bool = False) -> bool:
     except UnicodeEncodeError:
         text = text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
         return (pattern.fullmatch(text) if full else pattern.search(text)) is not None
+
+
+def _to_number(value: Any) -> Any:
+    """Convert a numeric string to a number and return any other value unchanged.
+
+    Events parsed from XML or text, like Windows event logs, carry numbers as strings.
+    """
+    if not isinstance(value, str):
+        return value
+    # Parse whole numbers as int, also if written like "42.0": float() rounds large ones.
+    whole, _, fraction = value.strip().partition(".")
+    if not fraction.strip("0"):
+        try:
+            return int(whole)
+        except ValueError:
+            pass
+    try:
+        return float(value)
+    except ValueError:
+        return value
+
+
+def _bool_equals(value: Any, expected: bool) -> bool:
+    """Check if an event value equals a Sigma boolean, accepting "true" and "false" strings."""
+    if isinstance(value, bool):
+        return value is expected
+    if isinstance(value, str):
+        return value.strip().lower() == ("true" if expected else "false")
+    return False
 
 
 def _try_cidr(value: Any, network: Any) -> bool:

@@ -43,7 +43,7 @@ from sigma.exceptions import (
 )
 from sigma.processing.pipeline import ProcessingPipeline
 from sigma.rule import SigmaRule
-from sigma.rule.detection import SigmaDetection, SigmaDetectionItem
+from sigma.rule.detection import EmptySigmaDetections, SigmaDetection, SigmaDetectionItem
 from sigma.types import (
     CompareOperators,
     SigmaBool,
@@ -397,6 +397,11 @@ class Backend(ABC):
         if not all([isinstance(arg.value, (SigmaString, SigmaNumber)) for arg in args]):
             return False
 
+        # SigmaTimestampPart is a SigmaNumber, but must be compared with a part of the field value. An
+        # in-expression would compare it with the whole field value.
+        if any(isinstance(arg.value, SigmaTimestampPart) for arg in args):
+            return False
+
         # Check for plain strings if wildcards are not allowed for string expressions.
         if not self.in_expressions_allow_wildcards and any(
             [arg.value.contains_special() for arg in args if isinstance(arg.value, SigmaString)]
@@ -746,6 +751,16 @@ class Backend(ABC):
                 rule.source,
                 f"Correlation method '{method}' is not supported by backend '{self.name}'.",
             )
+        for referenced in rule.flatten_rules(include_correlations=False):
+            if isinstance(referenced, SigmaRule) and isinstance(
+                referenced.detection, EmptySigmaDetections
+            ):
+                raise SigmaConversionError(
+                    rule,
+                    rule.source,
+                    f"Referenced rule '{referenced.title}' has an invalid detection.",
+                )
+
         self.last_processing_pipeline.apply(rule)
 
         # Determine which conversion method to use based on type and condition type
@@ -2702,8 +2717,7 @@ class TextQueryBackend(Backend):
                         field=self.escape_and_quote_field(field),
                     )
                     for alias in aliases
-                    for alias_rule_reference, field in alias.mapping.items()
-                    if alias_rule_reference == rule_reference
+                    if (field := alias.field_of(rule_reference.rule)) is not None
                 )
             )
 

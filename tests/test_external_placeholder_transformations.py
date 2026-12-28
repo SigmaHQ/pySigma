@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
@@ -10,8 +11,11 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 import yaml
 
+from sigma.backends.test import TextQueryTestBackend
+from sigma.collection import SigmaCollection
 from sigma.exceptions import SigmaConfigurationError, SigmaSecurityError, SigmaValueError
 from sigma.processing.pipeline import ProcessingPipeline
 from sigma.processing.transformations.external import (
@@ -24,7 +28,7 @@ from sigma.processing.transformations.external import (
 from sigma.rule.rule import SigmaRule
 from sigma.types import SigmaString
 from sigma.policy import SigmaPolicy
-from sigma.policy.regex_engine import RE2RegexEngine
+from sigma.policy.regex_engine import PythonRegexEngine, RE2RegexEngine
 
 FILES_DIR = Path(__file__).parent / "files"
 PLAINTEXT_FILE = str(FILES_DIR / "placeholder_values.txt")
@@ -35,16 +39,32 @@ YAML_FILE = str(FILES_DIR / "placeholder_values.yaml")
 _ALLOW_EXTERNAL_POLICY = SigmaPolicy(regex_engine=RE2RegexEngine(), allow_external_sources=True)
 
 
-def _streaming_response(body: bytes, *, chunk_size: int = 8192) -> MagicMock:
+def _streaming_response(
+    body: bytes, *, chunk_size: int = 8192, content_type: str | None = None
+) -> MagicMock:
     """Build a mock ``requests`` response usable as a streaming context manager."""
     resp = MagicMock()
     resp.__enter__.return_value = resp
     resp.__exit__.return_value = False
-    resp.encoding = "utf-8"
+    resp.headers = {} if content_type is None else {"Content-Type": content_type}
+    resp.encoding = requests.utils.get_encoding_from_headers(
+        requests.structures.CaseInsensitiveDict(resp.headers)
+    )
     resp.raise_for_status = MagicMock()
     resp.iter_content.return_value = [
         body[i : i + chunk_size] for i in range(0, len(body), chunk_size)
     ]
+    return resp
+
+
+def _real_response(body: bytes, content_type: str | None) -> requests.Response:
+    """Build a real ``requests`` response, whose body can be streamed only once."""
+    resp = requests.Response()
+    resp.status_code = 200
+    resp.raw = io.BytesIO(body)
+    if content_type is not None:
+        resp.headers["Content-Type"] = content_type
+    resp.encoding = requests.utils.get_encoding_from_headers(resp.headers)
     return resp
 
 
@@ -286,6 +306,191 @@ class TestExternalValueSourceParsers:
             )
 
 
+class TestCSVRowFilters:
+    @pytest.mark.parametrize("column", ["indicator", 0])
+    def test_filters_metadata_before_extracting_column(self, column):
+        t = FilePlaceholderTransformation(
+            path=CSV_FILE,
+            format="csv",
+            csv_column=column,
+            csv_filters={"actor": "APT-example", "kind": "^domain$"},
+        )
+        data = (
+            "indicator,actor,kind\n"
+            "one.example,related to APT-example,domain\n"
+            "two.example,other,domain\n"
+            "192.0.2.1,APT-example,ip\n"
+        )
+        assert t._parse_data(data) == ["one.example"]
+
+    def test_combines_row_filters_with_existing_value_filter(self):
+        t = FilePlaceholderTransformation(
+            path=CSV_FILE,
+            policy=_ALLOW_EXTERNAL_POLICY,
+            format="csv",
+            csv_column="indicator",
+            csv_filters={"actor": "^APT-example$"},
+            filter=r"\.example$",
+        )
+        data = "indicator,actor\none.example,APT-example\n192.0.2.1,APT-example\n"
+        with patch.object(t, "_fetch_data", return_value=data):
+            assert t._get_values() == ["one.example"]
+
+    def test_matches_parsed_quoted_cells(self):
+        t = FilePlaceholderTransformation(
+            path=CSV_FILE,
+            format="csv",
+            csv_column="indicator",
+            csv_filters={"context": "^actor, example\nsecond line$"},
+        )
+        data = 'indicator,context\n"value,quoted","actor, example\nsecond line"\n'
+        assert t._parse_data(data) == ["value,quoted"]
+
+    def test_missing_cells_do_not_match_empty_pattern(self):
+        t = FilePlaceholderTransformation(
+            path=CSV_FILE,
+            format="csv",
+            csv_column="indicator",
+            csv_filters={"actor": "^$"},
+        )
+        assert t._parse_data("indicator,actor\nempty.example,\nmissing.example\n") == [
+            "empty.example"
+        ]
+
+    @pytest.mark.parametrize("column", ["indicator", 1, -1])
+    def test_skips_rows_missing_output_column(self, column):
+        t = FilePlaceholderTransformation(
+            path=CSV_FILE,
+            format="csv",
+            csv_column=column,
+            csv_filters={"actor": "APT-example"},
+        )
+        data = "actor,indicator\nAPT-example,one.example\nAPT-example\n"
+        expected = ["one.example", "APT-example"] if column == -1 else ["one.example"]
+        assert t._parse_data(data) == expected
+
+    @pytest.mark.parametrize("data", ["", "indicator,actor\n", "indicator,actor\nx,other\n"])
+    def test_empty_result(self, data):
+        t = FilePlaceholderTransformation(
+            path=CSV_FILE,
+            format="csv",
+            csv_column="indicator",
+            csv_filters={"actor": "APT-example"},
+        )
+        assert t._parse_data(data) == []
+
+    @pytest.mark.parametrize("data", ["indicator,kind\n", "indicator,kind\nx,domain\n"])
+    def test_missing_filter_column_raises(self, data):
+        t = FilePlaceholderTransformation(
+            path=CSV_FILE,
+            format="csv",
+            csv_column="indicator",
+            csv_filters={"actor": "APT-example"},
+        )
+        with pytest.raises(SigmaConfigurationError, match="CSV column 'actor' not found"):
+            t._parse_data(data)
+
+    def test_missing_output_column_raises_before_filtering(self):
+        t = FilePlaceholderTransformation(
+            path=CSV_FILE,
+            format="csv",
+            csv_column="indicator",
+            csv_filters={"actor": "APT-example"},
+        )
+        with pytest.raises(SigmaConfigurationError, match="CSV column 'indicator' not found"):
+            t._parse_data("actor\nother\n")
+
+    @pytest.mark.parametrize(
+        "kwargs", [{"format": "plaintext"}, {"format": "csv", "csv_has_header": False}]
+    )
+    def test_incompatible_configuration_raises_at_init(self, kwargs):
+        with pytest.raises(SigmaConfigurationError, match="csv_filters.*csv.*header"):
+            FilePlaceholderTransformation(
+                path=CSV_FILE, csv_column=0, csv_filters={"actor": "APT-example"}, **kwargs
+            )
+
+    @pytest.mark.parametrize("filters", [["actor"], {"actor": 7}, {0: "APT-example"}])
+    def test_invalid_mapping_raises_at_init(self, filters):
+        with pytest.raises(SigmaConfigurationError, match="csv_filters.*mapping.*strings"):
+            FilePlaceholderTransformation(
+                path=CSV_FILE, format="csv", csv_column=0, csv_filters=filters
+            )
+
+    def test_invalid_regex_raises_at_init(self):
+        with pytest.raises(SigmaConfigurationError, match="Invalid regex in 'csv_filters'.*actor"):
+            FilePlaceholderTransformation(
+                path=CSV_FILE,
+                format="csv",
+                csv_column=0,
+                csv_filters={"actor": "[unclosed"},
+            )
+
+    def test_uses_policy_regex_engine(self):
+        kwargs = dict(path=CSV_FILE, format="csv", csv_column=0, csv_filters={"actor": "(?=APT)"})
+        with pytest.raises(SigmaConfigurationError, match="Invalid regex in 'csv_filters'"):
+            FilePlaceholderTransformation(**kwargs, policy=_ALLOW_EXTERNAL_POLICY)
+        t = FilePlaceholderTransformation(
+            **kwargs, policy=SigmaPolicy(regex_engine=PythonRegexEngine())
+        )
+        assert t._parse_data("indicator,actor\none.example,APT-example\n") == ["one.example"]
+
+    def test_empty_mapping_keeps_existing_csv_behavior(self):
+        t = FilePlaceholderTransformation(
+            path=CSV_FILE, format="csv", csv_column=0, csv_has_header=False, csv_filters={}
+        )
+        assert t._parse_data("one.example,APT-example\n") == ["one.example"]
+
+    @pytest.mark.parametrize("cached", [False, True])
+    def test_row_filters_follow_attached_pipeline_regex_engine(self, cached):
+        t = FilePlaceholderTransformation(
+            path=CSV_FILE,
+            policy=_ALLOW_EXTERNAL_POLICY,
+            format="csv",
+            csv_column="indicator",
+            csv_filters={"actor": r"^\w+$"},
+        )
+        data = "indicator,actor\none.example,caf\u00e9\n"
+        with patch.object(t, "_fetch_data", return_value=data) as fetch:
+            if cached:
+                assert t._get_values() == []  # RE2's word character class is ASCII-only.
+            t.set_pipeline(ProcessingPipeline(policy=SigmaPolicy(regex_engine=PythonRegexEngine())))
+            assert t._get_values() == ["one.example"]
+            assert t._get_values() == ["one.example"]
+            assert fetch.call_count == (2 if cached else 1)
+
+    @pytest.mark.parametrize("cached", [False, True])
+    def test_attached_pipeline_rejects_unsupported_row_filter_before_fetch(self, cached):
+        t = FilePlaceholderTransformation(
+            path=CSV_FILE,
+            policy=SigmaPolicy(regex_engine=PythonRegexEngine(), allow_external_sources=True),
+            format="csv",
+            csv_column="indicator",
+            csv_filters={"actor": "(?=APT)"},
+        )
+        with patch.object(
+            t, "_fetch_data", return_value="indicator,actor\nx,APT-example\n"
+        ) as fetch:
+            if cached:
+                assert t._get_values() == ["x"]
+            t.set_pipeline(ProcessingPipeline(policy=_ALLOW_EXTERNAL_POLICY))
+            with pytest.raises(SigmaConfigurationError, match="Invalid regex in 'csv_filters'"):
+                t._get_values()
+            assert fetch.call_count == (1 if cached else 0)
+
+    @pytest.mark.parametrize(
+        ("cls", "source_attr", "source"),
+        [
+            (FilePlaceholderTransformation, "path", CSV_FILE),
+            (HTTPPlaceholderTransformation, "url", "https://example.invalid/feed.csv"),
+            (CommandPlaceholderTransformation, "cmd", ["unused"]),
+        ],
+    )
+    def test_existing_positional_source_argument_is_unchanged(self, cls, source_attr, source):
+        t = cls(None, None, "csv", None, 0, True, None, _ALLOW_EXTERNAL_POLICY, source)
+        assert getattr(t, source_attr) == source
+        assert t._parse_data("indicator,actor\none.example,APT-example\n") == ["one.example"]
+
+
 class TestSecurityFlag:
     def test_security_error_when_disabled(self, dummy_pipeline):
         t = FilePlaceholderTransformation(path=PLAINTEXT_FILE)
@@ -369,6 +574,24 @@ class TestFilePlaceholderTransformation:
         t.set_pipeline(dummy_pipeline)
         values = t._get_values()
         assert values == ["yaml_val1", "yaml_val2", "yaml_val3"]
+
+    @pytest.mark.parametrize(
+        "content, options",
+        [
+            (b"\xef\xbb\xbfval1\nval2\n", {}),
+            (
+                b"\xef\xbb\xbfvalue,actor\nval1,x\nval2,y\n",
+                {"format": "csv", "csv_column": "value"},
+            ),
+        ],
+        ids=["plaintext", "csv"],
+    )
+    def test_byte_order_mark_removed(self, dummy_pipeline, tmp_path, content, options):
+        path = tmp_path / "values"
+        path.write_bytes(content)
+        t = FilePlaceholderTransformation(path=str(path), policy=_ALLOW_EXTERNAL_POLICY, **options)
+        t.set_pipeline(dummy_pipeline)
+        assert t._get_values() == ["val1", "val2"]
 
     def test_values_are_cached(self, dummy_pipeline):
         t = FilePlaceholderTransformation(path=PLAINTEXT_FILE, policy=_ALLOW_EXTERNAL_POLICY)
@@ -582,6 +805,49 @@ class TestHTTPPlaceholderTransformation:
             with pytest.raises(SigmaValueError, match="exceeds max_body_size"):
                 t._get_values()
 
+    @pytest.mark.parametrize(
+        "content_type, body_encoding",
+        [
+            ("text/plain", "utf-8"),
+            ("text/plain", "iso-8859-1"),
+            ("text/plain; charset=windows-1252", "windows-1252"),
+            ("text/plain; charset='windows-1252'", "windows-1252"),
+            ("text/plain; charset=unknown", "utf-8"),
+            ("application/octet-stream", "utf-8"),
+            (None, "utf-8"),
+        ],
+        ids=[
+            "no-charset",
+            "undeclared-latin-1",
+            "windows-1252",
+            "quoted-windows-1252",
+            "unknown-charset",
+            "octet-stream",
+            "no-content-type",
+        ],
+    )
+    def test_http_decoding(self, dummy_pipeline, content_type, body_encoding):
+        # The euro sign differs between windows-1252 and the ISO-8859-1 fallback.
+        name = "M\u00fcller\u20ac.exe" if body_encoding != "iso-8859-1" else "M\u00fcller.exe"
+        body = f"{name}\nbad.exe\n".encode(body_encoding)
+        t = HTTPPlaceholderTransformation(
+            url="http://example.com/values", policy=_ALLOW_EXTERNAL_POLICY
+        )
+        t.set_pipeline(dummy_pipeline)
+        with patch("requests.request", return_value=_real_response(body, content_type)):
+            assert t._get_values() == [name, "bad.exe"]
+
+    def test_http_byte_order_mark_removed(self, dummy_pipeline):
+        t = HTTPPlaceholderTransformation(
+            url="http://example.com/values", policy=_ALLOW_EXTERNAL_POLICY
+        )
+        t.set_pipeline(dummy_pipeline)
+        response = _streaming_response(
+            b"\xef\xbb\xbfbad.exe\n", content_type="text/plain; charset=utf-8"
+        )
+        with patch("requests.request", return_value=response):
+            assert t._get_values() == ["bad.exe"]
+
 
 class TestCommandPlaceholderTransformation:
     def test_runs_command_string(self, dummy_pipeline):
@@ -700,6 +966,56 @@ transformations:
         )
         rule = SigmaRule.from_yaml(self._rule_yaml())
         pipeline.apply(rule)
+
+    def test_http_values_in_converted_query(self):
+        pipeline = ProcessingPipeline.from_yaml(
+            """
+transformations:
+  - type: http_placeholders
+    url: http://example.com/values
+""",
+            policy=_ALLOW_EXTERNAL_POLICY,
+        )
+        response = _streaming_response(
+            "M\u00fcller.exe\nbad.exe\n".encode("utf-8"), content_type="text/plain"
+        )
+        with patch("requests.request", return_value=response):
+            queries = TextQueryTestBackend(pipeline).convert(
+                SigmaCollection.from_yaml(self._rule_yaml())
+            )
+        assert queries == ['field in ("M\u00fcller.exe", "bad.exe")']
+
+    @pytest.mark.parametrize("allow_external", [False, True])
+    def test_http_csv_row_filters_in_yaml_pipeline(self, allow_external):
+        pipeline = ProcessingPipeline.from_yaml(
+            """
+transformations:
+  - type: http_placeholders
+    url: https://example.invalid/feed.csv
+    format: csv
+    csv_column: indicator
+    csv_filters:
+      actor: '^APT-example$'
+      kind: '^domain$'
+""",
+            policy=_ALLOW_EXTERNAL_POLICY if allow_external else None,
+        )
+        rule = SigmaRule.from_yaml(self._rule_yaml())
+        data = (
+            b"indicator,actor,kind\n"
+            b"one.example,APT-example,domain\n"
+            b"two.example,other,domain\n"
+            b"192.0.2.1,APT-example,ip\n"
+        )
+        backend = TextQueryTestBackend(processing_pipeline=pipeline)
+        with patch("requests.request", return_value=_streaming_response(data)) as request:
+            if allow_external:
+                assert backend.convert(SigmaCollection([rule])) == ['field="one.example"']
+                request.assert_called_once()
+            else:
+                with pytest.raises(SigmaSecurityError):
+                    backend.convert(SigmaCollection([rule]))
+                request.assert_not_called()
 
     def test_allow_external_sources_stripped_from_yaml(self):
         """allow_external_sources in pipeline YAML must not be accepted as a top-level key."""

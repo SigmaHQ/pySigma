@@ -1,5 +1,6 @@
 import inspect
 from typing import cast
+from sigma.backends.test import TextQueryTestBackend
 from sigma.collection import SigmaCollection
 from sigma.correlations import SigmaCorrelationRule
 from sigma.processing.conditions.values import MatchValueCondition
@@ -843,6 +844,60 @@ def test_rule_processing_state_condition_key_not_found(sigma_rule, dummy_process
 def test_rule_attribute_condition_nonexistent_attribute(sigma_rule):
     """Test that RuleAttributeCondition returns False for nonexistent attributes."""
     assert not RuleAttributeCondition("nonexistent_attribute", "value").match(sigma_rule)
+
+
+@pytest.fixture
+def sigma_rule_without_optional_attrs():
+    return SigmaRule.from_yaml("""
+        title: Test
+        logsource:
+            category: test_category
+            product: test_product
+        detection:
+            sel:
+                fieldA: value
+            condition: sel
+        """)
+
+
+@pytest.mark.parametrize(
+    ("attribute", "value", "op"),
+    [
+        ("level", "high", "gte"),
+        ("level", "high", "eq"),
+        ("level", "high", "ne"),
+        ("status", "stable", "eq"),
+        ("date", "2022-02-23", "lt"),
+        ("author", "someone", "eq"),
+        ("id", "00000000-0000-0000-0000-000000000000", "eq"),
+    ],
+)
+def test_rule_attribute_condition_unset_optional_attribute(
+    sigma_rule_without_optional_attrs, attribute, value, op
+):
+    """Unset optional attributes are None on the rule and must not raise."""
+    assert not RuleAttributeCondition(attribute, value, op).match(sigma_rule_without_optional_attrs)
+
+
+def test_rule_attribute_condition_unset_level_does_not_abort_conversion(
+    sigma_rule_without_optional_attrs,
+):
+    """A rule without level should convert; the pipeline condition just does not match."""
+    pipeline = ProcessingPipeline.from_yaml("""
+        transformations:
+          - id: high_severity_index
+            type: add_condition
+            conditions:
+              index: high_priority
+            rule_conditions:
+              - type: rule_attribute
+                attribute: level
+                op: gte
+                value: high
+        """)
+    collection = SigmaCollection([sigma_rule_without_optional_attrs])
+    result = TextQueryTestBackend(pipeline).convert(collection)
+    assert result == ['mappedA="value"']
 
 
 def test_rule_attribute_condition_str_ne(sigma_rule):

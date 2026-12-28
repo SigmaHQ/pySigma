@@ -621,6 +621,10 @@ class SigmaDetections:
             raise sigma_exceptions.SigmaConditionError(
                 "Sigma rule must contain at least one condition", source=source
             )
+        if not all(isinstance(cond, str) for cond in condition):
+            raise sigma_exceptions.SigmaConditionError(
+                "Sigma rule condition must be a string or a list of strings", source=source
+            )
 
         check_alias_expansion(detections, sigma_exceptions.SigmaDetectionError, source)
         return cls(
@@ -663,5 +667,4 @@ class EmptySigmaDetections(SigmaDetections):
     condition: list[str] = field(default_factory=list)
 
     def __post_init__(self: Self) -> None:
-        # Skip all checks and initializations
-        pass
+        self.parsed_condition = []

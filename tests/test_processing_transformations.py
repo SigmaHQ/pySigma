@@ -1964,6 +1964,32 @@ def test_addconditiontransformation(dummy_pipeline, sigma_rule: SigmaRule):
     )
 
 
+@pytest.mark.parametrize(
+    ("condition", "negated"),
+    [("first or second", False), (["first", "second"], True)],
+)
+def test_addconditiontransformation_to_dict_roundtrip(condition, negated):
+    original = deepcopy(condition)
+    rule = SigmaRule.from_dict(
+        {
+            "title": "Test",
+            "logsource": {"category": "test"},
+            "detection": {
+                "first": {"Status": "Success"},
+                "second": {"Status": "Failure"},
+                "condition": condition,
+            },
+        }
+    )
+    transformation = AddConditionTransformation({"Tenant": "north"}, name="tenant", negated=negated)
+    ProcessingPipeline([ProcessingItem(transformation)]).apply(rule)
+
+    assert condition == original
+    reloaded = SigmaRule.from_dict(rule.to_dict())
+    expected = TextQueryTestBackend().convert(SigmaCollection([rule]))
+    assert TextQueryTestBackend().convert(SigmaCollection([reloaded])) == expected
+
+
 def test_addconditiontransformation_correlation_rule(sigma_correlation_rule, dummy_pipeline):
     orig_correlation_rule = deepcopy(sigma_correlation_rule)
     transformation = AddConditionTransformation(
@@ -4156,6 +4182,107 @@ def test_extract_fields_transformation_mixed_matches_preserve_true():
     assert third.detection_items[0].value == [SigmaString("Qword")]
 
 
+@pytest.mark.parametrize(
+    "selection,expected_detection",
+    [
+        (
+            {"reg|neq": "Dword:1"},
+            {
+                "sel": [{"reg.type|neq": "Dword"}, {"reg.value|neq": 1}],
+                "condition": "sel",
+            },
+        ),
+        (
+            {"reg|neq": ["Dword:1", "Qword:2"]},
+            {
+                "sel1": [{"reg.type|neq": "Dword"}, {"reg.value|neq": 1}],
+                "sel2": [{"reg.type|neq": "Qword"}, {"reg.value|neq": 2}],
+                "condition": "sel1 and sel2",
+            },
+        ),
+        (
+            {"reg|all|neq": ["Dword:1", "Qword:2"]},
+            {
+                "sel1": [{"reg.type|neq": "Dword"}, {"reg.value|neq": 1}],
+                "sel2": [{"reg.type|neq": "Qword"}, {"reg.value|neq": 2}],
+                "condition": "sel1 or sel2",
+            },
+        ),
+        (
+            {"reg|neq": ["Dword:1", "Other"]},
+            {
+                "sel1": [{"reg.type|neq": "Dword"}, {"reg.value|neq": 1}],
+                "sel2": {"reg|neq": "Other"},
+                "condition": "sel1 and sel2",
+            },
+        ),
+        (
+            {"reg|cased": "Dword:1"},
+            {
+                "sel": {"reg.type|cased": "Dword", "reg.value": 1},
+                "condition": "sel",
+            },
+        ),
+        (
+            {"reg|cased|neq": ["Dword:1", "Other"]},
+            {
+                "sel1": [{"reg.type|cased|neq": "Dword"}, {"reg.value|neq": 1}],
+                "sel2": {"reg|cased|neq": "Other"},
+                "condition": "sel1 and sel2",
+            },
+        ),
+    ],
+)
+def test_extract_fields_transformation_keeps_modifiers(selection, expected_detection):
+    """neq excludes the whole value: "not (type=Dword and value=1)" is the same as "not type=Dword
+    or not value=1"."""
+
+    def rule(detection):
+        return SigmaCollection(
+            [
+                SigmaRule.from_dict(
+                    {"title": "Test", "logsource": {"category": "test"}, "detection": detection}
+                )
+            ]
+        )
+
+    pipeline = ProcessingPipeline(
+        [
+            ProcessingItem(
+                ExtractFieldsTransformation(
+                    regex=r"(?P<type>[A-Za-z]+):(?P<value>[0-9]+)",
+                    field_prefix="reg",
+                    preserve_unmatched=True,
+                )
+            )
+        ]
+    )
+    assert TextQueryTestBackend(pipeline).convert(
+        rule({"sel": selection, "condition": "sel"})
+    ) == TextQueryTestBackend().convert(rule(expected_detection))
+
+
+@pytest.mark.parametrize(
+    "selection,expected_selection",
+    [
+        ({"reg|neq": "Dword:1"}, [{"reg.type|neq": "Dword"}, {"reg.value|neq": 1}]),
+        ({"reg|cased": "Dword:1"}, [{"reg.type|cased": "Dword", "reg.value": 1}]),
+    ],
+)
+def test_extract_fields_transformation_to_dict_keeps_modifiers(selection, expected_selection):
+    rule = SigmaRule.from_dict(
+        {
+            "title": "Test",
+            "logsource": {"category": "test"},
+            "detection": {"selection": selection, "condition": "selection"},
+        }
+    )
+    ExtractFieldsTransformation(
+        regex=r"(?P<type>[A-Za-z]+):(?P<value>[0-9]+)", field_prefix="reg"
+    ).apply(rule)
+    assert rule.to_dict()["detection"]["selection"] == expected_selection
+
+
 # Bounds on how far processing pipeline transformations can grow a rule
 
 LIMITS_RULE = """
@@ -4642,3 +4769,73 @@ def test_rule_growth_budget_restored_after_nested_apply(monkeypatch):
     Reentrant().apply(limits_rule())
     assert seen[0] is not None
     assert seen[1] is True
+
+
+@pytest.mark.parametrize(
+    "transformation, expected",
+    [
+        (CaseTransformation(method="upper"), ["*-ENC*", "*/ENC*"]),
+        (ReplaceStringTransformation(regex="enc", replacement="e"), ["*-e*", "*/e*"]),
+        (MapStringTransformation(mapping={"*-enc*": "-e", "*/enc*": "/e"}), ["-e", "/e"]),
+    ],
+)
+def test_string_value_transformation_expansion(transformation, expected):
+    detection_item = SigmaDetectionItem(
+        "field", [], [SigmaExpansion([SigmaString("*-enc*"), SigmaString("*/enc*")])]
+    )
+    transformation.apply_detection_item(detection_item)
+    assert detection_item.value == [SigmaExpansion([SigmaString(value) for value in expected])]
+
+
+def test_string_value_transformation_expansion_unchanged():
+    detection_item = SigmaDetectionItem("field", [], [SigmaExpansion([SigmaString("-enc")])])
+    transformation = ReplaceStringTransformation(regex="foo", replacement="bar")
+    assert transformation.apply_detection_item(detection_item) is None
+
+
+@pytest.mark.parametrize("modifiers", ["expand|windash", "windash|expand"])
+def test_placeholder_transformation_expansion(modifiers):
+    pipeline = ProcessingPipeline(
+        [ProcessingItem(ValueListPlaceholderTransformation())], vars={"tool": ["a", "b"]}
+    )
+    rule = SigmaRule.from_yaml(f"""
+title: Test
+logsource:
+    category: test
+detection:
+    sel:
+        field|{modifiers}: "%tool% -x"
+    condition: sel
+""")
+    assert TextQueryTestBackend(pipeline).convert(SigmaCollection([rule])) == [
+        " or ".join(
+            f'field="{tool} {dash}x"' for dash in ["-", "/", "–", "—", "―"] for tool in "ab"
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "modifiers", ["base64offset|contains", "windash|base64offset|contains", "base64offset|windash"]
+)
+@pytest.mark.parametrize(
+    "transformation",
+    [
+        lambda: CaseTransformation(method="lower"),
+        lambda: ReplaceStringTransformation(regex="[A-Z]", replacement="x"),
+        lambda: RegexTransformation(method="ignore_case_flag"),
+    ],
+)
+def test_string_value_transformation_keeps_base64offset(modifiers, transformation):
+    rule = f"""
+title: Test
+logsource:
+    category: test
+detection:
+    sel:
+        field|{modifiers}: " -enc "
+    condition: sel
+"""
+    pipeline = ProcessingPipeline([ProcessingItem(transformation())])
+    assert TextQueryTestBackend(pipeline).convert(
+        SigmaCollection.from_yaml(rule)
+    ) == TextQueryTestBackend().convert(SigmaCollection.from_yaml(rule))

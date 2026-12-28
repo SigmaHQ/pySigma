@@ -3,6 +3,7 @@ import yaml
 from datetime import date, datetime
 from uuid import UUID
 from sigma import conditions
+from sigma.collection import SigmaCollection
 from sigma.rule import (
     SigmaRuleTag,
     SigmaLogSource,
@@ -771,6 +772,34 @@ def test_sigmadetections_fromdict_no_condition():
         )
 
 
+@pytest.mark.parametrize("condition", [5, [["selection"]], {"k": "selection"}, ["selection", 5]])
+def test_sigmadetections_fromdict_non_string_condition(condition):
+    with pytest.raises(
+        sigma_exceptions.SigmaConditionError, match="string or a list of strings.*test.yml"
+    ):
+        SigmaDetections.from_dict(
+            {"selection": {"key": "value"}, "condition": condition},
+            sigma_exceptions.SigmaRuleLocation("test.yml"),
+        )
+
+
+@pytest.mark.parametrize("condition", ["5", "[[selection]]", "{k: selection}"])
+def test_sigmarule_non_string_condition_collected(condition):
+    parsed = SigmaRule.from_yaml(
+        f"""
+    title: Test
+    logsource:
+        product: windows
+    detection:
+        selection:
+            fieldA: valueA
+        condition: {condition}
+    """,
+        collect_errors=True,
+    )
+    assert [error.__class__ for error in parsed.errors] == [sigma_exceptions.SigmaConditionError]
+
+
 def test_sigmadetections_empty_condition_list():
     with pytest.raises(
         sigma_exceptions.SigmaConditionError, match="at least one condition.*test.yml"
@@ -1228,6 +1257,66 @@ def test_sigmarule_fields_not_list():
         SigmaRule.from_dict(
             {"fields": "test"}, source=sigma_exceptions.SigmaRuleLocation("test.yml")
         )
+
+
+def test_sigmarule_fields_non_string_item():
+    with pytest.raises(
+        sigma_exceptions.SigmaFieldsError, match="must be a list of strings.*test.yml"
+    ):
+        SigmaRule.from_dict(
+            {"fields": ["fieldA", ["fieldB"]]},
+            source=sigma_exceptions.SigmaRuleLocation("test.yml"),
+        )
+
+
+def test_sigmarule_fields_non_string_item_collected():
+    parsed = SigmaRule.from_yaml(
+        """
+    title: Test
+    logsource:
+        product: windows
+    detection:
+        selection:
+            fieldA: valueA
+        condition: selection
+    fields: [[fieldA]]
+    """,
+        collect_errors=True,
+    )
+    assert [error.__class__ for error in parsed.errors] == [sigma_exceptions.SigmaFieldsError]
+    assert parsed.fields == []
+
+
+@pytest.mark.parametrize(
+    "item, expected_errors",
+    [
+        ("on", {sigma_exceptions.SigmaFieldsError, sigma_exceptions.SigmaConditionError}),
+        ("'on'", set()),
+    ],
+)
+def test_sigmarule_fields_and_condition_errors_collected(item, expected_errors):
+    rule = """title: {title}
+logsource:
+    product: windows
+detection:
+    sel:
+        Status: active
+    'on':
+        Status: enabled
+    condition: [sel, {item}]
+fields: [Status, {item}]
+"""
+    rules = "---\n".join(
+        [
+            rule.format(title="First", item="'on'"),
+            rule.format(title="Middle", item=item),
+            rule.format(title="Last", item="'on'"),
+        ]
+    )
+    first, middle, last = SigmaCollection.from_yaml(rules, collect_errors=True).rules
+    assert first.errors == []
+    assert {error.__class__ for error in middle.errors} == expected_errors
+    assert last.errors == []
 
 
 def test_sigmarule_bad_uuid():

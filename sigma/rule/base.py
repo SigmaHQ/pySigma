@@ -447,6 +447,14 @@ class SigmaRuleBase:
                     source=source,
                 )
             )
+        elif rule_fields is not None and not all(isinstance(field, str) for field in rule_fields):
+            errors.append(
+                sigma_exceptions.SigmaFieldsError(
+                    "Sigma rule fields must be a list of strings",
+                    source=source,
+                )
+            )
+            rule_fields = None
 
         # Rule falsepositives validation
         rule_falsepositives = rule.get("falsepositives")

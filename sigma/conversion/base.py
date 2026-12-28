@@ -397,6 +397,11 @@ class Backend(ABC):
         if not all([isinstance(arg.value, (SigmaString, SigmaNumber)) for arg in args]):
             return False
 
+        # SigmaTimestampPart is a SigmaNumber, but must be compared with a part of the field value. An
+        # in-expression would compare it with the whole field value.
+        if any(isinstance(arg.value, SigmaTimestampPart) for arg in args):
+            return False
+
         # Check for plain strings if wildcards are not allowed for string expressions.
         if not self.in_expressions_allow_wildcards and any(
             [arg.value.contains_special() for arg in args if isinstance(arg.value, SigmaString)]

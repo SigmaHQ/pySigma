@@ -3064,6 +3064,43 @@ def test_convert_timestamp_part_modifiers(test_backend, monkeypatch):
     )
 
 
+def test_convert_timestamp_part_list(test_backend, monkeypatch):
+    monkeypatch.setattr(
+        test_backend, "field_timestamp_part_expression", 'strftime({field}, "{timestamp_part}")'
+    )
+    monkeypatch.setattr(test_backend, "timestamp_part_mapping", {TimestampPart.HOUR: "%H"})
+    assert test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            timestamp|hour:
+                                - 22
+                                - 23
+                        condition: sel
+                """)) == ['strftime(timestamp, "%H")=22 or strftime(timestamp, "%H")=23']
+
+
+def test_convert_timestamp_part_list_not_supported(test_backend):
+    with pytest.raises(NotImplementedError, match="timestamp part"):
+        test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            timestamp|hour:
+                                - 22
+                                - 23
+                        condition: sel
+                """))
+
+
 def test_finish_query_regular_rule():
     """Test that finish_query can wrap regular rule queries in search() expression."""
 

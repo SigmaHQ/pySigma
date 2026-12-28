@@ -87,6 +87,11 @@ contains ``tags``, even if its value is an empty list. Conversely, ``exists: fal
 matches if the field is absent from every object along the path. An empty ``users`` list
 does not contain a ``users.tags`` field.
 
+Field values do not have to be typed. Events parsed from XML or text, like Windows event logs,
+usually carry every value as a string, so numeric values in rules (``EventID: 4688``) and the
+``|lt``, ``|lte``, ``|gt`` and ``|gte`` modifiers also match numeric strings like ``"4688"``, and
+boolean values match the strings ``"true"`` and ``"false"``.
+
 An optional ``raw`` string can be supplied when keyword (field-less) detection items need to
 search the raw log text:
 
@@ -274,7 +279,7 @@ Error Handling
 
 By default, errors are raised: a rule that can't be processed by the pipeline or compiled
 aborts the creation of the :class:`~sigma.matching.SigmaMatcher`, and an error raised while
-evaluating a rule (e.g. comparing a string event value with a number) aborts the matching of the
+evaluating a rule (e.g. comparing a non-numeric string with a number) aborts the matching of the
 event. With ``collect_errors=True``, errors are isolated per rule: rules that can't be compiled
 are skipped, and an error while evaluating a rule doesn't affect the other rules. The errors are
 collected as :class:`~sigma.matching.SigmaMatchError` objects in

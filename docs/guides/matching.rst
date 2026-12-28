@@ -329,6 +329,13 @@ If the base rules use different field names for the same value, define an alias 
 ``TargetUserName`` for one rule and ``User`` for another groups events by username.
 The resulting ``group_values`` uses the alias ``user`` as the key.
 
+The fields in ``group-by`` and ``condition.field`` are resolved like the fields of detection items:
+``source.ip`` also finds the value in ``{"source": {"ip": ...}}``. If a ``group-by`` field contains
+a list, the event belongs to the group of each distinct element. If ``condition.field`` contains a
+list, ``value_count`` counts its distinct elements, while the numeric aggregations (``value_sum``,
+``value_avg``, ``value_median`` and ``value_percentile``) use every element, including duplicates.
+Objects and lists within lists are treated like a missing value.
+
 For extended ``temporal_ordered`` conditions, positive operands of ``and`` must match in
 timestamp order, including operands within parentheses. Repeated events can provide a later
 valid occurrence: ``failed_logon and successful_logon`` matches a failure followed by a

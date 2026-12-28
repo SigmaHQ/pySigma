@@ -1608,6 +1608,144 @@ correlation:
             assert not matcher.errors
 
 
+class TestCorrelationNestedFields:
+    """Correlation fields are resolved like the fields of detection items."""
+
+    @staticmethod
+    def _correlate(correlation: dict, events: list[dict]) -> list[list[dict | None]]:
+        """Return the group values of the correlation matches for each event."""
+        collection = SigmaCollection.from_dicts(
+            [
+                {
+                    "title": "Login",
+                    "name": "login",
+                    "logsource": {"category": "test"},
+                    "detection": {"selection": {"event.type": "login"}, "condition": "selection"},
+                },
+                {
+                    "title": "Correlation",
+                    "name": "correlation",
+                    "correlation": {"rules": ["login"], "timespan": "5m", **correlation},
+                },
+            ]
+        )
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        logsource = EventLogSource(category="test")
+        with SigmaMatcher(collection) as matcher:
+            return [
+                [
+                    m.group_values
+                    for m in matcher.match(
+                        Event(
+                            now + timedelta(seconds=i),
+                            logsource,
+                            {"event": {"type": "login"}, **e},
+                        )
+                    )
+                    if m.rule.name == "correlation"
+                ]
+                for i, e in enumerate(events)
+            ]
+
+    def test_group_by(self):
+        correlation = {
+            "type": "event_count",
+            "group-by": ["source.ip"],
+            "condition": {"gte": 2},
+        }
+        events = [
+            {"source": {"ip": "10.0.0.1"}},
+            {"source": {"ip": "10.0.0.2"}},
+            {"source.ip": "10.0.0.1"},
+        ]
+        assert self._correlate(correlation, events) == [[], [], [{"source.ip": "10.0.0.1"}]]
+
+    def test_group_by_list(self):
+        """An event belongs to the group of each distinct list element."""
+        correlation = {
+            "type": "event_count",
+            "group-by": ["users.name"],
+            "condition": {"gte": 2},
+        }
+        events = [
+            {"users": [{"name": "alice"}, {"name": "bob"}, {"name": "alice"}]},
+            {"users": {"name": ["bob", None]}},
+            {"users": []},
+            {"users": {"name": None}},
+        ]
+        assert self._correlate(correlation, events) == [
+            [],
+            [{"users.name": "bob"}],
+            [],
+            [{"users.name": None}],
+        ]
+
+    def test_group_by_format_switch_in_window(self):
+        """Groups continue when events switch from nested lists to flat keys within the window."""
+        correlation = {
+            "type": "event_count",
+            "group-by": ["tenant", "service.name"],
+            "condition": {"gte": 2},
+        }
+        events = [
+            {"tenant": "A", "service": [{"name": "web"}, {"name": "web"}]},
+            {"tenant": "B", "service": [{"name": "web"}, {"name": "web"}]},
+            {"tenant": "A", "service": [{"name": "api"}, {"name": "api"}]},
+            {"tenant": "A", "service.name": "web"},
+        ]
+        assert self._correlate(correlation, events) == [
+            [],
+            [],
+            [],
+            [{"tenant": "A", "service.name": "web"}],
+        ]
+
+    @pytest.mark.parametrize("field", ["user.name", ["user.domain", "user.name"]])
+    def test_value_count(self, field):
+        correlation = {
+            "type": "value_count",
+            "group-by": ["source.ip"],
+            "condition": {"field": field, "gte": 3},
+        }
+        names = ["alice", "alice", None, ["alice", "bob"], "carol"]
+        events = [
+            {"source": {"ip": "10.0.0.1"}, "user": {"domain": "A", "name": name}} for name in names
+        ]
+        expected = [[], [], [], [], [{"source.ip": "10.0.0.1"}]]
+        assert self._correlate(correlation, events) == expected
+
+    @pytest.mark.parametrize("value", [{"v": 1}, [{"v": 1}], [["10.0.0.1"]]])
+    def test_objects_and_inner_lists_are_no_values(self, value):
+        events = [{"source": {"ip": value}}]
+        correlation = {
+            "type": "event_count",
+            "group-by": ["source.ip"],
+            "condition": {"gte": 1},
+        }
+        assert self._correlate(correlation, events) == [[{"source.ip": None}]]
+        correlation = {
+            "type": "value_count",
+            "group-by": ["user"],
+            "condition": {"field": "source.ip", "eq": 0},
+        }
+        assert self._correlate(correlation, events) == [[{"user": None}]]
+
+    @pytest.mark.parametrize(
+        "correlation_type, threshold",
+        [("value_sum", 70), ("value_avg", 23), ("value_median", 30), ("value_percentile", 30)],
+    )
+    def test_value_aggregations(self, correlation_type, threshold):
+        correlation = {
+            "type": correlation_type,
+            "group-by": ["source.ip"],
+            "condition": {"field": "network.bytes", "gte": threshold},
+        }
+        events = [
+            {"source": {"ip": "10.0.0.1"}, "network": {"bytes": value}} for value in (10, [30, 30])
+        ]
+        assert self._correlate(correlation, events) == [[], [{"source.ip": "10.0.0.1"}]]
+
+
 class TestWildcardNewlines:
     """Wildcards in strings and keywords match line breaks."""
 

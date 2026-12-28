@@ -431,6 +431,21 @@ def test_windash(dummy_detection_item):
     )
 
 
+@pytest.mark.parametrize("dash", ["-", "/", "–", "—", "―"])
+def test_windash_all_source_characters(dummy_detection_item, dash):
+    assert SigmaWindowsDashModifier(dummy_detection_item, []).modify(
+        SigmaString(f"cmd {dash}param{dash}name")
+    ) == SigmaExpansion(
+        [
+            SigmaString(f"cmd -param{dash}name"),
+            SigmaString(f"cmd /param{dash}name"),
+            SigmaString(f"cmd –param{dash}name"),
+            SigmaString(f"cmd —param{dash}name"),
+            SigmaString(f"cmd ―param{dash}name"),
+        ]
+    )
+
+
 def test_windash_max_expanded_dashes(dummy_detection_item):
     with pytest.raises(
         SigmaModifiedError,

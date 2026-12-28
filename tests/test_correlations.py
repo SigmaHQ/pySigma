@@ -1644,3 +1644,37 @@ correlation:
     timespan: 5m
     condition: "count() > 5"
         """)
+
+
+def test_correlation_flatten_rules_without_correlations_deeply_nested():
+    def correlation(name, rule):
+        return {
+            "title": name,
+            "name": name,
+            "correlation": {
+                "type": "event_count",
+                "rules": [rule],
+                "group-by": ["user"],
+                "timespan": "1m",
+                "condition": {"gte": 1},
+            },
+        }
+
+    rules = SigmaCollection.from_dicts(
+        [
+            {
+                "title": "base",
+                "name": "base",
+                "logsource": {"category": "test"},
+                "detection": {"selection": {"field": "value"}, "condition": "selection"},
+            },
+            correlation("level_1", "base"),
+            correlation("level_2", "level_1"),
+            correlation("level_3", "level_2"),
+        ]
+    )
+    rules.resolve_rule_references()
+
+    flattened = rules["level_3"].flatten_rules(include_correlations=False)
+
+    assert [rule.name for rule in flattened] == ["base"]

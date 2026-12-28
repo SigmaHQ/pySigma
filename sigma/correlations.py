@@ -890,7 +890,7 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
             if isinstance(rule, SigmaCorrelationRule):
                 if include_correlations:
                     rules.append(rule)
-                rules.extend(rule.flatten_rules())
+                rules.extend(rule.flatten_rules(include_correlations))
             else:
                 rules.append(rule)
         return rules

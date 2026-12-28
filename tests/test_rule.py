@@ -2169,7 +2169,7 @@ def test_sigmarule_metadata_sanitization_from_dict():
     assert rule.title == "Title"
     assert rule.name == "name"
     assert rule.taxonomy == "sigma"
-    assert rule.description == "desc"
+    assert rule.description == "de sc"
     assert rule.license == "MIT"
     exported = rule.to_dict()
     assert exported["license"] == "MIT"
@@ -2178,7 +2178,7 @@ def test_sigmarule_metadata_sanitization_from_dict():
     assert rule.tags == [SigmaRuleTag("attack", "execution")]
     assert rule.author == "Thomas"
     assert rule.fields == ["CommandLine"]
-    assert rule.falsepositives == ["Everything"]
+    assert rule.falsepositives == ["Every thing"]
     assert rule.scope == ["scope1"]
     assert rule.custom_attributes["custom"] == "value"
     assert rule.custom_attributes["nested_custom"] == {
@@ -2186,6 +2186,73 @@ def test_sigmarule_metadata_sanitization_from_dict():
         "list": ["ab", 1],
         "inner": {"x": "yz"},
     }
+
+
+def test_sigmarule_multiline_description_preserves_word_boundaries():
+    rule = SigmaRule.from_yaml("""
+title: Test
+id: 5d6c6d2c-1111-4c1c-9f1e-111111111111
+description: |
+    Sessions (the conversation and the
+    Intel record) go to the sessions folder.
+logsource:
+    category: proxy
+detection:
+    sel:
+        c-useragent: x
+    condition: sel
+""")
+    expected = "Sessions (the conversation and the Intel record) go to the sessions folder. "
+    assert rule.description == expected
+    assert rule.to_dict()["description"] == expected
+
+
+@pytest.mark.parametrize(
+    "separator",
+    ["\n", "\r", "\r\n", "\t", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"],
+)
+def test_sigmarule_descriptive_metadata_replaces_separators_with_spaces(separator: str):
+    rule = SigmaRule.from_dict(
+        {
+            "title": "Test",
+            "description": f"first{separator}second\x00\x1b\x7f",
+            "falsepositives": [f"third{separator}fourth"],
+            "logsource": {"category": "test"},
+            "detection": {"sel": {"field": "value"}, "condition": "sel"},
+        }
+    )
+    assert rule.description == "first second"
+    assert rule.falsepositives == ["third fourth"]
+    assert rule.to_dict()["description"] == "first second"
+
+    rule.description = f"changed{separator}description\x00"
+    rule.falsepositives = [f"changed{separator}false positive"]
+    exported = rule.to_dict()
+    assert exported["description"] == "changed description"
+    assert exported["falsepositives"] == ["changed false positive"]
+    assert SigmaRule.from_dict(exported).description == "changed description"
+
+
+def test_sigmarule_descriptive_metadata_preserves_plain_text_and_identifiers():
+    data = {
+        "title": "Test",
+        "name": "rule\nname",
+        "description": "Plain text with  two spaces.",
+        "falsepositives": ["Unknown"],
+        "fields": ["Com\nmandLine"],
+        "tags": ["attack.ex\necution"],
+        "logsource": {"category": "test"},
+        "detection": {"sel": {"field": "value"}, "condition": "sel"},
+    }
+    rule = SigmaRule.from_dict(data)
+    assert rule.description == "Plain text with  two spaces."
+    assert rule.falsepositives == ["Unknown"]
+    assert rule.name == "rulename"
+    assert rule.fields == ["CommandLine"]
+    assert rule.tags == [SigmaRuleTag("attack", "execution")]
+
+    del data["description"]
+    assert SigmaRule.from_dict(data).description is None
 
 
 def test_empty_detection():

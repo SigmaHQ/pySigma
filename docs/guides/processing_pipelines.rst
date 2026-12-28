@@ -521,7 +521,10 @@ the ``windash`` modifier. Values encoded by the ``base64offset`` modifier are le
      - Description
    * - ``add_condition``
      - ``AddConditionTransformation``
-     - Add a new condition expression to the detection.
+     - Combine the added expression with each existing condition using ``and``.
+       For example, adding a detection named ``tenant`` to ``first or second``
+       produces ``tenant and (first or second)``. The combined condition is
+       preserved when exporting the rule with ``to_dict()``.
 
 **Rule Transformations:**
 

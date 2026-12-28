@@ -1964,6 +1964,32 @@ def test_addconditiontransformation(dummy_pipeline, sigma_rule: SigmaRule):
     )
 
 
+@pytest.mark.parametrize(
+    ("condition", "negated"),
+    [("first or second", False), (["first", "second"], True)],
+)
+def test_addconditiontransformation_to_dict_roundtrip(condition, negated):
+    original = deepcopy(condition)
+    rule = SigmaRule.from_dict(
+        {
+            "title": "Test",
+            "logsource": {"category": "test"},
+            "detection": {
+                "first": {"Status": "Success"},
+                "second": {"Status": "Failure"},
+                "condition": condition,
+            },
+        }
+    )
+    transformation = AddConditionTransformation({"Tenant": "north"}, name="tenant", negated=negated)
+    ProcessingPipeline([ProcessingItem(transformation)]).apply(rule)
+
+    assert condition == original
+    reloaded = SigmaRule.from_dict(rule.to_dict())
+    expected = TextQueryTestBackend().convert(SigmaCollection([rule]))
+    assert TextQueryTestBackend().convert(SigmaCollection([reloaded])) == expected
+
+
 def test_addconditiontransformation_correlation_rule(sigma_correlation_rule, dummy_pipeline):
     orig_correlation_rule = deepcopy(sigma_correlation_rule)
     transformation = AddConditionTransformation(

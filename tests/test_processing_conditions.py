@@ -247,6 +247,16 @@ def test_rule_attribute_condition_invalid_str_op(sigma_rule):
         RuleAttributeCondition("taxonomy", "test", "gte").match(sigma_rule)
 
 
+@pytest.mark.parametrize("op", ["in", "not_in"])
+@pytest.mark.parametrize(
+    "attribute,value",
+    [("custom", 123), ("date", "2022-02-22"), ("level", "medium"), ("status", "test")],
+)
+def test_rule_attribute_condition_membership_on_scalar(sigma_rule, attribute, value, op):
+    with pytest.raises(SigmaConfigurationError, match=f"Invalid operation '{op}'"):
+        RuleAttributeCondition(attribute, value, op).match(sigma_rule)
+
+
 def test_rule_attribute_condition_invalid_op(sigma_rule):
     with pytest.raises(SigmaConfigurationError, match="Invalid operation"):
         RuleAttributeCondition("custom", "123.4", "invalid")

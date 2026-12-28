@@ -5,7 +5,7 @@ from sigma.collection import SigmaCollection
 from sigma.conversion.base import TextQueryBackend
 from sigma.conditions import ConditionFieldEqualsValueExpression, ConditionValueExpression
 from sigma.conversion.state import ConversionState
-from sigma.processing.conditions import IncludeFieldCondition
+from sigma.processing.conditions import IncludeFieldCondition, RuleAttributeCondition
 from sigma.processing.finalization import ConcatenateQueriesFinalizer
 from sigma.processing.pipeline import ProcessingPipeline, ProcessingItem, QueryPostprocessingItem
 from sigma.processing.postprocessing import EmbedQueryTransformation, QueryTemplateTransformation
@@ -21,6 +21,7 @@ from sigma.processing.transformations import (
 from sigma.exceptions import (
     SigmaBackendError,
     SigmaConditionError,
+    SigmaConfigurationError,
     SigmaConversionError,
     SigmaError,
     SigmaFeatureNotSupportedByBackendError,
@@ -1954,6 +1955,40 @@ def test_convert_collect_error(test_backend):
     res = test_backend.convert(collection)
     error = test_backend.errors[0]
     assert res == [] and error[0] == rule and isinstance(error[1], SigmaValueError)
+
+
+@pytest.mark.parametrize(
+    "op,expected",
+    [
+        ("in", ["mapped=1", "field=2"]),
+        ("not_in", ["field=1", "mapped=2"]),
+    ],
+)
+@pytest.mark.parametrize("invalid_index", [0, 1, 2])
+def test_convert_collects_invalid_rule_attribute_membership(op, expected, invalid_index):
+    def rule(value, cohort):
+        return {
+            "title": f"Rule {value}",
+            "cohort": cohort,
+            "logsource": {"category": "test"},
+            "detection": {"sel": {"field": value}, "condition": "sel"},
+        }
+
+    rules = [rule(1, [7]), rule(2, [8])]
+    rules.insert(invalid_index, rule(3, 7))
+    collection = SigmaCollection.from_dicts(rules)
+    invalid_rule = collection.rules[invalid_index]
+    item = ProcessingItem(
+        FieldMappingTransformation({"field": "mapped"}),
+        rule_conditions=[RuleAttributeCondition("cohort", 7, op)],
+    )
+    backend = TextQueryTestBackend(ProcessingPipeline([item]), collect_errors=True)
+
+    assert backend.convert(collection) == expected
+    assert len(backend.errors) == 1
+    failed_rule, error = backend.errors[0]
+    assert failed_rule is invalid_rule
+    assert isinstance(error, SigmaConfigurationError)
 
 
 unsupported_feature_rules = """

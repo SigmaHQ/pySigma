@@ -2702,8 +2702,7 @@ class TextQueryBackend(Backend):
                         field=self.escape_and_quote_field(field),
                     )
                     for alias in aliases
-                    for alias_rule_reference, field in alias.mapping.items()
-                    if alias_rule_reference == rule_reference
+                    if (field := alias.field_of(rule_reference.rule)) is not None
                 )
             )
 

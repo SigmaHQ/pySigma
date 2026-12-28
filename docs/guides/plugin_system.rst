@@ -49,11 +49,11 @@ pySigma maintains a public directory of available plugins:
    directory = SigmaPluginDirectory.default_plugin_directory()
 
    # List all available plugins
-   for plugin in directory.plugins:
+   for plugin in directory.plugins.values():
        print(f"{plugin.id}: {plugin.description}")
 
    # Install a plugin
-   directory.get_plugin("splunk").install()
+   directory.get_plugin_by_id("splunk").install()
 
 The ``package`` attribute of a plugin in the directory is a pip package specifier. It can be a
 PyPI package name, optionally with extras that are installed together with the plugin (e.g.
@@ -256,7 +256,7 @@ Test your plugins against the pySigma test infrastructure:
    def test_basic_conversion():
        from sigma.backends.mybackend import MyBackend
        backend = MyBackend()
-       rule = SigmaRule.from_yaml(\"\"\"
+       rule = SigmaRule.from_yaml("""
            title: Test
            status: test
            logsource:
@@ -265,6 +265,6 @@ Test your plugins against the pySigma test infrastructure:
                sel:
                    field: value
                condition: sel
-       \"\"\")
-       result = backend.convert(SigmaCollection(rules=[rule]))
+       """)
+       result = backend.convert(SigmaCollection([rule]))
        assert len(result) > 0

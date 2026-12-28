@@ -177,13 +177,13 @@ before matching:
 
 .. code-block:: python
 
-    from sigma.processing.pipeline import ProcessingPipeline
+    from sigma.processing.pipeline import ProcessingItem, ProcessingPipeline
     from sigma.processing.transformations import FieldMappingTransformation
     from sigma.processing.conditions import LogsourceCondition
 
     pipeline = ProcessingPipeline(
-        transformations=[
-            FieldMappingTransformation({"CommandLine": "process.command_line"}),
+        items=[
+            ProcessingItem(FieldMappingTransformation({"CommandLine": "process.command_line"})),
         ]
     )
 

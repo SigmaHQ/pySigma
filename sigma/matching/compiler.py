@@ -158,6 +158,14 @@ class MatchCompiler:
         # References must resolve both paths before a source candidate overlays the event.
         if isinstance(value, (SigmaFieldReference, SigmaExpansion)):
             return expression
+        if isinstance(value, SigmaExists):
+            if "." not in field_name:
+                return expression
+            closures["_field_exists"] = _field_exists
+            lookup = f"_field_exists(data, {field_name!r})"
+            wrapped = f"({lookup})" if value.exists else f"(not {lookup})"
+            closures["_wrapped"].append((wrapped, expression))
+            return wrapped
         predicate = f"_field_{len(closures)}"
         closures[predicate] = _compile_predicate(expression, closures)
         closures["_match_values"] = _match_values
@@ -177,7 +185,8 @@ class MatchCompiler:
 
         elif isinstance(value, SigmaBool):
             bool_val = bool(value)
-            return f"(data.get({field_name!r}) is {bool_val})"
+            closures["_bool_equals"] = _bool_equals
+            return f"_bool_equals(data.get({field_name!r}), {bool_val})"
 
         elif isinstance(value, SigmaExists):
             if value.exists:
@@ -225,7 +234,8 @@ class MatchCompiler:
                 CompareOperators.NEQ: "!=",
             }
             op_str = op_map[value.op]
-            return _present(field_name, f"data[{field_name!r}] {op_str} {num_val!r}")
+            closures["_to_number"] = _to_number
+            return _present(field_name, f"_to_number(data[{field_name!r}]) {op_str} {num_val!r}")
 
         elif isinstance(value, SigmaCIDRExpression):
             var_name = f"_cidr_{len(closures)}"
@@ -258,7 +268,8 @@ class MatchCompiler:
 
         elif isinstance(value, SigmaNumber):
             num = value.number
-            return f"(data.get({field_name!r}) == {num!r})"
+            closures["_to_number"] = _to_number
+            return f"(_to_number(data.get({field_name!r})) == {num!r})"
 
         elif isinstance(value, SigmaCasedString):
             # Case-sensitive matching
@@ -340,15 +351,20 @@ class MatchCompiler:
         """Compile a keyword (value-only) expression that searches in raw log."""
         if isinstance(value, SigmaString):
             self._check_placeholders(value)
+            case_sensitive = isinstance(value, SigmaCasedString)
             if not value.contains_special():
-                plain = value.to_plain_regex().lower()
-                return f"({plain!r} in (raw or '').lower())"
+                plain = value.to_plain_regex()
+                if case_sensitive:
+                    return f"({plain!r} in (raw or ''))"
+                else:
+                    return f"({plain.lower()!r} in (raw or '').lower())"
             else:
                 # Keywords are searched anywhere. Anchors must not be stripped from the finished
                 # pattern: this would also cut off an escaped literal "$" at the end of the value.
                 regex_str = self._sigma_string_to_regex(value, anchored=False)
                 var_name = f"_kw_{len(closures)}"
-                closures[var_name] = self._engine.compile(regex_str, re.IGNORECASE | re.DOTALL)
+                flags: int = re.DOTALL if case_sensitive else re.IGNORECASE | re.DOTALL
+                closures[var_name] = self._engine.compile(regex_str, flags)
                 closures["_search"] = _search
                 return f"_search({var_name}, raw or '')"
         elif isinstance(value, SigmaRegularExpression):
@@ -398,22 +414,23 @@ def _compile_predicate(
     return namespace["_predicate"]  # type: ignore[no-any-return]
 
 
-def _nested_values(value: Any, parts: list[str]) -> list[Any]:
+def _nested_values(value: Any, parts: list[str], flatten_lists: bool = True) -> list[Any]:
     """Values at the path ``parts`` in nested dicts and lists.
 
     Keys can contain dots themselves, e.g. ``{"a.b": {"c": 1}}`` for the field ``a.b.c``.
+    Set ``flatten_lists`` to False to retain a final list value, including an empty list.
     """
     if not parts:
-        return value if isinstance(value, list) else [value]
+        return value if flatten_lists and isinstance(value, list) else [value]
     if isinstance(value, list):
-        return [found for item in value for found in _nested_values(item, parts)]
+        return [found for item in value for found in _nested_values(item, parts, flatten_lists)]
     if not isinstance(value, dict):
         return []
     values: list[Any] = []
     for i in range(1, len(parts) + 1):
         key = ".".join(parts[:i])
         if key in value:
-            values.extend(_nested_values(value[key], parts[i:]))
+            values.extend(_nested_values(value[key], parts[i:], flatten_lists))
     return values
 
 
@@ -437,6 +454,11 @@ def _match_field_reference(
         for source in values[0]
         for target in values[1]
     )
+
+
+def _field_exists(data: dict[str, Any], field_name: str) -> bool:
+    """Check field presence without inspecting or expanding the final value."""
+    return field_name in data or bool(_nested_values(data, field_name.split("."), False))
 
 
 def _match_values(
@@ -474,6 +496,35 @@ def _search(pattern: Any, value: Any, full: bool = False) -> bool:
     except UnicodeEncodeError:
         text = text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
         return (pattern.fullmatch(text) if full else pattern.search(text)) is not None
+
+
+def _to_number(value: Any) -> Any:
+    """Convert a numeric string to a number and return any other value unchanged.
+
+    Events parsed from XML or text, like Windows event logs, carry numbers as strings.
+    """
+    if not isinstance(value, str):
+        return value
+    # Parse whole numbers as int, also if written like "42.0": float() rounds large ones.
+    whole, _, fraction = value.strip().partition(".")
+    if not fraction.strip("0"):
+        try:
+            return int(whole)
+        except ValueError:
+            pass
+    try:
+        return float(value)
+    except ValueError:
+        return value
+
+
+def _bool_equals(value: Any, expected: bool) -> bool:
+    """Check if an event value equals a Sigma boolean, accepting "true" and "false" strings."""
+    if isinstance(value, bool):
+        return value is expected
+    if isinstance(value, str):
+        return value.strip().lower() == ("true" if expected else "false")
+    return False
 
 
 def _try_cidr(value: Any, network: Any) -> bool:

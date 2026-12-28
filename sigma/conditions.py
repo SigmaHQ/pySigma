@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass, field
 from abc import ABC
 import copy
@@ -307,6 +308,8 @@ class ConditionFieldEqualsValueExpression(ParentChainMixin):
 
     field: str
     value: SigmaType
+    # dataclasses.field is qualified, because the field attribute above shadows the imported name
+    source: SigmaRuleLocation | None = dataclasses.field(default=None, compare=False)
 
 
 @dataclass
@@ -314,6 +317,7 @@ class ConditionValueExpression(ParentChainMixin):
     """Match on value without field"""
 
     value: SigmaType
+    source: SigmaRuleLocation | None = field(default=None, compare=False)
 
 
 identifier_chars = alphanums + "_-"

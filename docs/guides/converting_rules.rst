@@ -181,6 +181,12 @@ By default, conversion raises exceptions on errors. You can collect errors inste
    for rule, error in backend.errors:
        print(f"Error converting '{rule.title}': {error}")
 
+Rules that use features which are not supported by the backend cause a
+:class:`~sigma.exceptions.SigmaFeatureNotSupportedByBackendError`. Like all other errors derived from
+:class:`~sigma.exceptions.SigmaError`, it is collected for Sigma rules as well as for correlation
+rules, so the remaining rules are still converted. If the error itself doesn't carry a location,
+its ``source`` attribute is set to the location of the rule that failed to convert.
+
 Converting Individual Rules
 ---------------------------
 

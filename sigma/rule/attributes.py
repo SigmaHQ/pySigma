@@ -122,24 +122,30 @@ class SigmaRelatedItem:
     type: SigmaRelatedType
 
     @classmethod
-    def from_dict(cls, value: dict[str, str]) -> "SigmaRelatedItem":
+    def from_dict(
+        cls, value: dict[str, str], source: SigmaRuleLocation | None = None
+    ) -> "SigmaRelatedItem":
         """Returns Related item from dict with fields."""
         if not isinstance(value["id"], str):
             raise sigma_exceptions.SigmaRelatedError(
-                "Sigma related identifier must be a string UUID"
+                "Sigma related identifier must be a string UUID", source=source
             )
         try:
             id = UUID(value["id"])
         except ValueError:
-            raise sigma_exceptions.SigmaRelatedError("Sigma related identifier must be an UUID")
+            raise sigma_exceptions.SigmaRelatedError(
+                "Sigma related identifier must be an UUID", source=source
+            )
 
         if not isinstance(value["type"], str):
-            raise sigma_exceptions.SigmaRelatedError("Sigma related type must be a string")
+            raise sigma_exceptions.SigmaRelatedError(
+                "Sigma related type must be a string", source=source
+            )
         try:
             type = SigmaRelatedType[value["type"].upper()]
         except KeyError:
             raise sigma_exceptions.SigmaRelatedError(
-                f"{value['type']} is not a Sigma related valid type"
+                f"{value['type']} is not a Sigma related valid type", source=source
             )
 
         return cls(
@@ -153,21 +159,28 @@ class SigmaRelated:
     related: list[SigmaRelatedItem]
 
     @classmethod
-    def from_dict(cls, val: list[dict[str, str]]) -> "SigmaRelated":
+    def from_dict(
+        cls, val: list[dict[str, str]], source: SigmaRuleLocation | None = None
+    ) -> "SigmaRelated":
         """Returns Related object from dict with fields."""
 
         list_ret: list[SigmaRelatedItem] = []
         for v in val:
             if not isinstance(v, dict):
                 raise sigma_exceptions.SigmaRelatedError(
-                    "Sigma related items must be maps with an id and type field"
+                    "Sigma related items must be maps with an id and type field", source=source
                 )
             if "id" not in v.keys():
-                raise sigma_exceptions.SigmaRelatedError("Sigma related must have an id field")
+                raise sigma_exceptions.SigmaRelatedError(
+                    "Sigma related must have an id field", source=source
+                )
             elif "type" not in v.keys():
-                raise sigma_exceptions.SigmaRelatedError("Sigma related must have a type field")
+                raise sigma_exceptions.SigmaRelatedError(
+                    "Sigma related must have a type field", source=source
+                )
             else:
-                list_ret.append(SigmaRelatedItem.from_dict(v))  # should rise the SigmaRelatedError
+                # should rise the SigmaRelatedError
+                list_ret.append(SigmaRelatedItem.from_dict(v, source))
 
         return cls(list_ret)
 
@@ -185,9 +198,10 @@ class SigmaRuleTag:
             ns, n = tag.split(".", maxsplit=1)
         except ValueError:
             raise sigma_exceptions.SigmaValueError(
-                "Sigma tag must start with namespace separated with dot from remaining tag."
+                "Sigma tag must start with namespace separated with dot from remaining tag.",
+                source=source,
             )
-        return cls(ns, n)
+        return cls(ns, n, source)
 
     def __str__(self) -> str:
         return f"{self.namespace}.{self.name}"

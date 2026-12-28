@@ -1,7 +1,12 @@
 import pytest
 from sigma.backends.test import TextQueryTestBackend
 from sigma.collection import SigmaCollection
-from sigma.exceptions import SigmaBackendError, SigmaConversionError
+from sigma.exceptions import (
+    SigmaBackendError,
+    SigmaConversionError,
+    SigmaFeatureNotSupportedByBackendError,
+    SigmaRuleLocation,
+)
 from sigma.policy import SigmaPolicy
 from sigma.processing.pipeline import ProcessingPipeline, QueryPostprocessingItem
 from sigma.processing.postprocessing import EmbedQueryTransformation
@@ -510,6 +515,43 @@ def test_correlation_not_supported(monkeypatch, test_backend, event_count_correl
         test_backend.convert(event_count_correlation_rule)
 
 
+def test_correlation_not_supported_collect_errors(
+    monkeypatch, test_backend, event_count_correlation_rule
+):
+    monkeypatch.setattr(test_backend, "correlation_methods", None)
+    test_backend.collect_errors = True
+    correlation_rule = event_count_correlation_rule.rules[1]
+    correlation_rule.source = SigmaRuleLocation("correlation.yml")
+
+    assert test_backend.convert(event_count_correlation_rule) == []
+    assert len(test_backend.errors) == 1
+    rule, error = test_backend.errors[0]
+    assert rule == correlation_rule
+    assert isinstance(error, SigmaFeatureNotSupportedByBackendError)
+    assert error.source == SigmaRuleLocation("correlation.yml")
+
+
+def test_correlation_not_supported_raises_with_location(
+    monkeypatch, test_backend, event_count_correlation_rule
+):
+    monkeypatch.setattr(test_backend, "correlation_methods", None)
+    event_count_correlation_rule.rules[1].source = SigmaRuleLocation("correlation.yml")
+    with pytest.raises(
+        SigmaFeatureNotSupportedByBackendError, match="Backend does not support correlation rules"
+    ) as error:
+        test_backend.convert(event_count_correlation_rule)
+    assert error.value.source == SigmaRuleLocation("correlation.yml")
+
+
+def test_correlation_method_not_supported_collect_errors(
+    test_backend, event_count_correlation_rule
+):
+    test_backend.collect_errors = True
+    assert test_backend.convert(event_count_correlation_rule, correlation_method="invalid") == []
+    assert len(test_backend.errors) == 1
+    assert isinstance(test_backend.errors[0][1], SigmaConversionError)
+
+
 def test_correlation_method_not_supported(test_backend, event_count_correlation_rule):
     with pytest.raises(SigmaConversionError, match="Correlation method 'invalid' is not supported"):
         test_backend.convert(event_count_correlation_rule, correlation_method="invalid")
@@ -576,6 +618,66 @@ def test_correlation_subqueries_finalization(monkeypatch, event_count_correlatio
     assert test_backend.convert(event_count_correlation_rule) == ["""[ [ EventID=4625 ]
 | aggregate window=5min count() as event_count by TargetUserName, TargetDomainName, fieldB
 | where event_count >= 10 ]"""]
+
+
+@pytest.fixture
+def generated_event_count_correlation_rule():
+    return SigmaCollection.from_yaml("""
+title: Failed logon
+name: failed_logon
+status: test
+logsource:
+    product: windows
+    service: security
+detection:
+    selection:
+        EventID: 4625
+    condition: selection
+---
+title: Multiple failed logons
+status: test
+correlation:
+    type: event_count
+    rules:
+        - failed_logon
+    generate: true
+    group-by:
+        - TargetUserName
+    timespan: 5m
+    condition:
+        gte: 10
+            """)
+
+
+def test_correlation_generated_rule_output_is_finalized(
+    test_backend, generated_event_count_correlation_rule
+):
+    # With generate: true the referenced rule is also output on its own, so that output gets the
+    # output format finalization, while the query embedded in the correlation does not.
+    assert test_backend.convert(generated_event_count_correlation_rule, "test") == [
+        "[ EventID=4625 ]",
+        """[ EventID=4625
+| aggregate window=5min count() as event_count by TargetUserName
+| where event_count >= 10 ]""",
+    ]
+
+
+def test_correlation_generated_rule_output_is_postprocessed(
+    generated_event_count_correlation_rule,
+):
+    test_backend = TextQueryTestBackend(
+        ProcessingPipeline(
+            postprocessing_items=[
+                QueryPostprocessingItem(EmbedQueryTransformation(prefix="[ ", suffix=" ]"))
+            ]
+        )
+    )
+    assert test_backend.convert(generated_event_count_correlation_rule) == [
+        "[ EventID=4625 ]",
+        """[ EventID=4625
+| aggregate window=5min count() as event_count by TargetUserName
+| where event_count >= 10 ]""",
+    ]
 
 
 # Tests for new correlation types: value_sum, value_avg, value_percentile

@@ -435,7 +435,7 @@ These are the ``type`` values for the ``transformations`` section.
      - Description
    * - ``field_name_mapping``
      - ``FieldMappingTransformation``
-     - Map field names using a dictionary. Supports one-to-many mappings.
+     - Map field names using a dictionary. Supports one-to-many mappings: the target fields are OR-linked, for ``neq`` items none of them may match.
    * - ``field_name_prefix_mapping``
      - ``FieldPrefixMappingTransformation``
      - Map field name prefixes (e.g., ``win.`` → ``windows.``).
@@ -456,7 +456,8 @@ These are the ``type`` values for the ``transformations`` section.
      - Remove a field from the rule's fields list.
    * - ``set_field``
      - ``SetFieldTransformation``
-     - Set a field in detection items to a specific name.
+     - Replace the rule's output ``fields`` list. Each rule gets its own copy, so later
+       ``add_field`` and ``remove_field`` steps affect only the rules they match.
 
 **Value Transformations:**
 
@@ -469,7 +470,8 @@ These are the ``type`` values for the ``transformations`` section.
      - Description
    * - ``replace_string``
      - ``ReplaceStringTransformation``
-     - Replace strings in values using regex patterns.
+     - Replace strings in values using regex patterns, preserving case-sensitive
+       matching for values with the ``cased`` modifier.
    * - ``map_string``
      - ``MapStringTransformation``
      - Map string values using a dictionary.

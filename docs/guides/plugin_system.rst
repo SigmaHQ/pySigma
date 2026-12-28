@@ -55,6 +55,15 @@ pySigma maintains a public directory of available plugins:
    # Install a plugin
    directory.get_plugin("splunk").install()
 
+The ``package`` attribute of a plugin in the directory is a pip package specifier. It can be a
+PyPI package name, optionally with extras that are installed together with the plugin (e.g.
+``pySigma-backend-example[engine]``), or a URL like ``git+https://...``. For PyPI packages,
+pySigma determines the newest plugin release that is compatible with the installed pySigma version
+from the package metadata on PyPI and installs it including the extras. For plugins that are not
+installed from PyPI, compatibility is checked with the ``pysigma-version`` attribute from the
+directory. Attributes unknown to the installed pySigma version are ignored when the directory is
+parsed.
+
 Using Pipeline Resolvers
 ^^^^^^^^^^^^^^^^^^^^^^^^
 

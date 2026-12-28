@@ -18,6 +18,7 @@ from sigma.exceptions import (
     SigmaRuleLocation,
     SigmaError,
     SigmaRuleNotFoundError,
+    SigmaTypeError,
 )
 from sigma.rule import SigmaRule, SigmaLogSource
 
@@ -72,6 +73,37 @@ detection:
     assert len(collection.errors) == 1
     assert isinstance(collection.errors[0], SigmaCollectionError)
     assert "document 2 is not a mapping" in str(collection.errors[0])
+
+
+@pytest.mark.parametrize("name", ["[a, b]", "{a: b}", "123"])
+def test_from_yaml_non_string_rule_name_collect_errors(name):
+    rules = f"""
+title: Test
+id: 0d1c8c5c-4b6e-4d7f-9f3a-2b9e1c7a5d10
+name: {name}
+logsource:
+    category: test
+detection:
+    test:
+        field: value
+    condition: test
+---
+title: Correlation
+name: {name}
+correlation:
+    type: event_count
+    rules: 0d1c8c5c-4b6e-4d7f-9f3a-2b9e1c7a5d10
+    group-by: field
+    timespan: 5m
+    condition:
+        gte: 10
+"""
+    collection = SigmaCollection.from_yaml(rules, collect_errors=True)
+    assert len(collection) == 2
+    for rule in collection:
+        assert rule.name is None
+        assert any(isinstance(error, SigmaTypeError) for error in rule.errors)
+    assert collection.names_to_rules == {}
 
 
 def test_merge():

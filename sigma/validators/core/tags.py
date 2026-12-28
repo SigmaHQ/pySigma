@@ -65,9 +65,12 @@ class ATTACKTagValidator(SigmaTagValidator):
         )
 
     def validate_tag(self, tag: SigmaRuleTag) -> list[SigmaValidationIssue]:
+        if tag.namespace != "attack":
+            return []
+        # Loading the allowed tags may download the MITRE data, so do it only for attack tags.
         if self.allowed_tags is None:
             self.allowed_tags = self._load_allowed_tags()
-        if tag.namespace == "attack" and tag.name not in self.allowed_tags:
+        if tag.name not in self.allowed_tags:
             return [InvalidATTACKTagIssue([self.rule], tag)]
         return []
 
@@ -93,9 +96,12 @@ class D3FENDTagValidator(SigmaTagValidator):
         )
 
     def validate_tag(self, tag: SigmaRuleTag) -> list[SigmaValidationIssue]:
+        if tag.namespace != "d3fend":
+            return []
+        # Loading the allowed tags may download the MITRE data, so do it only for d3fend tags.
         if self.allowed_tags is None:
             self.allowed_tags = self._load_allowed_tags()
-        if tag.namespace == "d3fend" and tag.name not in self.allowed_tags:
+        if tag.name not in self.allowed_tags:
             return [InvalidD3FENDagIssue([self.rule], tag)]
         return []
 

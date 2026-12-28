@@ -186,7 +186,7 @@ class SigmaRuleBase:
         ):  # Try to convert rule id into UUID object, but keep it if not possible
             try:
                 self.id = UUID(self.id)
-            except ValueError:
+            except (ValueError, TypeError, AttributeError):
                 pass
 
         # Sanitize all metadata strings once at rule creation.
@@ -306,12 +306,13 @@ class SigmaRuleBase:
         if rule_id is not None:
             try:
                 rule_id = UUID(rule_id)
-            except ValueError:
+            except (ValueError, TypeError, AttributeError):
                 errors.append(
                     sigma_exceptions.SigmaIdentifierError(
                         "Sigma rule identifier must be an UUID", source=source
                     )
                 )
+                rule_id = None
 
         # Rule name
         rule_name = rule.get("name")
@@ -322,6 +323,9 @@ class SigmaRuleBase:
                         "Sigma rule name must be a string", source=source
                     )
                 )
+                # Don't keep the invalid value: rule names are used as keys for rule lookups and
+                # values like lists or dicts aren't hashable.
+                rule_name = None
             else:
                 if rule_name == "":
                     errors.append(
@@ -362,7 +366,7 @@ class SigmaRuleBase:
                 )
             else:
                 try:
-                    rule_related = SigmaRelated.from_dict(rule_related)
+                    rule_related = SigmaRelated.from_dict(rule_related, source)
                 except sigma_exceptions.SigmaRelatedError as e:
                     errors.append(e)
 
@@ -424,7 +428,7 @@ class SigmaRuleBase:
                         )
                         continue
                     try:
-                        rule_tags.append(SigmaRuleTag.from_str(tag))
+                        rule_tags.append(SigmaRuleTag.from_str(tag, source))
                     except sigma_exceptions.SigmaValueError as e:
                         errors.append(e)
 
@@ -603,7 +607,18 @@ class SigmaRuleBase:
             if (l := self.__getattribute__(field)) is not None and len(l) > 0:
                 d[field] = sanitize_metadata_value(l.copy())
 
-        # the special cases
+        # With collect_errors=True these attributes may still hold invalid input.
+        if isinstance(self.license, str):
+            d["license"] = sanitize_metadata_string(self.license)
+        if isinstance(self.taxonomy, str):
+            taxonomy = sanitize_metadata_string(self.taxonomy)
+            if taxonomy and taxonomy != "sigma":
+                d["taxonomy"] = taxonomy
+        if isinstance(self.related, SigmaRelated):
+            d["related"] = [
+                {"id": str(item.id), "type": str(item.type)} for item in self.related.related
+            ]
+
         if len(self.tags) > 0:
             d["tags"] = [sanitize_metadata_string(str(tag)) for tag in self.tags]
         if self.date is not None:

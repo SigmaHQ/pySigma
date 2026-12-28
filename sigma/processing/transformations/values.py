@@ -387,9 +387,9 @@ class MapStringTransformation(StringValueTransformation):
     ) -> (SigmaType | list[SigmaType]) | None:
         mapped = self.mapping.get(str(val), None)
         if isinstance(mapped, str):
-            return SigmaString(mapped)
+            return type(val)(mapped)
         elif isinstance(mapped, list):
-            return [SigmaString(item) for item in mapped]
+            return [type(val)(item) for item in mapped]
         else:
             return None
 

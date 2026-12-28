@@ -328,7 +328,7 @@ is applied.
      - The rule is a correlation rule.
    * - ``rule_attribute``
      - ``RuleAttributeCondition``
-     - Match by rule attribute (title, id, status, level, etc.).
+     - Match by rule attribute (title, id, status, level, etc.). Unset optional attributes do not match.
    * - ``tag``
      - ``RuleTagCondition``
      - Match by rule tag.

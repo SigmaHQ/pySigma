@@ -1760,7 +1760,7 @@ class TextQueryBackend(Backend):
                         if isinstance(
                             val := cast(ConditionFieldEqualsValueExpression, arg).value, SigmaString
                         )  # string escaping and quoting
-                        else str(val)
+                        else self.convert_value_num(cast(SigmaNumber, val), state)
                     )  # value is number
                     for arg in cond.args
                 ]
@@ -1947,6 +1947,19 @@ class TextQueryBackend(Backend):
         else:
             return converted
 
+    def convert_value_num(self, value: SigmaNumber, state: ConversionState) -> str:
+        """Convert a number into a query value.
+
+        A leading minus is escaped when the backend lists ``-`` in ``add_escaped``
+        and has an ``escape_char``. Query languages that treat a leading ``-`` as
+        NOT otherwise turn a negative number into a negation. Comparison
+        operators keep the minus unescaped.
+        """
+        text = str(value)
+        if text.startswith("-") and self.escape_char and "-" in self.add_escaped:
+            return self.escape_char + text
+        return text
+
     def convert_condition_field_eq_val(
         self, cond: ConditionFieldEqualsValueExpression, state: ConversionState
     ) -> str | DeferredQueryExpression:
@@ -2104,7 +2117,11 @@ class TextQueryBackend(Backend):
     ) -> str | DeferredQueryExpression:
         """Conversion of field = number value expressions"""
         try:
-            return self.escape_and_quote_field(cond.field) + self.eq_token + str(cond.value)
+            return (
+                self.escape_and_quote_field(cond.field)
+                + self.eq_token
+                + self.convert_value_num(cast(SigmaNumber, cond.value), state)
+            )
         except TypeError:  # pragma: no cover
             raise SigmaFeatureNotSupportedByBackendError(
                 "Field equals numeric value expressions are not supported by the backend."
@@ -2413,7 +2430,9 @@ class TextQueryBackend(Backend):
     ) -> str | DeferredQueryExpression:
         """Conversion of value-only numbers."""
         if self.unbound_value_num_expression is not None:
-            return self.unbound_value_num_expression.format(value=cond.value)
+            return self.unbound_value_num_expression.format(
+                value=self.convert_value_num(cast(SigmaNumber, cond.value), state)
+            )
         else:
             raise SigmaFeatureNotSupportedByBackendError(
                 "Numeric value expressions are not supported by the backend."

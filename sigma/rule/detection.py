@@ -248,7 +248,7 @@ class SigmaDetectionItem(ProcessingItemTrackingMixin, ParentChainMixin):
                 return value.to_plain(escape_backslash=True)
             return value.to_plain()
 
-        if len(self.original_value) > 1:
+        if len(self.original_value) != 1:  # multiple values or an empty list
             value: str | int | float | bool | None | list[str | int | float | bool | None] = [
                 value_to_plain(value) for value in self.original_value
             ]

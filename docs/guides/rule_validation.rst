@@ -173,7 +173,9 @@ Check rule conditions for correctness.
      - Detects detection definitions not referenced from condition.
    * - ``DanglingConditionValidator``
      - ``dangling_condition``
-     - Detects conditions referencing non-existent detection definitions.
+     - Reports unknown detection names and selectors that match no detections.
+       For example, if only ``selection`` is defined, ``selection and not excluded``
+       reports ``excluded``. Repeated references are reported once per rule.
    * - ``AllOfThemConditionValidator``
      - ``all_of_them_condition``
      - Discourages use of ``all of them`` condition; suggests ``all of selection*`` instead.

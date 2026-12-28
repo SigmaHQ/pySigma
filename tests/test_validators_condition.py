@@ -32,6 +32,27 @@ def test_validator_dangling_condition():
     assert validator.validate(rule) == [DanglingConditionIssue([rule], "filter_optional_*")]
 
 
+@pytest.mark.parametrize(
+    ("condition", "missing"),
+    [
+        ("selection", []),
+        ("missing_selection", ["missing_selection"]),
+        ("selection and not excluded", ["excluded"]),
+        (["excluded", "excluded or 1 of optional_*"], ["excluded", "optional_*"]),
+    ],
+)
+def test_dangling_condition_direct_references(condition, missing):
+    rule = SigmaRule.from_dict(
+        {
+            "title": "Test",
+            "logsource": {"category": "test"},
+            "detection": {"selection": {"field": "value"}, "condition": condition},
+        }
+    )
+    issues = DanglingConditionValidator().validate(rule)
+    assert sorted(issue.condition_name for issue in issues) == missing
+
+
 def test_validator_dangling_detection():
     validator = DanglingDetectionValidator()
     rule = SigmaRule.from_yaml("""

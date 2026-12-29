@@ -52,7 +52,7 @@ Here is a minimal example that converts a Sigma rule into a query:
    """)
 
    # Create a collection and convert with a backend
-   collection = SigmaCollection(rules=[rule])
+   collection = SigmaCollection([rule])
    backend = TextQueryTestBackend()
    result = backend.convert(collection)
    print(result)
@@ -71,7 +71,7 @@ Sigma field names to the specific field names used in your environment:
 
 .. code-block:: python
 
-   from sigma.processing.pipeline import ProcessingPipeline
+   from sigma.processing.pipeline import ProcessingItem, ProcessingPipeline
    from sigma.processing.transformations import FieldMappingTransformation
 
    # Create a pipeline that maps field names

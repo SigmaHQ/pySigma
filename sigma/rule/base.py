@@ -50,6 +50,7 @@ _YAML_CONTAINER_TYPES = (dict, list, tuple, set, frozenset)
 
 
 METADATA_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1F\x7F-\x9F\u2028\u2029]")
+METADATA_WHITESPACE_RE = re.compile(r"\r\n|[\t\n\v\f\r\x1c-\x1e\x85\u2028\u2029]")
 
 
 def sanitize_metadata_string(value: str) -> str:
@@ -68,6 +69,17 @@ def sanitize_metadata_value(value: Any) -> Any:
     if isinstance(value, dict):
         return {key: sanitize_metadata_value(item) for key, item in value.items()}
     return value
+
+
+def _sanitize_metadata_text(value: Any) -> Any:
+    """Replace line breaks and tabs in descriptive metadata with spaces and remove other controls."""
+    if isinstance(value, str):
+        return sanitize_metadata_string(METADATA_WHITESPACE_RE.sub(" ", value))
+    if isinstance(value, list):
+        return [_sanitize_metadata_text(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_metadata_text(item) for item in value)
+    return sanitize_metadata_value(value)
 
 
 def check_alias_expansion(
@@ -202,7 +214,11 @@ class SigmaRuleBase:
             "falsepositives",
             "scope",
         ):
-            self.__setattr__(field, sanitize_metadata_value(self.__getattribute__(field)))
+            value = self.__getattribute__(field)
+            if field in ("description", "falsepositives"):
+                self.__setattr__(field, _sanitize_metadata_text(value))
+            else:
+                self.__setattr__(field, sanitize_metadata_value(value))
 
         self.tags = [
             (
@@ -447,6 +463,14 @@ class SigmaRuleBase:
                     source=source,
                 )
             )
+        elif rule_fields is not None and not all(isinstance(field, str) for field in rule_fields):
+            errors.append(
+                sigma_exceptions.SigmaFieldsError(
+                    "Sigma rule fields must be a list of strings",
+                    source=source,
+                )
+            )
+            rule_fields = None
 
         # Rule falsepositives validation
         rule_falsepositives = rule.get("falsepositives")
@@ -600,12 +624,18 @@ class SigmaRuleBase:
         # Convert to string where possible
         for field in ("id", "status", "level", "author", "description", "name"):
             if (s := self.__getattribute__(field)) is not None:
-                d[field] = sanitize_metadata_string(str(s))
+                if field == "description":
+                    d[field] = _sanitize_metadata_text(str(s))
+                else:
+                    d[field] = sanitize_metadata_string(str(s))
 
         # copy list of strings
         for field in ("references", "fields", "falsepositives", "scope"):
             if (l := self.__getattribute__(field)) is not None and len(l) > 0:
-                d[field] = sanitize_metadata_value(l.copy())
+                if field == "falsepositives":
+                    d[field] = _sanitize_metadata_text(l.copy())
+                else:
+                    d[field] = sanitize_metadata_value(l.copy())
 
         # With collect_errors=True these attributes may still hold invalid input.
         if isinstance(self.license, str):

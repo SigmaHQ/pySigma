@@ -43,7 +43,7 @@ Basic Usage
    )
 
    # Validate a single rule
-   rule = SigmaRule.from_yaml(\"\"\"
+   rule = SigmaRule.from_yaml("""
        title: Test Rule
        status: test
        logsource:
@@ -53,7 +53,7 @@ Basic Usage
            selection:
                CommandLine|contains: test
            condition: selection
-   \"\"\")
+   """)
    issues = validator.validate_rule(rule)
    for issue in issues:
        print(f"[{issue.severity.name}] {issue}")
@@ -173,7 +173,9 @@ Check rule conditions for correctness.
      - Detects detection definitions not referenced from condition.
    * - ``DanglingConditionValidator``
      - ``dangling_condition``
-     - Detects conditions referencing non-existent detection definitions.
+     - Reports unknown detection names and selectors that match no detections.
+       For example, if only ``selection`` is defined, ``selection and not excluded``
+       reports ``excluded``. Repeated references are reported once per rule.
    * - ``AllOfThemConditionValidator``
      - ``all_of_them_condition``
      - Discourages use of ``all of them`` condition; suggests ``all of selection*`` instead.
@@ -332,7 +334,7 @@ Basic Rule Validator
        severity: SigmaValidationIssueSeverity = SigmaValidationIssueSeverity.MEDIUM
 
    class CustomValidator(SigmaRuleValidator):
-       \"\"\"Validates that rules have a description.\"\"\"
+       """Validates that rules have a description."""
 
        def validate(self, rule: SigmaRule) -> list[SigmaValidationIssue]:
            if not rule.description:
@@ -350,7 +352,7 @@ For validators that need to check individual detection items:
    from sigma.rule.detection import SigmaDetectionItem
 
    class FieldNameValidator(SigmaDetectionValidator):
-       \"\"\"Validates field names follow naming conventions.\"\"\"
+       """Validates field names follow naming conventions."""
 
        def validate_detection_item(
            self, detection_item: SigmaDetectionItem
@@ -368,7 +370,7 @@ Validators can implement ``finalize()`` for checks that span multiple rules:
 .. code-block:: python
 
    class UniqueFieldValidator(SigmaRuleValidator):
-       \"\"\"Check for conflicting field usage across rules.\"\"\"
+       """Check for conflicting field usage across rules."""
 
        def __init__(self, **kwargs):
            super().__init__(**kwargs)
@@ -396,7 +398,7 @@ Validators can accept configuration parameters:
 .. code-block:: python
 
    class TitleLengthValidator(SigmaRuleValidator):
-       \"\"\"Validates title length with configurable bounds.\"\"\"
+       """Validates title length with configurable bounds."""
 
        def __init__(self, min_length: int = 10, max_length: int = 100, **kwargs):
            super().__init__(**kwargs)

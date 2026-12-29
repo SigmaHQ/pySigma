@@ -397,6 +397,95 @@ def test_utf16_noascii(dummy_detection_item):
         )
 
 
+@pytest.mark.parametrize(
+    "modifier,encoding,prefix",
+    [
+        ("wide", "utf-16le", b""),
+        ("utf16le", "utf-16le", b""),
+        ("utf16be", "utf-16be", b""),
+        ("utf16", "utf-16le", b"\xff\xfe"),
+    ],
+)
+@pytest.mark.parametrize(
+    "value",
+    [
+        "Utilisateurs du Bureau à distance",
+        "foobär",
+        "ü",
+        "привет",
+        "日本語",
+        "한국어",
+        "😀",
+        "\ufefffoo",
+    ],
+)
+def test_utf16_modifiers_base64_nonascii(modifier, encoding, prefix, value):
+    expected_bytes = prefix + value.encode(encoding)
+    assert SigmaDetectionItem.from_mapping(f"field|{modifier}|base64", value).value == [
+        SigmaString(b64encode(expected_bytes).decode())
+    ]
+
+    (expansion,) = SigmaDetectionItem.from_mapping(f"field|{modifier}|base64offset", value).value
+    assert isinstance(expansion, SigmaExpansion)
+    for offset, variant in enumerate(expansion.values):
+        assert str(variant) != ""
+        assert str(variant) in b64encode(offset * b"x" + expected_bytes + b"yyy").decode()
+
+
+@pytest.mark.parametrize("modifier", ["wide", "utf16le", "utf16be", "utf16"])
+def test_utf16_modifiers_base64_escaped_wildcard_nonascii(modifier):
+    encoding = "utf-16be" if modifier == "utf16be" else "utf-16le"
+    prefix = b"\xff\xfe" if modifier == "utf16" else b""
+    expected_bytes = prefix + "foo*à".encode(encoding)
+    assert SigmaDetectionItem.from_mapping(f"field|{modifier}|base64", r"foo\*à").value == [
+        SigmaString(b64encode(expected_bytes).decode())
+    ]
+
+
+@pytest.mark.parametrize("modifier", ["wide", "utf16le", "utf16be", "utf16"])
+def test_utf16_modifiers_base64_wildcard_nonascii_rejected(modifier):
+    with pytest.raises(SigmaValueError, match="wildcards is not allowed"):
+        SigmaDetectionItem.from_mapping(f"field|{modifier}|base64", "*foobär*")
+    with pytest.raises(SigmaValueError, match="wildcards is not allowed"):
+        SigmaDetectionItem.from_mapping(f"field|{modifier}|base64offset", "*foobär*")
+
+
+@pytest.mark.parametrize("modifiers", ["cased|wide|base64", "wide|cased|base64"])
+def test_utf16_base64_nonascii_preserves_cased(modifiers):
+    value = "Utilisateurs du Bureau à distance"
+    (result,) = SigmaDetectionItem.from_mapping(f"field|{modifiers}", value).value
+    assert type(result) is SigmaCasedString
+    assert result == SigmaCasedString(b64encode(value.encode("utf-16le")).decode())
+
+
+def test_wide_double_base64_nonascii():
+    once = b64encode("foobär".encode("utf-16le"))
+    expected = b64encode(once).decode()
+    assert SigmaDetectionItem.from_mapping("field|wide|base64|base64", "foobär").value == [
+        SigmaString(expected)
+    ]
+
+
+def test_wide_twice_then_base64_ascii():
+    once = "foobar".encode("utf-16le").decode("utf-8")
+    expected = b64encode(once.encode("utf-16le")).decode()
+    assert SigmaDetectionItem.from_mapping("field|wide|wide|base64", "foobar").value == [
+        SigmaString(expected)
+    ]
+
+
+def test_utf16_base64_nonascii_unpaired_surrogate_rejected():
+    with pytest.raises(SigmaValueError):
+        SigmaDetectionItem.from_mapping("field|wide|base64", "\ud800")
+
+
+def test_utf16_base64_direct_modifier_call_bom_fallback(dummy_detection_item):
+    utf16_val = SigmaUTF16Modifier(dummy_detection_item, []).apply(SigmaString("foobar"))[0]
+    assert SigmaBase64Modifier(dummy_detection_item, [SigmaUTF16Modifier]).apply(utf16_val) == [
+        SigmaString(b64encode(b"\xff\xfe" + "foobar".encode("utf-16le")).decode())
+    ]
+
+
 def test_windash(dummy_detection_item):
     assert SigmaWindowsDashModifier(dummy_detection_item, []).modify(
         SigmaString("-param-1 -param2")
@@ -427,6 +516,21 @@ def test_windash(dummy_detection_item):
             SigmaString("―param-1 –param2"),
             SigmaString("―param-1 —param2"),
             SigmaString("―param-1 ―param2"),
+        ]
+    )
+
+
+@pytest.mark.parametrize("dash", ["-", "/", "–", "—", "―"])
+def test_windash_all_source_characters(dummy_detection_item, dash):
+    assert SigmaWindowsDashModifier(dummy_detection_item, []).modify(
+        SigmaString(f"cmd {dash}param{dash}name")
+    ) == SigmaExpansion(
+        [
+            SigmaString(f"cmd -param{dash}name"),
+            SigmaString(f"cmd /param{dash}name"),
+            SigmaString(f"cmd –param{dash}name"),
+            SigmaString(f"cmd —param{dash}name"),
+            SigmaString(f"cmd ―param{dash}name"),
         ]
     )
 

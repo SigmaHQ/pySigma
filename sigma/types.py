@@ -838,6 +838,10 @@ class SigmaRegularExpression(SigmaType):
         SigmaRegularExpressionFlag.MULTILINE: "m",
         SigmaRegularExpressionFlag.DOTALL: "s",
     }
+    wildcard_to_regex: ClassVar[dict[SpecialChars, SigmaString]] = {
+        SpecialChars.WILDCARD_MULTI: SigmaString(".*", escape=False),
+        SpecialChars.WILDCARD_SINGLE: SigmaString(".", escape=False),
+    }
 
     def __post_init__(
         self,
@@ -929,11 +933,21 @@ class SigmaRegularExpression(SigmaType):
         ],
     ) -> list["SigmaRegularExpression"]:
         """
-        Replace all occurrences of string part matching regular expression with placeholder.
+        Replace the placeholders of the regular expression like SigmaString.replace_placeholders().
+        Wildcards returned by the callback are inserted as their regular expression equivalents and
+        placeholders that are not replaced are kept for later processing pipeline items.
         """
+
+        def regex_callback(p: Placeholder) -> Iterator[str | Placeholder | SigmaString]:
+            for replacement in callback(p):
+                if isinstance(replacement, SpecialChars):
+                    yield self.wildcard_to_regex[replacement]
+                else:
+                    yield replacement
+
         return [
-            SigmaRegularExpression(str(sigmastr), self.flags)
-            for sigmastr in self.regexp.replace_placeholders(callback)
+            SigmaRegularExpression(regexp, self.flags, self.policy)
+            for regexp in self.regexp.replace_placeholders(regex_callback)
         ]
 
 

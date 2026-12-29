@@ -8,6 +8,7 @@ from typing import (
     ClassVar,
     Generator,
     Iterator,
+    Self,
     Union,
     Type,
     cast,
@@ -163,6 +164,8 @@ class SigmaModifier(ABC, Generic[T, R]):
         """
         if type(r) is SigmaString:
             return SigmaCasedString.from_sigma_string(r)
+        if type(r) is _EncodedSigmaString:
+            return _EncodedSigmaCasedString.with_encoded_bytes(r, r.encoded_bytes)
         if isinstance(r, SigmaExpansion):
             return SigmaExpansion([SigmaModifier._preserve_cased_string(v) for v in r.values])
         if isinstance(r, list):
@@ -322,12 +325,75 @@ class SigmaEndswithModifier(
         return val
 
 
+class _EncodedSigmaString(SigmaString):
+    """Internal SigmaString carrying raw encoded bytes for a following base64 modifier."""
+
+    encoded_bytes: bytes
+
+    @classmethod
+    def with_encoded_bytes(cls, s: SigmaString, encoded_bytes: bytes) -> Self:
+        es = cls()
+        es.original = s.original
+        es.s = list(s.s)
+        es.encoded_bytes = encoded_bytes
+        return es
+
+
+class _EncodedSigmaCasedString(SigmaCasedString, _EncodedSigmaString):
+    """Internal case-sensitive SigmaString carrying raw encoded bytes for a following base64 modifier."""
+
+
+def _followed_by_base64(modifier: SigmaModifier[Any, Any]) -> bool:
+    """
+    Return True if this modifier step is followed by base64 or base64offset (ignoring cased
+    in between), so raw UTF-16 bytes can be handed off without a lossy UTF-8 round-trip.
+    """
+    modifiers = modifier.detection_item.modifiers
+    idx = len(modifier.applied_modifiers)
+    if idx >= len(modifiers) or modifiers[idx] is not type(modifier):
+        return False
+    for next_modifier in modifiers[idx + 1 :]:
+        if next_modifier is SigmaCaseSensitiveModifier:
+            continue
+        return next_modifier in (SigmaBase64Modifier, SigmaBase64OffsetModifier)
+    return False
+
+
+def _encode_utf16_for_base64(
+    val: SigmaString,
+    encoding: str,
+    source: SigmaRuleLocation | None,
+    prefix: bytes = b"",
+) -> SigmaString:
+    """
+    Encode a SigmaString directly to UTF-16 bytes for a following base64 modifier.
+    Strings containing wildcards are left unchanged so base64 rejects them as wildcards.
+    """
+    if val.contains_special():
+        return val
+    chunks: list[bytes] = [prefix] if prefix else []
+    try:
+        for item in val.s:
+            if isinstance(item, str):
+                chunks.append(item.encode(encoding))
+            elif isinstance(item, Placeholder):
+                chunks.append(f"%{item.name}%".encode("utf-8"))
+    except UnicodeEncodeError as e:
+        raise SigmaValueError(
+            f"Input string '{str(val)}' cannot be encoded as {encoding}: {e}",
+            source=source,
+        ) from e
+    return _EncodedSigmaString.with_encoded_bytes(val, b"".join(chunks))
+
+
 def _base64_input_bytes(val: SigmaString, applied_modifiers: SequenceABC[type]) -> bytes:
     """
     Byte sequence that is encoded by the base64 modifiers. The utf16 modifier prepends the byte
     order mark as character U+FEFF, whose UTF-8 encoding is EF BB BF. After the utf16 modifier it
     must be encoded as the UTF-16LE byte order mark FF FE instead.
     """
+    if isinstance(val, _EncodedSigmaString):
+        return val.encoded_bytes
     data = bytes(val)
     utf8_bom = "\ufeff".encode("utf-8")
     if SigmaUTF16Modifier in applied_modifiers and data.startswith(utf8_bom):
@@ -381,6 +447,8 @@ class SigmaWideModifier(SigmaValueModifier[SigmaString, SigmaString]):
     """Encode string as wide string (UTF-16LE)."""
 
     def modify(self, val: SigmaString) -> SigmaString:
+        if _followed_by_base64(self):
+            return _encode_utf16_for_base64(val, "utf-16le", self.source)
         r: list[SigmaStringPartType] = list()
         for item in val.s:
             if isinstance(
@@ -405,6 +473,8 @@ class SigmaUTF16BEModifier(SigmaValueModifier[SigmaString, SigmaString]):
     """Encode string as wide string (UTF-16BE)."""
 
     def modify(self, val: SigmaString) -> SigmaString:
+        if _followed_by_base64(self):
+            return _encode_utf16_for_base64(val, "utf-16be", self.source)
         r: list[SigmaStringPartType] = list()
         for item in val.s:
             if isinstance(item, str):
@@ -427,6 +497,8 @@ class SigmaUTF16Modifier(SigmaValueModifier[SigmaString, SigmaString]):
     """Encode string as wide string with BOM (UTF-16LE with BOM prefix)."""
 
     def modify(self, val: SigmaString) -> SigmaString:
+        if _followed_by_base64(self):
+            return _encode_utf16_for_base64(val, "utf-16le", self.source, prefix=b"\xff\xfe")
         r: list[SigmaStringPartType] = list()
         r.append("\ufeff")  # BOM
         for item in val.s:
@@ -448,14 +520,16 @@ class SigmaUTF16Modifier(SigmaValueModifier[SigmaString, SigmaString]):
 
 class SigmaWindowsDashModifier(SigmaValueModifier[SigmaString, SigmaExpansion]):
     """
-    Expand parameter characters / and - that are often interchangeable in Windows into the other
-    form if it appears between word boundaries. E.g. in -param-name the first dash will be expanded
-    into /param-name while the second dash is left untouched.
+    Expand the parameter characters -, /, en dash, em dash and horizontal bar that are often
+    interchangeable in Windows into the other forms if they appear at the beginning of a word. E.g.
+    in -param-name the first dash will be expanded into /param-name while the second dash is left
+    untouched.
     """
 
     en_dash = chr(int("2013", 16))
     em_dash = chr(int("2014", 16))
     horizontal_bar = chr(int("2015", 16))
+    dash_pattern = re.compile(f"\\B[-/{en_dash}{em_dash}{horizontal_bar}]\\b")
     max_expanded_dashes = 3
 
     def modify(self, val: SigmaString) -> SigmaExpansion:
@@ -467,7 +541,7 @@ class SigmaWindowsDashModifier(SigmaValueModifier[SigmaString, SigmaExpansion]):
             else:
                 yield p
 
-        with_placeholders = val.replace_with_placeholder(re.compile("\\B[-/]\\b"), "_windash")
+        with_placeholders = val.replace_with_placeholder(self.dash_pattern, "_windash")
         expanded_dashes = sum(
             1
             for part in with_placeholders.s
@@ -533,6 +607,8 @@ class SigmaRegularExpressionDotAllFlagModifier(SigmaRegularExpressionFlagModifie
 
 class SigmaCaseSensitiveModifier(SigmaValueModifier[SigmaString, SigmaCasedString]):
     def modify(self, val: SigmaString) -> SigmaCasedString:
+        if isinstance(val, _EncodedSigmaString):
+            return _EncodedSigmaCasedString.with_encoded_bytes(val, val.encoded_bytes)
         return SigmaCasedString.from_sigma_string(val)
 
 

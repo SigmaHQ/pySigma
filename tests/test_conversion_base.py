@@ -5,7 +5,7 @@ from sigma.collection import SigmaCollection
 from sigma.conversion.base import TextQueryBackend
 from sigma.conditions import ConditionFieldEqualsValueExpression, ConditionValueExpression
 from sigma.conversion.state import ConversionState
-from sigma.processing.conditions import IncludeFieldCondition
+from sigma.processing.conditions import IncludeFieldCondition, RuleAttributeCondition
 from sigma.processing.finalization import ConcatenateQueriesFinalizer
 from sigma.processing.pipeline import ProcessingPipeline, ProcessingItem, QueryPostprocessingItem
 from sigma.processing.postprocessing import EmbedQueryTransformation, QueryTemplateTransformation
@@ -21,6 +21,8 @@ from sigma.processing.transformations import (
 from sigma.exceptions import (
     SigmaBackendError,
     SigmaConditionError,
+    SigmaConfigurationError,
+    SigmaConversionError,
     SigmaError,
     SigmaFeatureNotSupportedByBackendError,
     SigmaPlaceholderError,
@@ -2024,6 +2026,40 @@ def test_convert_collect_error(test_backend):
     assert res == [] and error[0] == rule and isinstance(error[1], SigmaValueError)
 
 
+@pytest.mark.parametrize(
+    "op,expected",
+    [
+        ("in", ["mapped=1", "field=2"]),
+        ("not_in", ["field=1", "mapped=2"]),
+    ],
+)
+@pytest.mark.parametrize("invalid_index", [0, 1, 2])
+def test_convert_collects_invalid_rule_attribute_membership(op, expected, invalid_index):
+    def rule(value, cohort):
+        return {
+            "title": f"Rule {value}",
+            "cohort": cohort,
+            "logsource": {"category": "test"},
+            "detection": {"sel": {"field": value}, "condition": "sel"},
+        }
+
+    rules = [rule(1, [7]), rule(2, [8])]
+    rules.insert(invalid_index, rule(3, 7))
+    collection = SigmaCollection.from_dicts(rules)
+    invalid_rule = collection.rules[invalid_index]
+    item = ProcessingItem(
+        FieldMappingTransformation({"field": "mapped"}),
+        rule_conditions=[RuleAttributeCondition("cohort", 7, op)],
+    )
+    backend = TextQueryTestBackend(ProcessingPipeline([item]), collect_errors=True)
+
+    assert backend.convert(collection) == expected
+    assert len(backend.errors) == 1
+    failed_rule, error = backend.errors[0]
+    assert failed_rule is invalid_rule
+    assert isinstance(error, SigmaConfigurationError)
+
+
 unsupported_feature_rules = """
 title: Unsupported
 status: test
@@ -2050,6 +2086,82 @@ detection:
 def test_feature_not_supported_error_is_not_implemented_error():
     assert issubclass(SigmaFeatureNotSupportedByBackendError, SigmaError)
     assert issubclass(SigmaFeatureNotSupportedByBackendError, NotImplementedError)
+
+
+@pytest.mark.parametrize(
+    "detection",
+    [
+        "",
+        "detection: {sel: {A: b}}",
+        "detection: {sel: {A|nosuchmodifier: b}, condition: sel}",
+    ],
+)
+def test_convert_collection_with_invalid_detection(detection):
+    collection = SigmaCollection.from_yaml(
+        f"""
+title: First
+logsource: {{category: test}}
+detection: {{sel: {{A: one}}, condition: sel}}
+---
+title: Invalid
+logsource: {{category: test}}
+{detection}
+---
+title: Last
+logsource: {{category: test}}
+detection: {{sel: {{A: two}}, condition: sel}}
+""",
+        collect_errors=True,
+    )
+    backend = TextQueryTestBackend(collect_errors=True)
+
+    assert len(collection.errors) == 1
+    assert backend.convert(collection) == ['A="one"', 'A="two"']
+    assert backend.errors == []
+
+
+@pytest.mark.parametrize(
+    ("refs", "expected"),
+    [
+        ("bad", ['A="good"', 'A="keep"']),
+        ("good, bad", ['A="keep"']),
+    ],
+)
+def test_correlation_referencing_invalid_detection(refs, expected):
+    collection = SigmaCollection.from_yaml(
+        f"""
+title: Invalid
+name: bad
+logsource: {{category: test}}
+detection: {{sel: {{A|nosuchmodifier: b}}, condition: sel}}
+---
+title: Valid
+name: good
+logsource: {{category: test}}
+detection: {{sel: {{A: good}}, condition: sel}}
+---
+title: Related
+correlation:
+    type: event_count
+    rules: [{refs}]
+    group-by: [A]
+    timespan: 5m
+    condition: {{gte: 2}}
+---
+title: Independent
+logsource: {{category: test}}
+detection: {{sel: {{A: keep}}, condition: sel}}
+""",
+        collect_errors=True,
+    )
+    backend = TextQueryTestBackend(collect_errors=True)
+
+    assert backend.convert(collection) == expected
+    assert len(collection.errors) == 1
+    ((rule, error),) = backend.errors
+    assert rule.title == "Related"
+    assert isinstance(error, SigmaConversionError)
+    assert "Invalid" in str(error)
 
 
 def test_convert_unsupported_feature_collect_errors(test_backend, monkeypatch):
@@ -3131,6 +3243,43 @@ def test_convert_timestamp_part_modifiers(test_backend, monkeypatch):
             'strftime(timestamp, "%M")=1 and strftime(timestamp, "%H")=2 and strftime(timestamp, "%d")=3 and strftime(timestamp, "%V")=4 and strftime(timestamp, "%m")=5 and strftime(timestamp, "%Y")=6 and strftime(timestamp, "%M")>7 and strftime(timestamp, "%H")>=8 and strftime(timestamp, "%d")<9 and strftime(timestamp, "%V")<=10 and strftime(timestamp, "%m")>11 and strftime(timestamp, "%Y")>=12'
         ]
     )
+
+
+def test_convert_timestamp_part_list(test_backend, monkeypatch):
+    monkeypatch.setattr(
+        test_backend, "field_timestamp_part_expression", 'strftime({field}, "{timestamp_part}")'
+    )
+    monkeypatch.setattr(test_backend, "timestamp_part_mapping", {TimestampPart.HOUR: "%H"})
+    assert test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            timestamp|hour:
+                                - 22
+                                - 23
+                        condition: sel
+                """)) == ['strftime(timestamp, "%H")=22 or strftime(timestamp, "%H")=23']
+
+
+def test_convert_timestamp_part_list_not_supported(test_backend):
+    with pytest.raises(NotImplementedError, match="timestamp part"):
+        test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            timestamp|hour:
+                                - 22
+                                - 23
+                        condition: sel
+                """))
 
 
 def test_finish_query_regular_rule():

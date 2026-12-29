@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
+
+# Escape sequence in a JSON string
+_JSON_ESCAPE = re.compile(r"\\(?:u[0-9a-f]{4}|.)")
 
 
 @dataclass(frozen=True)
@@ -39,9 +43,16 @@ class Event:
         return self._flat_cache
 
     def get_raw(self) -> str:
-        """Return raw log representation, falling back to JSON-serialized data."""
+        """Return raw log representation, falling back to JSON-serialized data.
+
+        The fallback contains the values unescaped, e.g. ``C:\\Windows`` with one backslash, so that
+        keywords are found in it.
+        """
         if self.raw is not None:
             return self.raw
         if self._raw_cache is None:
-            self._raw_cache = json.dumps(self.data)
+            self._raw_cache = _JSON_ESCAPE.sub(
+                lambda escape: str(json.loads(f'"{escape[0]}"')),
+                json.dumps(self.data, ensure_ascii=False),
+            )
         return self._raw_cache

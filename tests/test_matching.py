@@ -956,6 +956,47 @@ detection:
         assert len(self._match(yaml_str, {"msg": "this is suspicious activity"})) == 1
         assert len(self._match(yaml_str, {"msg": "normal activity"})) == 0
 
+    @pytest.mark.parametrize(
+        "keyword, value",
+        [
+            (r"C:\new\\*.exe", r"run C:\new\tool.exe"),
+            (r"\\\\server\share", r"open \\server\share"),
+            ('"param1"="a"', 'call "param1"="a" end'),
+            ("müller", "User Müller"),
+            ("a😀b", "a😀b"),
+            ("tab\there", "tab\there"),
+            ("bell\x07", "bell\x07"),
+            ("a?b", "a\nb"),
+        ],
+    )
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_keyword_without_raw_escaped_characters(self, keyword, value, nested):
+        """Keywords are searched in the values and not in their JSON escape sequences."""
+        rules = SigmaCollection.from_dicts(
+            [
+                {
+                    "title": "Test",
+                    "logsource": {"product": "test"},
+                    "detection": {"keywords": [keyword], "condition": "keywords"},
+                }
+            ]
+        )
+        with SigmaMatcher(rules) as matcher:
+
+            def matches(value):
+                return bool(
+                    matcher.match(
+                        Event(
+                            timestamp=datetime.now(tz=timezone.utc),
+                            logsource=EventLogSource(product="test"),
+                            data={"msg": {"text": [value]} if nested else value},
+                        )
+                    )
+                )
+
+            assert matches(value)
+            assert not matches("other")
+
 
 class TestMissingFields:
     """Missing fields and fields with null values don't match value comparisons."""

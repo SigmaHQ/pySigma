@@ -514,19 +514,14 @@ class ConvertTypeTransformation(ValueTransformation):
 
     def apply_value(
         self, field: str | None, val: SigmaType
-    ) -> (SigmaString | SigmaNumber | SigmaExpansion) | None:
+    ) -> (SigmaType | list[SigmaType]) | None:
+        if isinstance(val, SigmaExpansion):
+            return self.apply_value_to_expansion(field, val)
+
         if self.target_type == "str":
             # Only convert SigmaNumber to SigmaString
             if isinstance(val, SigmaNumber):
                 return SigmaString(str(val))
-
-            if isinstance(val, SigmaExpansion):
-                for i, entry in enumerate(val.values):
-                    # Only convert SigmaNumber entries to SigmaString
-                    if isinstance(entry, SigmaNumber):
-                        val.values[i] = SigmaString(str(entry))
-
-                return val
 
             # Return None for other types - no conversion
             return None
@@ -539,19 +534,6 @@ class ConvertTypeTransformation(ValueTransformation):
                     raise SigmaValueError(
                         f"Value '{val}' can't be converted to number for {str(self)}"
                     )
-
-            if isinstance(val, SigmaExpansion):
-                for i, entry in enumerate(val.values):
-                    # Only convert SigmaString entries to SigmaNumber
-                    if isinstance(entry, SigmaString):
-                        try:
-                            val.values[i] = SigmaNumber(str(entry))
-                        except SigmaValueError:
-                            raise SigmaValueError(
-                                f"Value '{entry}' can't be converted to number for {str(self)}"
-                            )
-
-                return val
 
             # Return None for other types - no conversion
             return None

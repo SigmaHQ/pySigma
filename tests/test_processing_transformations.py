@@ -23,7 +23,11 @@ from sigma.exceptions import (
     SigmaValueError,
     SigmaTypeError,
 )
-from sigma.modifiers import SigmaExpandModifier, SigmaRegularExpressionModifier
+from sigma.modifiers import (
+    SigmaExpandModifier,
+    SigmaFieldReferenceModifier,
+    SigmaRegularExpressionModifier,
+)
 from sigma.policy.profiles import TrustedPolicy
 from sigma.processing.conditions import (
     FieldNameProcessingItemAppliedCondition,
@@ -575,23 +579,107 @@ def test_field_mapping_none_to_field_disables_to_dict(dummy_pipeline):
         rule.to_dict()
 
 
-def _field_mapping_to_dict_roundtrip(selection, mapping):
-    """Return the selection of the rule after mapping and to_dict(), and the queries of the
-    original rule converted with the mapping and of the rule re-parsed from to_dict()."""
+def _to_dict_roundtrip(selection, transformation):
+    """Return the selection of the rule after the transformation and to_dict(), and the queries of
+    the original rule converted with the transformation and of the rule re-parsed from to_dict()."""
     rule_dict = {
         "title": "Test",
         "logsource": {"category": "test"},
         "detection": {"selection": selection, "condition": "selection"},
     }
-    pipeline = ProcessingPipeline([ProcessingItem(FieldMappingTransformation(mapping))])
+    pipeline = ProcessingPipeline([ProcessingItem(deepcopy(transformation))])
     expected = TextQueryTestBackend(pipeline).convert(
         SigmaCollection([SigmaRule.from_dict(rule_dict)])
     )
     rule = SigmaRule.from_dict(rule_dict)
-    ProcessingPipeline([ProcessingItem(FieldMappingTransformation(mapping))]).apply(rule)
+    ProcessingPipeline([ProcessingItem(transformation)]).apply(rule)
     result = rule.to_dict()
     roundtrip = TextQueryTestBackend().convert(SigmaCollection([SigmaRule.from_dict(result)]))
     return result["detection"]["selection"], expected, roundtrip
+
+
+def _field_mapping_to_dict_roundtrip(selection, mapping):
+    return _to_dict_roundtrip(selection, FieldMappingTransformation(mapping))
+
+
+@pytest.mark.parametrize(
+    "selection,mapping,expected_selection",
+    [
+        ({"a|fieldref": "b"}, {"other": "mapped"}, {"a|fieldref": "b"}),
+        ({"a|fieldref": "b"}, {"a": "x"}, {"x|fieldref": "b"}),
+        ({"a|fieldref": "b"}, {"b": "y"}, {"a|fieldref": "y"}),
+        ({"a|fieldref": "b"}, {"b": ["y", "z"]}, {"a|fieldref": ["y", "z"]}),
+        ({"a|fieldref": ["b", "c"]}, {"a": "x", "b": "y"}, {"x|fieldref": ["y", "c"]}),
+        ({"a|fieldref|endswith": "b"}, {"b": "y"}, {"a|fieldref|endswith": "y"}),
+        ({"a|fieldref|neq": "b"}, {"b": "y"}, {"a|fieldref|neq": "y"}),
+        ({"a|fieldref": ["b", "c"]}, {"b": []}, {"a|fieldref": "c"}),
+        ({"a|fieldref": "b"}, {"b": []}, {"a|fieldref": []}),
+        ({"a|cased|fieldref|all": ["b", "c"]}, {"b": "y"}, {"a|cased|fieldref|all": ["y", "c"]}),
+        # Values that can't be restored from the reference are kept if the reference isn't mapped
+        ({"a|base64|fieldref": "b"}, {"a": "x"}, {"x|base64|fieldref": "b"}),
+        ({"a|fieldref": r"b\*c"}, {"other": "mapped"}, {"a|fieldref": r"b\*c"}),
+        # Two backslashes must be escaped to be read as two again
+        ({"a|fieldref": "b"}, {"b": r"y\\z"}, {"a|fieldref": r"y\\\z"}),
+    ],
+)
+def test_field_mapping_fieldref_to_dict(selection, mapping, expected_selection):
+    result, expected, roundtrip = _field_mapping_to_dict_roundtrip(selection, mapping)
+    assert result == expected_selection
+    assert roundtrip == expected
+
+
+@pytest.mark.parametrize(
+    "selection,mapping",
+    [
+        ({"a|base64|fieldref": "b"}, {"Yg==": "y"}),  # y would be encoded again
+        ({"a|utf16|fieldref": "b"}, {"\ufeffb\x00": "ü"}),  # can't be encoded again
+        ({"a|fieldref": "b"}, {"b": "y*"}),  # would be read as y\*
+    ],
+)
+def test_field_mapping_fieldref_not_restorable_to_dict_raises(selection, mapping):
+    with pytest.raises(SigmaValueError, match="not in sync"):
+        _field_mapping_to_dict_roundtrip(selection, mapping)
+
+
+@pytest.mark.parametrize(
+    "modifiers,values,attributes",
+    [
+        ([], [SigmaFieldReference("b")], {}),
+        ([SigmaFieldReferenceModifier], [SigmaFieldReference("b"), SigmaString("c")], {}),
+        ([SigmaFieldReferenceModifier], [SigmaFieldReference("b")], {"negated": True}),
+        (
+            [SigmaFieldReferenceModifier],
+            [SigmaFieldReference("b"), SigmaFieldReference("c")],
+            {"value_linking": ConditionAND},
+        ),
+    ],
+    ids=["no modifier", "mixed values", "negated", "linking"],
+)
+def test_field_mapping_fieldref_out_of_sync_to_plain_raises(modifiers, values, attributes):
+    """to_plain() must raise if the modifiers don't describe the detection item."""
+    detection_item = SigmaDetectionItem("a", modifiers, values, auto_modifiers=False, **attributes)
+    FieldMappingTransformation({"b": "y"}).apply_detection(SigmaDetection([detection_item]))
+    assert detection_item.value[0] == SigmaFieldReference("y")
+    with pytest.raises(SigmaValueError, match="not in sync"):
+        detection_item.to_plain()
+
+
+def test_field_mapping_fieldref_to_dict_multiple_transformations():
+    rule = SigmaRule.from_dict(
+        {
+            "title": "Test",
+            "logsource": {"category": "test"},
+            "detection": {"selection": {"a|fieldref": "b"}, "condition": "selection"},
+        }
+    )
+    ProcessingPipeline(
+        [
+            ProcessingItem(FieldMappingTransformation({"b": "y"})),
+            ProcessingItem(AddFieldnamePrefixTransformation("event.")),
+            ProcessingItem(ConvertTypeTransformation("str")),
+        ]
+    ).apply(rule)
+    assert rule.to_dict()["detection"]["selection"] == {"event.a|fieldref": "event.y"}
 
 
 def test_field_mapping_one_to_many_to_dict_keeps_or():
@@ -2972,6 +3060,25 @@ def test_convert_type_transformation_expansion_str_to_num_no_number():
     detection_item = SigmaDetectionItem("field", [], [SigmaExpansion(values=[SigmaString("abc")])])
     with pytest.raises(SigmaValueError, match="can't be converted to number"):
         transformation.apply_detection_item(detection_item)
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [
+        {"field|windash|contains": " -enc"},
+        {"field|windash": ["-a", "-b"]},
+        {"field|base64offset|contains": "foobar"},
+    ],
+)
+def test_convert_type_transformation_expansion_unchanged_to_dict(selection):
+    result, expected, roundtrip = _to_dict_roundtrip(selection, ConvertTypeTransformation("str"))
+    assert result == selection
+    assert roundtrip == expected
+
+
+def test_convert_type_transformation_expansion_changed_to_dict_raises():
+    with pytest.raises(SigmaValueError, match="can't be converted into a plain representation"):
+        _to_dict_roundtrip({"field|windash": "5"}, ConvertTypeTransformation("num"))
 
 
 def test_convert_type_transformation_null_to_str():

@@ -386,7 +386,7 @@ class FieldMappingTransformationBase(DetectionItemTransformation):
                     original_value,
                     policy=detection_item.policy,
                 )
-            except SigmaError:
+            except (SigmaError, TypeError, UnicodeError):  # not a valid value for the modifiers
                 restored = None
             if (
                 restored is not None

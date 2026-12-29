@@ -489,7 +489,23 @@ class SigmaDetection(ParentChainMixin):
                             if k not in merged_dict:  # key doesn't exists in merged dict: just add
                                 merged_dict[k] = v
                             else:  # key collision, now things get complicated...
-                                if "|all" in k:  # key contains 'all' modifier
+                                modifiers = k.split("|")[1:]
+                                existing = merged_dict[k]
+                                # An empty list means null and would get lost in a merged list.
+                                if [] in (existing, v) or {"neq", "all"}.issubset(modifiers):
+                                    raise sigma_exceptions.SigmaValueError(
+                                        f"Can't merge value lists '{k}' into one item due to different logical linking.",
+                                        source=self.source,
+                                    )
+                                if "neq" in modifiers:  # "not a and not b" is "not (a or b)"
+                                    merged_dict[k] = [
+                                        value
+                                        for values in (existing, v)
+                                        for value in (
+                                            values if isinstance(values, list) else [values]
+                                        )
+                                    ]
+                                elif "|all" in k:  # key contains 'all' modifier
                                     mk = merged_dict[k]
                                     if not isinstance(
                                         mk, list
@@ -528,6 +544,11 @@ class SigmaDetection(ParentChainMixin):
                                         ak in merged_dict
                                     ):  # 'all' key already exist, append to this key if possible
                                         mak = merged_dict[ak]
+                                        if mak == []:  # null, see above
+                                            raise sigma_exceptions.SigmaValueError(
+                                                f"Can't merge value lists '{ak}' into one item due to different logical linking.",
+                                                source=self.source,
+                                            )
                                         if not isinstance(
                                             mak, list
                                         ):  # ensure that existing 'all' key is a list

@@ -633,6 +633,7 @@ def test_field_mapping_fieldref_to_dict(selection, mapping, expected_selection):
     [
         ({"a|base64|fieldref": "b"}, {"Yg==": "y"}),  # y would be encoded again
         ({"a|utf16|fieldref": "b"}, {"\ufeffb\x00": "ü"}),  # can't be encoded again
+        ({"a|base64|fieldref": "b"}, {"Yg==": "\ud800"}),  # raises UnicodeError
         ({"a|fieldref": "b"}, {"b": "y*"}),  # would be read as y\*
     ],
 )
@@ -660,6 +661,68 @@ def test_field_mapping_fieldref_out_of_sync_to_plain_raises(modifiers, values, a
     detection_item = SigmaDetectionItem("a", modifiers, values, auto_modifiers=False, **attributes)
     FieldMappingTransformation({"b": "y"}).apply_detection(SigmaDetection([detection_item]))
     assert detection_item.value[0] == SigmaFieldReference("y")
+    with pytest.raises(SigmaValueError, match="not in sync"):
+        detection_item.to_plain()
+
+
+@pytest.mark.parametrize(
+    "selection,expected_selection,expected_query",
+    [
+        ({"a|neq": "c", "b|neq": "d"}, {"x|neq": ["c", "d"]}, 'not (x in ("c", "d"))'),
+        (
+            {"a|neq": ["c", "d"], "b|neq": "e"},
+            {"x|neq": ["c", "d", "e"]},
+            'not (x in ("c", "d", "e"))',
+        ),
+        (
+            {"a|neq": "c", "b|neq": ["d", "e"]},
+            {"x|neq": ["c", "d", "e"]},
+            'not (x in ("c", "d", "e"))',
+        ),
+        (
+            {"a|neq": "c", "b|neq": "d", "x|neq": "e"},
+            {"x|neq": ["c", "d", "e"]},
+            'not (x in ("c", "d", "e"))',
+        ),
+        ({"a|neq": None, "b|neq": "c"}, {"x|neq": [None, "c"]}, 'not (x is null or x="c")'),
+        (
+            {"a|fieldref|neq": "c", "b|fieldref|neq": "d"},
+            {"x|fieldref|neq": ["c", "d"]},
+            "not (x=fieldref(c) or x=fieldref(d))",
+        ),
+    ],
+)
+def test_field_mapping_negated_items_to_same_field_to_dict(
+    selection, expected_selection, expected_query
+):
+    """Both values must be excluded: "not c and not d" is "not (c or d)" and not "not (c and d)"."""
+    result, _, roundtrip = _field_mapping_to_dict_roundtrip(selection, {"a": "x", "b": "x"})
+    assert result == expected_selection
+    assert roundtrip == [expected_query]
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [
+        {"a|neq|all": ["c", "d"], "b|neq|all": ["e", "f"]},
+        {"a|neq": [], "b|neq": "c"},
+        {"a|neq": "c", "b|neq": []},
+        {"a|all": [], "b|all": ["c", "d"]},
+        {"a|fieldref|all": ["c", "d"], "b|fieldref|all": []},
+        {"x|fieldref|all": [], "a|fieldref": "c", "b|fieldref": "d"},
+    ],
+)
+def test_field_mapping_items_to_same_field_to_dict_raises(selection):
+    """Different links and empty lists, which mean null, can't be merged into one item."""
+    with pytest.raises(SigmaValueError, match="Can't merge value lists"):
+        _field_mapping_to_dict_roundtrip(selection, {"a": "x", "b": "x"})
+
+
+def test_field_mapping_fieldref_to_non_string():
+    """A mapping to a number, e.g. an unquoted name in YAML, must not break the pipeline."""
+    detection_item = SigmaDetectionItem.from_mapping("a|fieldref", "b")
+    FieldMappingTransformation({"b": [5]}).apply_detection(SigmaDetection([detection_item]))
+    assert detection_item.value == [SigmaFieldReference(5)]
     with pytest.raises(SigmaValueError, match="not in sync"):
         detection_item.to_plain()
 

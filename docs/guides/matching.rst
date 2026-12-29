@@ -203,6 +203,11 @@ can only be matched after the placeholders were replaced by a processing pipelin
 ``wildcard_placeholders`` transformation (match any value). Compiling a rule with unhandled
 placeholders raises a :class:`~sigma.exceptions.SigmaPlaceholderError`.
 
+Both transformations preserve the ``cased`` modifier. If ``value_placeholders`` expands
+``%label%`` to ``Blue``, the selection ``Label|cased|expand: '%label%'`` matches ``Blue``
+but rejects ``blue``. With ``wildcard_placeholders``, the literal text around the wildcard
+remains case-sensitive.
+
 Regular Expressions and Security Policy
 ---------------------------------------
 

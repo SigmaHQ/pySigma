@@ -1702,6 +1702,75 @@ def test_valuelist_placeholders(sigma_rule_placeholders_simple: SigmaRule):
     )
 
 
+@pytest.mark.parametrize(
+    ("field", "transformation_cls", "value", "expected_query", "lowercase_matches"),
+    [
+        (
+            "Label|cased|expand",
+            ValueListPlaceholderTransformation,
+            "%label%",
+            'Label casematch "Blue"',
+            False,
+        ),
+        (
+            "Label|expand|cased",
+            ValueListPlaceholderTransformation,
+            "%label%",
+            'Label casematch "Blue"',
+            False,
+        ),
+        ("Label|expand", ValueListPlaceholderTransformation, "%label%", 'Label="Blue"', True),
+        (
+            "Label|cased|expand",
+            WildcardPlaceholderTransformation,
+            "Bl%label%",
+            'Label startswith_cased "Bl"',
+            False,
+        ),
+    ],
+)
+def test_placeholders_preserve_cased_conversion_and_matching(
+    field, transformation_cls, value, expected_query, lowercase_matches
+):
+    from datetime import datetime, timezone
+    from sigma.matching import Event, EventLogSource, SigmaMatcher
+
+    rule_yaml = """
+title: Test
+logsource:
+    category: test
+detection:
+    sel:
+        {field}: '{value}'
+    condition: sel
+""".format(field=field, value=value)
+
+    def make_pipeline():
+        variables = (
+            {"label": ["Blue"]} if transformation_cls is ValueListPlaceholderTransformation else {}
+        )
+        return ProcessingPipeline(items=[ProcessingItem(transformation_cls())], vars=variables)
+
+    assert TextQueryTestBackend(make_pipeline()).convert(SigmaCollection.from_yaml(rule_yaml)) == [
+        expected_query
+    ]
+
+    logsource = EventLogSource(category="test")
+    timestamp = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    with SigmaMatcher(SigmaCollection.from_yaml(rule_yaml), pipeline=make_pipeline()) as matcher:
+        assert matcher.match(
+            Event(data={"Label": "Blue"}, timestamp=timestamp, logsource=logsource)
+        )
+        assert (
+            bool(
+                matcher.match(
+                    Event(data={"Label": "blue"}, timestamp=timestamp, logsource=logsource)
+                )
+            )
+            is lowercase_matches
+        )
+
+
 def test_valuelist_placeholders_re(sigma_rule_placeholders_simple_re: SigmaRule):
     transformation = ValueListPlaceholderTransformation()
     pipeline = ProcessingPipeline(vars={"var1": ["val1", 123], "var2": "val3*"})

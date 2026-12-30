@@ -618,6 +618,8 @@ def _field_mapping_to_dict_roundtrip(selection, mapping):
         # Values that can't be restored from the reference are kept if the reference isn't mapped
         ({"a|base64|fieldref": "b"}, {"a": "x"}, {"x|base64|fieldref": "b"}),
         ({"a|fieldref": r"b\*c"}, {"other": "mapped"}, {"a|fieldref": r"b\*c"}),
+        # An escaped wildcard stays escaped if another reference of the list is mapped
+        ({"a|fieldref": [r"b\*c", "d"]}, {"d": "e"}, {"a|fieldref": [r"b\*c", "e"]}),
         # Two backslashes must be escaped to be read as two again
         ({"a|fieldref": "b"}, {"b": r"y\\z"}, {"a|fieldref": r"y\\\z"}),
     ],
@@ -635,6 +637,9 @@ def test_field_mapping_fieldref_to_dict(selection, mapping, expected_selection):
         ({"a|utf16|fieldref": "b"}, {"\ufeffb\x00": "ü"}),  # can't be encoded again
         ({"a|base64|fieldref": "b"}, {"Yg==": "\ud800"}),  # raises UnicodeError
         ({"a|fieldref": "b"}, {"b": "y*"}),  # would be read as y\*
+        ({"a|fieldref": "b"}, {"a": "x|neq"}),  # would be read as x and the modifier neq
+        ({"a|fieldref": "b"}, {"a": "x|neq", "b": "y"}),
+        ({"a|fieldref": "b"}, {"a": ""}),  # can't be converted without a field name
     ],
 )
 def test_field_mapping_fieldref_not_restorable_to_dict_raises(selection, mapping):
@@ -3137,6 +3142,27 @@ def test_convert_type_transformation_expansion_unchanged_to_dict(selection):
     result, expected, roundtrip = _to_dict_roundtrip(selection, ConvertTypeTransformation("str"))
     assert result == selection
     assert roundtrip == expected
+
+
+@pytest.mark.parametrize("target_type", ["str", "num"])
+def test_convert_type_transformation_nested_expansion_unchanged(target_type):
+    """Values encoded after windash must neither be converted nor break the pipeline."""
+    selection = {"field|windash|base64offset|contains": "-1"}
+    result, expected, roundtrip = _to_dict_roundtrip(
+        selection, ConvertTypeTransformation(target_type)
+    )
+    assert result == selection
+    assert roundtrip == expected
+
+
+@pytest.mark.parametrize("target_type,processed", [("str", False), ("num", True)])
+def test_convert_type_transformation_expansion_processing_item_applied(target_type, processed):
+    """Only expansions with converted values are marked as processed."""
+    detection_item = SigmaDetectionItem.from_mapping("field|windash", "5")
+    transformation = ConvertTypeTransformation(target_type)
+    ProcessingItem(transformation, identifier="convert")
+    transformation.apply_detection(SigmaDetection([detection_item]))
+    assert detection_item.was_processed_by("convert") == processed
 
 
 def test_convert_type_transformation_expansion_changed_to_dict_raises():

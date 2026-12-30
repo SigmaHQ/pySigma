@@ -374,12 +374,14 @@ class FieldMappingTransformationBase(DetectionItemTransformation):
         other cases conversion is disabled to prevent to_plain() from producing wrong output.
         """
         if SigmaFieldReferenceModifier in detection_item.modifiers:
-            original_value: list[SigmaType] = [
-                SigmaString.from_str(value.field)
-                for value in detection_item.value
-                if isinstance(value, SigmaFieldReference)
-            ]
+            original_value: list[SigmaType] = []
             try:
+                for value in detection_item.value:
+                    if isinstance(value, SigmaFieldReference):
+                        name = SigmaString(value.field)
+                        if name.to_plain() != value.field:  # parsing changed it, take it literally
+                            name = SigmaString.from_str(value.field)
+                        original_value.append(name)
                 restored = SigmaDetectionItem(
                     detection_item.field,
                     detection_item.modifiers,
@@ -414,10 +416,17 @@ class FieldMappingTransformationBase(DetectionItemTransformation):
                 ):
                     before = self._size_before(detection_item)
                     if (r := self.apply_detection_item(detection_item)) is not None:
-                        if isinstance(r, SigmaDetectionItem) and r.value is not value_before:
-                            # The value list was replaced, so original_value is no longer in sync
-                            # with the current values.
-                            self._sync_original_value(r)
+                        if isinstance(r, SigmaDetectionItem):
+                            # Without a field name the item can't be converted, and the part after a
+                            # pipe would be parsed as modifier.
+                            if SigmaFieldReferenceModifier in r.modifiers and (
+                                not r.field or "|" in r.field
+                            ):
+                                r.disable_conversion_to_plain()
+                            elif r.value is not value_before:
+                                # The value list was replaced, so original_value is no longer in
+                                # sync with the current values.
+                                self._sync_original_value(r)
                         detection.detection_items[i] = r
                         self.processing_item_applied(r)
                     self._track_growth(before, detection.detection_items[i])

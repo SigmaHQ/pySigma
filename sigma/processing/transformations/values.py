@@ -516,6 +516,8 @@ class ConvertTypeTransformation(ValueTransformation):
         self, field: str | None, val: SigmaType
     ) -> (SigmaType | list[SigmaType]) | None:
         if isinstance(val, SigmaExpansion):
+            if any(isinstance(entry, SigmaExpansion) for entry in val.values):
+                return None  # encoded values, e.g. from windash|base64offset, are not converted
             return self.apply_value_to_expansion(field, val)
 
         if self.target_type == "str":

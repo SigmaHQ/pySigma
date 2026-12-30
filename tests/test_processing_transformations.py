@@ -60,7 +60,9 @@ from sigma.types import (
     SigmaRegularExpression,
     SigmaRegularExpressionFlag,
     SigmaString,
+    SigmaTimestampPart,
     SpecialChars,
+    TimestampPart,
 )
 from tests.test_processing_pipeline import (
     RuleConditionFalse,
@@ -3072,6 +3074,39 @@ def test_convert_type_transformation_expansion_regex_to_num():
     assert detection_item.value[0].values[1] is regex
     # Check that SigmaNumber remained unchanged
     assert detection_item.value[0].values[2] == SigmaNumber(789)
+
+
+@pytest.mark.parametrize(
+    "transformation, event_id",
+    [
+        (ConvertTypeTransformation("str"), "5"),
+        (ReplaceStringTransformation("5", "6"), "6"),
+    ],
+    ids=["convert_type", "replace_string"],
+)
+def test_timestamp_part_is_not_converted_to_string(transformation, event_id, monkeypatch):
+    """The hour of a timestamp must not become a comparison with the whole field value."""
+    monkeypatch.setattr(
+        TextQueryTestBackend,
+        "field_timestamp_part_expression",
+        'strftime({field}, "{timestamp_part}")',
+    )
+    monkeypatch.setattr(TextQueryTestBackend, "timestamp_part_mapping", {TimestampPart.HOUR: "%H"})
+    rule = SigmaRule.from_dict(
+        {
+            "title": "Test",
+            "logsource": {"category": "test"},
+            "detection": {"sel": {"timestamp|hour": 5, "EventID": 5}, "condition": "sel"},
+        }
+    )
+    pipeline = ProcessingPipeline([ProcessingItem(transformation)])
+
+    query = TextQueryTestBackend(pipeline).convert(SigmaCollection([rule]))
+
+    assert isinstance(
+        rule.detection.detections["sel"].detection_items[0].value[0], SigmaTimestampPart
+    )
+    assert query == [f'strftime(timestamp, "%H")=5 and EventID="{event_id}"']
 
 
 def test_set_state(dummy_pipeline, sigma_rule: SigmaRule):

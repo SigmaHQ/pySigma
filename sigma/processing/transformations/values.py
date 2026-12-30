@@ -42,6 +42,7 @@ from sigma.types import (
     SigmaRegularExpressionFlag,
     SigmaString,
     SigmaStringPartType,
+    SigmaTimestampPart,
     SigmaType,
     SpecialChars,
 )
@@ -262,7 +263,8 @@ class ReplaceStringTransformation(StringValueTransformation):
     def apply_value(
         self, field: str | None, val: SigmaType
     ) -> (SigmaType | list[SigmaType]) | None:
-        if isinstance(val, SigmaNumber):
+        # SigmaTimestampPart is a SigmaNumber, but a string would lose which part is compared.
+        if isinstance(val, SigmaNumber) and not isinstance(val, SigmaTimestampPart):
             return self.apply_string_value(field, SigmaString(str(val)))
         return super().apply_value(field, val)
 
@@ -508,6 +510,7 @@ class SetValueTransformation(ValueTransformation):
 class ConvertTypeTransformation(ValueTransformation):
     """
     Convert type of value. The conversion into strings and numbers is currently supported.
+    Timestamp parts (e.g. from the ``hour`` modifier) are left unchanged.
     """
 
     target_type: Literal["str", "num"]
@@ -516,8 +519,9 @@ class ConvertTypeTransformation(ValueTransformation):
         self, field: str | None, val: SigmaType
     ) -> (SigmaString | SigmaNumber | SigmaExpansion) | None:
         if self.target_type == "str":
-            # Only convert SigmaNumber to SigmaString
-            if isinstance(val, SigmaNumber):
+            # Only convert SigmaNumber to SigmaString. SigmaTimestampPart is a SigmaNumber, but a
+            # string would lose which part of the field value is compared.
+            if isinstance(val, SigmaNumber) and not isinstance(val, SigmaTimestampPart):
                 return SigmaString(str(val))
 
             if isinstance(val, SigmaExpansion):

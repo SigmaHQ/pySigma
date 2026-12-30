@@ -753,14 +753,15 @@ class SigmaNumber(SigmaType):
 
     def __post_init__(self, init_number: Any) -> None:
         try:  # Only use float number if it can't be represented as int.
-            f = float(init_number)
-            if not isfinite(f):
+            if isinstance(init_number, str):
+                try:  # Parse as int first, because float rounds large integers.
+                    init_number = int(init_number)
+                except ValueError:
+                    init_number = float(init_number)
+            if not isfinite(init_number):
                 raise ValueError("Invalid number")
             i = int(init_number)
-            if i == f:
-                self.number = i
-            else:
-                self.number = f
+            self.number = i if i == init_number else float(init_number)
         except (ValueError, OverflowError) as e:
             raise SigmaValueError("Invalid number") from e
 

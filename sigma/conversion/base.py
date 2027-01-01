@@ -41,6 +41,7 @@ from sigma.exceptions import (
     SigmaFeatureNotSupportedByBackendError,
     SigmaValueError,
 )
+from sigma.policy.regex_check import regex_check_scope
 from sigma.processing.pipeline import ProcessingPipeline
 from sigma.rule import SigmaRule
 from sigma.rule.detection import EmptySigmaDetections, SigmaDetection, SigmaDetectionItem
@@ -263,7 +264,9 @@ class Backend(ABC):
                 self.init_processing_pipeline(output_format)
 
             error_state = "applying processing pipeline on"
-            self.last_processing_pipeline.apply(rule)  # 1. Apply transformations
+            # 1. Apply transformations. They can create regular expressions, e.g. from placeholders.
+            with regex_check_scope(self.last_processing_pipeline.resolve_policy()):
+                self.last_processing_pipeline.apply(rule)
 
             # 2. Convert conditions
             error_state = "converting"

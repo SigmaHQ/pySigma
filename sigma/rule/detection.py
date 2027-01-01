@@ -27,6 +27,7 @@ from sigma.modifiers import (
     modifier_mapping,
     reverse_modifier_mapping,
 )
+from sigma.policy.regex_check import regex_check_scope
 from sigma.processing.tracking import ProcessingItemTrackingMixin
 from sigma.rule.base import check_alias_expansion
 from sigma.types import SigmaExpansion, SigmaNull, SigmaString, SigmaType, sigma_type
@@ -627,12 +628,14 @@ class SigmaDetections:
             )
 
         check_alias_expansion(detections, sigma_exceptions.SigmaDetectionError, source)
-        return cls(
-            detections={
+        with regex_check_scope(policy):
+            parsed_detections = {
                 name: SigmaDetection.from_definition(definition, source, policy)
                 for name, definition in detections.items()
                 if name not in ("condition",)
-            },
+            }
+        return cls(
+            detections=parsed_detections,
             condition=condition,
             source=source,
             policy=policy,

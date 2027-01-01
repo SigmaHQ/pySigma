@@ -215,6 +215,13 @@ policy attached to the ``pipeline``, then the global default policy. By default 
 ``SafePolicy``, which uses the linear-time RE2 engine. This protects matching workers against
 catastrophic backtracking caused by untrusted rules.
 
+The RE2 engine also limits the length of a pattern and the memory used to compile it (see the
+``regex_engine`` setting in :doc:`sigma_policy`). These limits apply to the patterns built from
+wildcard strings as well as to ``|re`` values, so a very long wildcard string is rejected as an
+invalid regular expression. A pattern with many counted repetitions that stays within the memory
+budget can match more slowly, because RE2 falls back to a slower matching method when the memory
+for its faster one runs out.
+
 RE2 does not support backreferences or lookaround assertions. Rules using these constructs
 raise an error when the matcher is constructed under ``SafePolicy``. Only for trusted rule sets,
 the Python ``re`` engine can be selected explicitly:

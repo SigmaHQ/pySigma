@@ -27,6 +27,7 @@ from sigma.modifiers import (
     modifier_mapping,
     reverse_modifier_mapping,
 )
+from sigma.policy.regex_check import regex_check_scope
 from sigma.processing.tracking import ProcessingItemTrackingMixin
 from sigma.rule.base import check_alias_expansion
 from sigma.types import SigmaExpansion, SigmaNull, SigmaString, SigmaType, sigma_type
@@ -248,7 +249,7 @@ class SigmaDetectionItem(ProcessingItemTrackingMixin, ParentChainMixin):
                 return value.to_plain(escape_backslash=True)
             return value.to_plain()
 
-        if len(self.original_value) > 1:
+        if len(self.original_value) != 1:  # multiple values or an empty list
             value: str | int | float | bool | None | list[str | int | float | bool | None] = [
                 value_to_plain(value) for value in self.original_value
             ]
@@ -621,14 +622,20 @@ class SigmaDetections:
             raise sigma_exceptions.SigmaConditionError(
                 "Sigma rule must contain at least one condition", source=source
             )
+        if not all(isinstance(cond, str) for cond in condition):
+            raise sigma_exceptions.SigmaConditionError(
+                "Sigma rule condition must be a string or a list of strings", source=source
+            )
 
         check_alias_expansion(detections, sigma_exceptions.SigmaDetectionError, source)
-        return cls(
-            detections={
+        with regex_check_scope(policy):
+            parsed_detections = {
                 name: SigmaDetection.from_definition(definition, source, policy)
                 for name, definition in detections.items()
                 if name not in ("condition",)
-            },
+            }
+        return cls(
+            detections=parsed_detections,
             condition=condition,
             source=source,
             policy=policy,
@@ -663,5 +670,4 @@ class EmptySigmaDetections(SigmaDetections):
     condition: list[str] = field(default_factory=list)
 
     def __post_init__(self: Self) -> None:
-        # Skip all checks and initializations
-        pass
+        self.parsed_condition = []

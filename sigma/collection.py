@@ -18,6 +18,7 @@ from sigma.exceptions import (
     SigmaRuleNotFoundError,
 )
 from sigma.filters import SigmaFilter
+from sigma.policy.regex_check import regex_check_scope
 from sigma.rule import SigmaRule, SigmaRuleBase
 from sigma.rule.base import check_alias_expansion
 from sigma.rule.detection import EmptySigmaDetections
@@ -176,6 +177,22 @@ class SigmaCollection:
 
         If collect_filters is set, filters are only collected in the collection but not yet applied to the rules.
         """
+        with regex_check_scope(policy):
+            return cls._from_dicts(
+                rules, collect_errors, source, collect_filters, resolve_references, policy
+            )
+
+    @classmethod
+    def _from_dicts(
+        cls: type[Self],
+        rules: list[NestedDict],
+        collect_errors: bool,
+        source: SigmaRuleLocation | None,
+        collect_filters: bool,
+        resolve_references: bool,
+        policy: "SigmaPolicy | None",
+    ) -> Self:
+        """Implementation of from_dicts within a regex_check_scope."""
         errors: list[SigmaError] = []
         parsed_rules: list[SigmaRule | SigmaCorrelationRule | SigmaFilter] = list()
         prev_rule = dict()

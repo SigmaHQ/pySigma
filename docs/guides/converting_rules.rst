@@ -40,7 +40,7 @@ The simplest conversion workflow involves three steps:
    backend = TextQueryTestBackend()
 
    # Step 3: Convert
-   collection = SigmaCollection(rules=[rule])
+   collection = SigmaCollection([rule])
    result = backend.convert(collection)
 
 The result is a list of queries in the backend's output format.
@@ -169,6 +169,13 @@ a SIEM):
 
 Error Handling
 --------------
+
+If you load rules with ``SigmaCollection.from_yaml(..., collect_errors=True)`` and a detection
+fails to parse, the rule stays in the collection with its error recorded in ``collection.errors``.
+It produces no query, so the backend can still convert the other rules.
+If a correlation references that rule, the backend raises a ``SigmaConversionError`` instead of
+building a query from an incomplete set of rules. With ``collect_errors=True`` on the backend,
+the error appears in ``backend.errors`` and conversion continues with unrelated rules.
 
 By default, conversion raises exceptions on errors. You can collect errors instead:
 

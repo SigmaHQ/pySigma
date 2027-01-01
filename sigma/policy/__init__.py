@@ -36,8 +36,9 @@ class SigmaPolicy:
     *max_correlation_query_length* the total length of the queries referenced by a correlation
     rule and *max_modifier_growth* the characters that the modifiers of a detection item add to
     its values. *max_query_size* limits the length of a query produced by a query postprocessing
-    item and *max_output_size* the length of the output produced by a finalizer. ``None``
-    disables a limit.
+    item and *max_output_size* the length of the output produced by a finalizer.
+    *max_regex_program_size* limits the total size of the large regular expressions in a
+    collection of rules. ``None`` disables a limit.
     """
 
     regex_engine: RegexEngine = field(default_factory=RE2RegexEngine)
@@ -53,6 +54,7 @@ class SigmaPolicy:
     max_query_size: int | None = 10_000_000
     max_output_size: int | None = 100_000_000
     # New fields go to the end, so that positional arguments keep their meaning.
+    max_regex_program_size: int | None = 250_000
     max_condition_depth: int | None = 50
 
     #: Names of the numeric limit fields. If two policies are combined, the stricter (smaller)
@@ -67,6 +69,7 @@ class SigmaPolicy:
         "max_modifier_growth",
         "max_query_size",
         "max_output_size",
+        "max_regex_program_size",
     )
 
     def with_stricter_limits(self, other: SigmaPolicy) -> SigmaPolicy:

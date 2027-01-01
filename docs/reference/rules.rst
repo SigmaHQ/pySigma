@@ -25,6 +25,15 @@ SigmaRule
 SigmaRuleBase
 -------------
 
+``to_dict()`` preserves the ``license``, non-default ``taxonomy``, and ``related`` entries of
+rules, correlation rules, and filters. Related rules are listed in their original order with
+each ``id`` and ``type`` as a string. The default taxonomy (``sigma``) is omitted.
+
+Rule metadata is sanitized when a rule is created and when it is exported to prevent structural
+injection. In ``description`` and ``falsepositives``, line breaks and tabs are replaced with a
+space to preserve word boundaries. Other control characters are removed. The remaining metadata
+fields continue to have all control characters removed.
+
 .. autoclass:: sigma.rule.base.SigmaRuleBase
    :members:
    :undoc-members:

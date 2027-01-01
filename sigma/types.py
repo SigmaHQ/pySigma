@@ -705,15 +705,24 @@ class SigmaString(SigmaType):
         return "".join(result)
 
     def to_regex(self, custom_escaped: str = "") -> "SigmaRegularExpression":
-        """Convert SigmaString into a regular expression."""
-        return SigmaRegularExpression(
+        """
+        Convert SigmaString into a regular expression.
+
+        The result isn't compiled to check it: everything except the wildcards is escaped, so it is
+        always valid, and the pattern length limit of the regex engine must not reject long strings
+        that are only converted into a query.
+        """
+        regexp = SigmaRegularExpression("")
+        regexp.regexp = SigmaString(
             self.convert(
                 escape_char="\\",
                 wildcard_multi=".*",
                 wildcard_single=".",
                 add_escaped=".*+?^$[](){}\\|" + custom_escaped,
-            )
+            ),
+            escape=False,
         )
+        return regexp
 
     def upper(self) -> "SigmaString":
         return self.map_str_parts(str.upper)
@@ -838,6 +847,10 @@ class SigmaRegularExpression(SigmaType):
         SigmaRegularExpressionFlag.MULTILINE: "m",
         SigmaRegularExpressionFlag.DOTALL: "s",
     }
+    wildcard_to_regex: ClassVar[dict[SpecialChars, SigmaString]] = {
+        SpecialChars.WILDCARD_MULTI: SigmaString(".*", escape=False),
+        SpecialChars.WILDCARD_SINGLE: SigmaString(".", escape=False),
+    }
 
     def __post_init__(
         self,
@@ -855,13 +868,14 @@ class SigmaRegularExpression(SigmaType):
     def compile(self) -> None:
         """Verify if regular expression is valid by compiling it"""
         from sigma.policy import default_policy
+        from sigma.policy.regex_check import check_regex
 
         engine = (self.policy or default_policy).regex_engine
         try:
             flags = 0
             for flag in self.flags:
                 flags |= self.sigma_to_python_flags[flag]
-            engine.compile(str(self.regexp), flags)
+            check_regex(engine, str(self.regexp), flags)
         except engine.error as e:
             raise SigmaRegularExpressionError(
                 f"Regular expression '{str(self.regexp)}' is invalid: {str(e)}"
@@ -929,11 +943,21 @@ class SigmaRegularExpression(SigmaType):
         ],
     ) -> list["SigmaRegularExpression"]:
         """
-        Replace all occurrences of string part matching regular expression with placeholder.
+        Replace the placeholders of the regular expression like SigmaString.replace_placeholders().
+        Wildcards returned by the callback are inserted as their regular expression equivalents and
+        placeholders that are not replaced are kept for later processing pipeline items.
         """
+
+        def regex_callback(p: Placeholder) -> Iterator[str | Placeholder | SigmaString]:
+            for replacement in callback(p):
+                if isinstance(replacement, SpecialChars):
+                    yield self.wildcard_to_regex[replacement]
+                else:
+                    yield replacement
+
         return [
-            SigmaRegularExpression(str(sigmastr), self.flags)
-            for sigmastr in self.regexp.replace_placeholders(callback)
+            SigmaRegularExpression(regexp, self.flags, self.policy)
+            for regexp in self.regexp.replace_placeholders(regex_callback)
         ]
 
 

@@ -34,6 +34,7 @@ from sigma.policy.regex_engine import RegexPattern
 from sigma.types import (
     Placeholder,
     SigmaBool,
+    SigmaCasedString,
     SigmaExpansion,
     SigmaNull,
     SigmaNumber,
@@ -232,7 +233,7 @@ class HashesFieldsDetectionItemTransformation(DetectionItemTransformation):
 @dataclass
 class ReplaceStringTransformation(StringValueTransformation):
     """
-    Replace string part matched by regular expresssion with replacement string that can reference
+    Replace string part matched by regular expression with replacement string that can reference
     capture groups. Normally, the replacement operates on the plain string representation of the
     SigmaString. This allows also to include special characters and placeholders in the replacement.
     By enabling the skip_special parameter, the replacement is only applied to the plain string
@@ -386,9 +387,9 @@ class MapStringTransformation(StringValueTransformation):
     ) -> (SigmaType | list[SigmaType]) | None:
         mapped = self.mapping.get(str(val), None)
         if isinstance(mapped, str):
-            return SigmaString(mapped)
+            return type(val)(mapped)
         elif isinstance(mapped, list):
-            return [SigmaString(item) for item in mapped]
+            return [type(val)(item) for item in mapped]
         else:
             return None
 
@@ -598,6 +599,10 @@ class ExtractFieldsTransformation(DetectionItemTransformation):
     AND-linked within a nested SigmaDetection, and the outer linking follows the detection
     item's value_linking (default OR).
 
+    The new detection items keep the ``neq`` and ``cased`` modifiers of the original item. With
+    ``neq`` both linkings are swapped, because a value is already excluded if one of its extracted
+    fields differs.
+
     The regex pattern must contain at least one named group. Groups without names are ignored.
 
     Type conversion for captured values:
@@ -663,11 +668,34 @@ class ExtractFieldsTransformation(DetectionItemTransformation):
             except ValueError:
                 return SigmaString(value)
 
+    @staticmethod
+    def _create_detection_item(
+        field: str | None, value: SigmaType, original: SigmaType, negated: bool
+    ) -> SigmaDetectionItem:
+        """
+        Create a detection item for a value that was taken from the original value. The item is
+        case-sensitive if the original value is and negated if the original item is.
+        """
+        modifiers: list[type[SigmaModifier[Any, Any]]] = []
+        if isinstance(original, SigmaCasedString) and isinstance(value, SigmaString):
+            modifiers.append(SigmaCaseSensitiveModifier)
+        if negated:
+            modifiers.append(SigmaNegateModifier)
+        return SigmaDetectionItem(field=field, modifiers=modifiers, value=[value])
+
     def apply_detection_item(self, detection_item: SigmaDetectionItem) -> SigmaDetection | None:
         if not isinstance(detection_item.value, list) or not all(
             isinstance(v, SigmaString) for v in detection_item.value
         ):
             return None
+
+        # Negating "all extracted fields match" means "at least one of them doesn't match", and
+        # negating "any of the values matches" means "none of them matches".
+        negated = detection_item.negated
+        field_linking: type[ConditionAND | ConditionOR] = ConditionOR if negated else ConditionAND
+        value_linking = detection_item.value_linking
+        if negated:
+            value_linking = ConditionOR if value_linking is ConditionAND else ConditionAND
 
         value_detections: list[SigmaDetectionItem | SigmaDetection] = []
         before = _detection_size(detection_item)
@@ -682,11 +710,7 @@ class ExtractFieldsTransformation(DetectionItemTransformation):
                 if self.preserve_unmatched:
                     # Preserve the original value as-is
                     value_detections.append(
-                        SigmaDetectionItem(
-                            field=detection_item.field,
-                            modifiers=[],
-                            value=[val],
-                        )
+                        self._create_detection_item(detection_item.field, val, val, negated)
                     )
                 # Otherwise, skip this value (dropped from results)
                 continue
@@ -700,15 +724,13 @@ class ExtractFieldsTransformation(DetectionItemTransformation):
                     f"{self.field_prefix}.{group_name}" if self.field_prefix else group_name
                 )
                 items.append(
-                    SigmaDetectionItem(
-                        field=field_name,
-                        modifiers=[],
-                        value=[self._convert_value(group_value)],
+                    self._create_detection_item(
+                        field_name, self._convert_value(group_value), val, negated
                     )
                 )
 
             if items:
-                value_detection = SigmaDetection(detection_items=items, item_linking=ConditionAND)
+                value_detection = SigmaDetection(detection_items=items, item_linking=field_linking)
                 value_detections.append(value_detection)
                 if self._budget is not None:
                     elements, length = _detection_size(value_detection)
@@ -724,5 +746,5 @@ class ExtractFieldsTransformation(DetectionItemTransformation):
 
         return SigmaDetection(
             detection_items=value_detections,
-            item_linking=detection_item.value_linking,
+            item_linking=value_linking,
         )

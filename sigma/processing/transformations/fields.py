@@ -1,4 +1,5 @@
 import dataclasses
+from copy import copy
 from sigma.conditions import ConditionOR
 from typing import (
     Optional,
@@ -132,12 +133,10 @@ class RemoveFieldTransformation(PreprocessingTransformation):
 
 @dataclass
 class SetFieldTransformation(PreprocessingTransformation):
-    """
-    Set fields to the Sigma rule. The fields are set to the fields list of the transformation.
-    """
+    """Replace each rule's output fields with an independent copy of the configured list."""
 
     fields: list[str]
 
     def apply(self, rule: SigmaRule | SigmaCorrelationRule) -> None:
         super().apply(rule)
-        rule.fields = self.fields
+        rule.fields = copy(self.fields)

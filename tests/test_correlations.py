@@ -1,3 +1,5 @@
+import sys
+
 import pytest
 from sigma.collection import SigmaCollection
 from sigma.correlations import (
@@ -853,6 +855,80 @@ def test_correlation_reference_flattening_without_correlations(nested_correlatio
         )
     ]
     assert flattened_rule_ids == ["rule_a", "rule_b", "rule_c", "rule_d"]
+
+
+def _layered_correlation_rules(layers: int, width: int) -> SigmaCollection:
+    """Each correlation rule refers to all rules of the next layer, the last layer to one rule."""
+    documents = [
+        {
+            "title": "Base",
+            "name": "base",
+            "logsource": {"category": "test"},
+            "detection": {"sel": {"field": "value"}, "condition": "sel"},
+        }
+    ]
+    for layer in range(layers):
+        last = layer == layers - 1
+        documents.extend(
+            {
+                "title": f"Layer {layer} rule {i}",
+                "name": f"c{layer}_{i}",
+                "correlation": {
+                    "type": "temporal",
+                    "rules": ["base"] if last else [f"c{layer + 1}_{j}" for j in range(width)],
+                    "group-by": ["user"],
+                    "timespan": "5m",
+                },
+            }
+            for i in range(width)
+        )
+    return SigmaCollection.from_dicts(documents)
+
+
+def test_correlation_reference_flattening_shared_rules():
+    """Shared rules are returned once and in the order of their first reference."""
+    rule = _layered_correlation_rules(3, 2)["c0_0"]
+    assert [r.name for r in rule.flatten_rules()] == ["c1_0", "c2_0", "base", "c2_1", "c1_1"]
+    assert [r.name for r in rule.flatten_rules(include_correlations=False)] == ["base"]
+
+
+def test_correlation_reference_flattening_visits_shared_rules_once(monkeypatch):
+    """The effort must not grow exponentially with the nesting depth (denial of service)."""
+    layers = 12
+    rule = _layered_correlation_rules(layers, 2)["c0_0"]
+    accesses = 0
+    get_attribute = SigmaRuleReference.__getattribute__
+
+    def count_rule_access(self, name):
+        nonlocal accesses
+        if name == "rule":
+            accesses += 1
+        return get_attribute(self, name)
+
+    monkeypatch.setattr(SigmaRuleReference, "__getattribute__", count_rule_access)
+    flattened = rule.flatten_rules()
+    monkeypatch.undo()
+    assert len(flattened) == 2 * (layers - 1) + 1
+    # Two references of each correlation rule, except for one in each rule of the last layer
+    assert accesses == 2 + 4 * (layers - 2) + 2
+
+
+def test_correlation_reference_flattening_long_chain():
+    """A chain of correlation rules can be longer than the recursion limit."""
+    rules = [
+        SigmaCorrelationRule(
+            title=str(i),
+            type=SigmaCorrelationType.TEMPORAL,
+            rules=[],
+            timespan=SigmaCorrelationTimespan("5m"),
+        )
+        for i in range(sys.getrecursionlimit() + 100)
+    ]
+    for rule, referenced in zip(rules, rules[1:]):
+        reference = SigmaRuleReference(referenced.title)
+        reference.rule = referenced
+        rule.referenced_rules = [reference]
+    assert [r.title for r in rules[0].flatten_rules()] == [r.title for r in rules[1:]]
 
 
 # Tests for new correlation types field validation

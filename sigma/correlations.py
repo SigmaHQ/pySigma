@@ -679,8 +679,11 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
                 )
             )
 
-        # Generate
+        # Generate. The correlation specification defines this as a top-level rule attribute,
+        # while pySigma historically accepted it inside the correlation section; read both.
         generate = correlation_rule.get("generate")
+        if generate is None:
+            generate = rule.get("generate")
         if generate is not None:
             if not isinstance(generate, bool):
                 errors.append(

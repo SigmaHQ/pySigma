@@ -10,6 +10,8 @@ from sigma.validators.core.values import (
     ControlCharacterValidator,
     DoubleWildcardIssue,
     DoubleWildcardValidator,
+    EmptySubstringValueIssue,
+    EmptySubstringValueValidator,
     NumberAsStringIssue,
     NumberAsStringValidator,
     WildcardInsteadOfEndswithIssue,
@@ -463,3 +465,84 @@ def test_validator_escaped_wildcard_valid():
 def test_validator_escaped_wildcard_correlation_rule(correlation_rule):
     validator = EscapedWildcardValidator()
     assert validator.validate(correlation_rule) == []
+
+
+@pytest.mark.parametrize("modifier", ["contains", "startswith", "endswith"])
+def test_validator_empty_substring_value(modifier):
+    validator = EmptySubstringValueValidator()
+    rule = SigmaRule.from_yaml(f"""
+    title: Test
+    status: test
+    logsource:
+        category: test
+    detection:
+        sel:
+            field|{modifier}: ""
+        condition: sel
+    """)
+    assert validator.validate(rule) == [
+        EmptySubstringValueIssue(
+            [rule],
+            rule.detection.detections["sel"].detection_items[0],
+        )
+    ]
+
+
+@pytest.mark.parametrize("modifiers", ["contains", "contains|all"])
+def test_validator_empty_substring_value_in_list(modifiers):
+    validator = EmptySubstringValueValidator()
+    rule = SigmaRule.from_yaml(f"""
+    title: Test
+    status: test
+    logsource:
+        category: test
+    detection:
+        sel:
+            field|{modifiers}:
+                - "foo"
+                - ""
+        condition: sel
+    """)
+    assert validator.validate(rule) == [
+        EmptySubstringValueIssue(
+            [rule],
+            rule.detection.detections["sel"].detection_items[0],
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "detection_yaml",
+    [
+        'field: ""',
+        'field|contains: "foo"',
+        "field|contains: '\\\\\\\\'",
+        'field|contains: "*"',
+        'field|startswith: "foo"',
+        'field|endswith: "foo"',
+    ],
+)
+def test_validator_empty_substring_value_valid(detection_yaml):
+    validator = EmptySubstringValueValidator()
+    rule = SigmaRule.from_yaml(f"""
+    title: Test
+    status: test
+    logsource:
+        category: test
+    detection:
+        sel:
+            {detection_yaml}
+        condition: sel
+    """)
+    assert validator.validate(rule) == []
+
+
+def test_validator_empty_substring_value_correlation_rule(correlation_rule):
+    validator = EmptySubstringValueValidator()
+    assert validator.validate(correlation_rule) == []
+
+
+def test_validator_empty_substring_value_registered():
+    from sigma.validators.core import validators
+
+    assert validators["empty_substring_value"] is EmptySubstringValueValidator

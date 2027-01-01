@@ -180,3 +180,36 @@ class EscapedWildcardValidator(SigmaStringValueValidator):
             return [EscapedWildcardIssue([self.rule], value)]
         else:
             return []
+
+
+@dataclass
+class EmptySubstringValueIssue(SigmaValidationIssue):
+    description: ClassVar[str] = (
+        "Empty string value with contains, startswith, or endswith modifier matches every value"
+    )
+    severity: ClassVar[SigmaValidationIssueSeverity] = SigmaValidationIssueSeverity.HIGH
+    detection_item: SigmaDetectionItem
+
+
+class EmptySubstringValueValidator(SigmaDetectionItemValidator):
+    """Check for empty string values used with contains, startswith, or endswith modifiers."""
+
+    substring_modifiers = (
+        SigmaContainsModifier,
+        SigmaStartswithModifier,
+        SigmaEndswithModifier,
+    )
+
+    def validate_detection_item(
+        self, detection_item: SigmaDetectionItem
+    ) -> list[SigmaValidationIssue]:
+        if (
+            detection_item.original_value is not None
+            and any(mod in detection_item.modifiers for mod in self.substring_modifiers)
+            and any(
+                isinstance(value, SigmaString) and len(value) == 0
+                for value in detection_item.original_value
+            )
+        ):
+            return [EmptySubstringValueIssue([self.rule], detection_item)]
+        return []

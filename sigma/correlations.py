@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from typing import Self
 from typing import ClassVar, cast
+from uuid import UUID
 from pyparsing import (
     Word,
     alphas,
@@ -82,6 +83,15 @@ class SigmaRuleReference:
             sigma_exceptions.SigmaRuleNotFoundError: If the referenced rule cannot be found in the given rule collection.
         """
         self.rule = rule_collection[self.reference]
+
+    def refers_to(self, rule: SigmaRule | SigmaCorrelationRule) -> bool:
+        """Check if this is a reference to the given rule, by its name or by its identifier."""
+        if self.reference == rule.name:
+            return True
+        try:
+            return rule.id is not None and UUID(self.reference) == rule.id
+        except ValueError:  # the reference is a name
+            return False
 
     @classmethod
     def from_parsed(cls, s: str, l: int, t: ParseResults) -> list["SigmaRuleReference"]:
@@ -165,7 +175,7 @@ class SigmaCorrelationCondition:
             cond_percentile = int(d["percentile"])
         except KeyError:
             cond_percentile = None
-        except ValueError:
+        except (TypeError, ValueError, OverflowError):
             raise sigma_exceptions.SigmaCorrelationConditionError(
                 f"'{ d['percentile'] }' is no valid Sigma correlation condition percentile",
                 source=source,
@@ -408,6 +418,26 @@ class SigmaCorrelationFieldAlias:
     alias: str
     mapping: dict[SigmaRuleReference, str]
 
+    def field_of(self: Self, rule: SigmaRule | SigmaCorrelationRule) -> str | None:
+        """
+        Get the field that the alias stands for in the events of the given rule.
+
+        Returns:
+            The field name, or None if the alias isn't defined for the rule.
+
+        Raises:
+            sigma_exceptions.SigmaCorrelationRuleError: If the rule is listed by its name and by its identifier with different fields.
+        """
+        fields = {
+            field_name for rule_ref, field_name in self.mapping.items() if rule_ref.refers_to(rule)
+        }
+        if len(fields) > 1:
+            raise sigma_exceptions.SigmaCorrelationRuleError(
+                f"Alias '{self.alias}' has different fields for the same rule '{rule.name or rule.id}': "
+                + ", ".join(sorted(fields))
+            )
+        return fields.pop() if fields else None
+
     def resolve_rule_references(self: Self, rule_collection: SigmaCollection) -> None:
         """
         Resolves all rule references in the mapping property to actual Sigma rules.
@@ -546,6 +576,10 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
             }
             and isinstance(self.condition, SigmaCorrelationCondition)
             and self.condition.fieldref is None
+            and not any(
+                isinstance(error, sigma_exceptions.SigmaCorrelationConditionError)
+                for error in self.errors
+            )
         ):
             # Format type name for error message (special case for VALUE_COUNT to match existing tests)
             if self.type == SigmaCorrelationType.VALUE_COUNT:
@@ -796,13 +830,15 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
 
     def to_dict(self: Self) -> dict[str, Any]:
         d = super().to_dict()
-        dc = {
+        dc: dict[str, Any] = {
             "type": self.type.name.lower(),
             "rules": [rule.reference for rule in self.rules] if self.rules is not None else [],
             "timespan": self.timespan.spec,
             "group-by": self.group_by,
             "aliases": self.aliases.to_dict() if self.aliases is not None else None,
         }
+        if self.generate:  # False is the default
+            dc["generate"] = self.generate
 
         # Serialize condition based on its type
         if self.condition is not None:
@@ -814,7 +850,7 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
 
     def resolve_rule_references(self: Self, rule_collection: SigmaCollection) -> None:
         """
-        Resolves all rule references in the rules property to actual Sigma rules.
+        Resolves rule references in the rules and aliases properties to actual Sigma rules.
         If rules is None and an extended condition is defined, extracts rule references
         from the condition. Populates the referenced_rules list with resolved references.
 
@@ -838,6 +874,8 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
             if not self.generate:
                 rule.disable_output()
 
+        self.aliases.resolve_rule_references(rule_collection)
+
     def flatten_rules(
         self: Self, include_correlations: bool = True
     ) -> list[SigmaRule | SigmaCorrelationRule]:
@@ -854,7 +892,7 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
             if isinstance(rule, SigmaCorrelationRule):
                 if include_correlations:
                     rules.append(rule)
-                rules.extend(rule.flatten_rules())
+                rules.extend(rule.flatten_rules(include_correlations))
             else:
                 rules.append(rule)
         return rules

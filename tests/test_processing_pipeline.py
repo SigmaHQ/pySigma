@@ -1174,7 +1174,7 @@ def test_processingpipeline_fromdict_finalizer_not_a_mapping():
 def test_processingpipeline_fromyaml_unknown(
     processing_item_dict, processing_item, postprocessing_item, processing_pipeline_vars
 ):
-    with pytest.raises(SigmaConfigurationError, match="Unkown keys \['transformation'\]"):
+    with pytest.raises(SigmaConfigurationError, match="Unknown keys \['transformation'\]"):
         ProcessingPipeline.from_yaml("""
         name: unknown
         priority: 10

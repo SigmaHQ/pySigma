@@ -141,6 +141,9 @@ class RuleAttributeCondition(RuleProcessingCondition):
     Fields that contain maps or other complex data structures are not supported and
     raise a SigmaConfigurationError. If the type of the value doesn't allows a particular relation, the
     condition also raises a SigmaConfigurationError on match.
+
+    Optional attributes that are present on the rule but unset (``None``) do not match, same as a
+    missing custom attribute.
     """
 
     attribute: str
@@ -172,6 +175,10 @@ class RuleAttributeCondition(RuleProcessingCondition):
                 value = rule.custom_attributes[self.attribute]
             except KeyError:
                 return False
+
+        # Optional fields such as level exist on the rule as None when YAML omitted them.
+        if value is None:
+            return False
 
         # Finally, value has some comparable type
         compare_value: str | int | float | date | SigmaLevel | SigmaStatus
@@ -247,8 +254,15 @@ class RuleAttributeCondition(RuleProcessingCondition):
                 f"Unsupported type '{type(value)}' in rule attribute condition {str(self)}."
             )
 
+        method = self.op_methods.get(self.op)
+        if method is None:
+            raise SigmaConfigurationError(
+                f"Invalid operation '{self.op}' for non-list rule attribute '{self.attribute}'",
+                source=rule.source,
+            )
+
         try:
-            return bool(getattr(value, self.op_methods[self.op])(compare_value))
+            return bool(getattr(value, method)(compare_value))
         # bool(NotImplemented) used to return `True` with Python<3.14
         except TypeError:
             return True

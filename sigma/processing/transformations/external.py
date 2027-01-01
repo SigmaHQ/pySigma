@@ -25,7 +25,7 @@ from typing import Any, Iterable
 import yaml
 
 from sigma.exceptions import SigmaConfigurationError, SigmaSecurityError, SigmaValueError
-from sigma.policy.regex_engine import RegexPattern
+from sigma.policy.regex_engine import RegexEngine, RegexPattern
 from sigma.processing.transformations.placeholder import BasePlaceholderTransformation
 from sigma.rule.base import check_alias_expansion
 from sigma.types import Placeholder, SigmaString
@@ -41,6 +41,23 @@ DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 
 # Data formats understood by the external source parsers.
 SUPPORTED_FORMATS = ("plaintext", "csv", "json", "yaml")
+
+
+def _decode_http_body(content: bytes, charset: str | None) -> str:
+    """Decode an HTTP response body with the declared *charset*.
+
+    If there is none or it is unknown, the body is decoded as UTF-8, or as ISO-8859-1 if it isn't
+    valid UTF-8.
+    """
+    if charset is not None:
+        try:
+            return content.decode(charset, errors="replace")
+        except LookupError:  # unknown charset
+            pass
+    try:
+        return content.decode("utf-8")
+    except UnicodeDecodeError:
+        return content.decode("iso-8859-1")
 
 
 @dataclass
@@ -62,6 +79,14 @@ class ExternalSourceBaseTransformation(BasePlaceholderTransformation):
     Values that do not match are silently dropped.  An invalid regex pattern raises
     :class:`~sigma.exceptions.SigmaConfigurationError` at pipeline-load time.
 
+    Files are read as UTF-8. HTTP responses are decoded with the charset declared in the
+    ``Content-Type`` header; without a known one, UTF-8 is tried first, then ISO-8859-1. A
+    leading byte order mark is removed.
+
+    For CSV data with a header, *csv_filters* maps column names to regexes that
+    must all match their respective cells before *csv_column* is extracted.
+    These row filters use the policy's regex engine and can be combined with *filter*.
+
     **Security**: external-source transformations are disabled by default.
     Enable them by setting ``allow_external_sources=True`` in the
     :class:`~sigma.policy.SigmaPolicy` used for the pipeline or by setting the environment
@@ -72,11 +97,18 @@ class ExternalSourceBaseTransformation(BasePlaceholderTransformation):
     filter: str | None = None
     csv_column: str | int | None = None
     csv_has_header: bool = True
+    csv_filters: dict[str, str] | None = field(default=None, kw_only=True)
     jq_expression: str | None = None
     policy: "SigmaPolicy | None" = None
 
     _values_cache: list[str] | None = field(init=False, default=None, repr=False, compare=False)
     _filter_pattern: RegexPattern | None = field(
+        init=False, default=None, repr=False, compare=False
+    )
+    _csv_filter_patterns: dict[str, RegexPattern] = field(
+        init=False, default_factory=dict, repr=False, compare=False
+    )
+    _csv_filter_engine: RegexEngine | None = field(
         init=False, default=None, repr=False, compare=False
     )
 
@@ -92,7 +124,39 @@ class ExternalSourceBaseTransformation(BasePlaceholderTransformation):
                 self._filter_pattern = engine.compile(self.filter)
             except engine.error as e:
                 raise SigmaConfigurationError(f"Invalid regex in 'filter': {e}") from e
+        if self.csv_filters is not None and (
+            not isinstance(self.csv_filters, dict)
+            or not all(
+                isinstance(column, str) and isinstance(pattern, str)
+                for column, pattern in self.csv_filters.items()
+            )
+        ):
+            raise SigmaConfigurationError("'csv_filters' must be a mapping of strings to strings")
+        if self.csv_filters:
+            if self.format != "csv" or not self.csv_has_header:
+                raise SigmaConfigurationError(
+                    "'csv_filters' requires format='csv' and a header row (csv_has_header=True)"
+                )
+            self._compile_csv_filters()
         super().__post_init__()
+
+    def _compile_csv_filters(self) -> None:
+        if not self.csv_filters:
+            return
+        engine = self.resolve_regex_engine()
+        if self._csv_filter_engine is engine:
+            return
+        patterns: dict[str, RegexPattern] = {}
+        for column, pattern in self.csv_filters.items():
+            try:
+                patterns[column] = engine.compile(pattern)
+            except engine.error as e:
+                raise SigmaConfigurationError(
+                    f"Invalid regex in 'csv_filters' for column '{column}': {e}"
+                ) from e
+        self._csv_filter_patterns = patterns
+        self._csv_filter_engine = engine
+        self._values_cache = None
 
     def _external_sources_allowed(self) -> bool:
         """Return *True* if external data sources are permitted."""
@@ -116,6 +180,7 @@ class ExternalSourceBaseTransformation(BasePlaceholderTransformation):
         Raises :class:`~sigma.exceptions.SigmaSecurityError` when external
         data sources are not enabled.
         """
+        self._compile_csv_filters()
         if self._values_cache is not None:
             return self._values_cache
 
@@ -127,7 +192,7 @@ class ExternalSourceBaseTransformation(BasePlaceholderTransformation):
                 f"{PYSIGMA_ALLOW_EXTERNAL_SOURCES_ENV}=1."
             )
 
-        data = self._fetch_data()
+        data = self._fetch_data().removeprefix("\ufeff")  # byte order mark
         values = self._parse_data(data)
         if self._filter_pattern is not None:
             values = [v for v in values if self._filter_pattern.search(v)]
@@ -156,6 +221,9 @@ class ExternalSourceBaseTransformation(BasePlaceholderTransformation):
     def _parse_csv(self, data: str) -> list[str]:
         if self.csv_column is None:
             raise SigmaConfigurationError("'csv_column' must be specified when format is 'csv'")
+        if self._csv_filter_patterns:
+            self._compile_csv_filters()
+            return self._parse_filtered_csv(data, self.csv_column)
 
         values: list[str] = []
 
@@ -182,6 +250,29 @@ class ExternalSourceBaseTransformation(BasePlaceholderTransformation):
                 if col_idx < len(csv_row):
                     values.append(csv_row[col_idx])
 
+        return values
+
+    def _parse_filtered_csv(self, data: str, column: str | int) -> list[str]:
+        rows = csv.reader(io.StringIO(data))
+        header = next(rows, None)
+        if header is None:
+            return []
+        column_indexes = {name: index for index, name in enumerate(header)}
+        try:
+            filters = [
+                (column_indexes[name], pattern)
+                for name, pattern in self._csv_filter_patterns.items()
+            ]
+            output_index = column_indexes[column] if isinstance(column, str) else column
+        except KeyError as e:
+            raise SigmaConfigurationError(f"CSV column '{e.args[0]}' not found in data") from e
+
+        values: list[str] = []
+        for row in rows:
+            if -len(row) <= output_index < len(row) and all(
+                index < len(row) and pattern.search(row[index]) for index, pattern in filters
+            ):
+                values.append(row[output_index])
         return values
 
     def _parse_json(self, data: str) -> list[str]:
@@ -257,6 +348,8 @@ class FilePlaceholderTransformation(ExternalSourceBaseTransformation):
         Column name (str) or 0-based index (int) for CSV format.
     csv_has_header : bool
         Whether the first CSV row is a header (default ``True``).
+    csv_filters : dict[str, str], optional
+        Header names mapped to regexes; all must match before extracting the value.
     jq_expression : str, optional
         Path expression for JSON/YAML formats (e.g. ``.items[]``).
     include : list, optional
@@ -314,6 +407,8 @@ class HTTPPlaceholderTransformation(ExternalSourceBaseTransformation):
         Column name (str) or 0-based index (int) for CSV format.
     csv_has_header : bool
         Whether the first CSV row is a header (default ``True``).
+    csv_filters : dict[str, str], optional
+        Header names mapped to regexes; all must match before extracting the value.
     jq_expression : str, optional
         Path expression for JSON/YAML formats.
     include : list, optional
@@ -361,8 +456,9 @@ class HTTPPlaceholderTransformation(ExternalSourceBaseTransformation):
                             f"HTTPPlaceholderTransformation: response from '{self.url}' "
                             f"exceeds max_body_size ({self.max_body_size} bytes)"
                         )
-                encoding = response.encoding or response.apparent_encoding or "utf-8"
-                return content.decode(encoding, errors="replace")
+                # Without a declared charset, response.encoding is only a guess by requests.
+                declared = "charset" in response.headers.get("Content-Type", "").lower()
+                return _decode_http_body(bytes(content), response.encoding if declared else None)
         except requests.RequestException as e:
             raise SigmaValueError(
                 f"HTTPPlaceholderTransformation: failed to fetch '{self.url}': {e}"
@@ -389,6 +485,8 @@ class CommandPlaceholderTransformation(ExternalSourceBaseTransformation):
         Column name (str) or 0-based index (int) for CSV format.
     csv_has_header : bool
         Whether the first CSV row is a header (default ``True``).
+    csv_filters : dict[str, str], optional
+        Header names mapped to regexes; all must match before extracting the value.
     jq_expression : str, optional
         Path expression for JSON/YAML formats.
     include : list, optional

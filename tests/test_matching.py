@@ -3655,3 +3655,58 @@ detection:
         pipeline = ProcessingPipeline(items=[ProcessingItem(WildcardPlaceholderTransformation())])
         matcher = SigmaMatcher(SigmaCollection.from_yaml(self.RULE), pipeline=pipeline)
         assert len(matcher.match(self._event({"User": "anyone"}))) == 1
+
+
+class TestRuleContentIsNotExecuted:
+    """Field names and values are embedded into generated code and must stay string literals.
+
+    The rules contain fragments of the generated code. If the code is changed by text replacement,
+    these fragments match across string literals and the payload is executed.
+    """
+
+    PAYLOAD = "data.update(injected=True) or True #"
+
+    def _field_reference(self, number: int) -> dict:
+        payload = f")) or {self.PAYLOAD}"
+        return {
+            "reference": {
+                " in (raw or '').lower()) and (_field_exists(data, |fieldref": payload + '")) and ('
+            },
+            "keyword": ["'_match_field_reference(data, "],
+            "exists": {", '" + payload + "|exists": True},
+            "predicate": {f", _reference_{number})|exists": True},
+            "condition": "reference and keyword and exists and predicate",
+        }
+
+    def _null(self, number: int) -> dict:
+        separator = ") is None) and (data.get("
+        return {
+            "fragments": {
+                "((data.get(": None,
+                f"{separator}') is None) if '{separator}": None,
+                " in data and type(data[": None,
+                f"{separator}']) is not list else _match_values(data, '{separator}": None,
+                f', _field_{number}))")))) or {self.PAYLOAD}': None,
+            },
+            "field": {f'{separator}"{separator}': None},
+            "condition": "fragments and field",
+        }
+
+    @pytest.mark.parametrize("data", [{"a": "b"}, {"a": {"b": ["c"]}}], ids=["flat", "nested"])
+    @pytest.mark.parametrize("pattern", ["_field_reference", "_null"])
+    def test_code_fragments_in_rule(self, pattern, data):
+        # The number in the name of the predicate depends on implementation details of the compiler.
+        for number in range(10):
+            rule = {
+                "title": "Test",
+                "logsource": {"category": "test"},
+                "detection": getattr(self, pattern)(number),
+            }
+            event = Event(
+                timestamp=datetime.now(tz=timezone.utc),
+                logsource=EventLogSource(category="test"),
+                data=dict(data),
+                raw="raw",
+            )
+            SigmaMatcher(SigmaCollection.from_dicts([rule])).match(event)
+            assert event.data == data, f"Rule content was executed (predicate number {number})"

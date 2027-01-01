@@ -5,7 +5,7 @@ import re
 from abc import abstractmethod
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 import yaml
@@ -35,19 +35,9 @@ class SigmaYAMLLoader(yaml.CSafeLoader):
         return super().construct_mapping(node, deep)
 
 
-# Maximum number of nodes that YAML anchors/aliases may add on top of the parsed document when it
-# is expanded into a tree. Parsed YAML keeps aliases as shared references, but rule parsing walks
-# the structure as a tree, so a chain of aliases ("billion laughs") expands exponentially.
-MAX_ALIAS_EXPANSION = 10000
-
-# Maximum nesting depth of the containers (mappings, lists, tuples and sets) of a parsed YAML
-# document, the document itself included. Parsing a rule and many later steps call themselves for
-# each nesting level and would exceed the recursion limit of Python for a deeper document.
-MAX_NESTING_DEPTH = 50
-
-# Strings weigh one node plus one node per this many characters, so that repeating a long anchored
-# string through many aliases counts against MAX_ALIAS_EXPANSION.
-ALIAS_EXPANSION_CHARS_PER_NODE = 100
+# Strings from this length on are searched only once by check_lone_surrogates, no matter how often
+# they are used. For shorter ones, remembering them isn't worth the effort.
+_LONG_STRING = 100
 
 # Containers that the YAML safe loaders produce: mappings, sequences, !!pairs/!!omap (lists of
 # tuples) and !!set.
@@ -92,26 +82,35 @@ def check_alias_expansion(
     error_class: type[sigma_exceptions.SigmaError] = sigma_exceptions.SigmaError,
     source: sigma_exceptions.SigmaRuleLocation | None = None,
     max_expansion: int | None = None,
-    max_depth: int | None | Literal["default"] = "default",
+    policy: "SigmaPolicy | None" = None,
+    limit_depth: bool = True,
 ) -> int:
     """
     Raise error_class if the parsed YAML structure obj contains reference cycles or if expanding
     shared (aliased) containers (mappings, lists, tuples and sets) and strings into a tree adds
-    more than max_expansion nodes (default: MAX_ALIAS_EXPANSION). A string weighs one node plus
-    one node per ALIAS_EXPANSION_CHARS_PER_NODE characters. Structures without shared references
-    always pass this check.
+    more than max_expansion nodes (default: max_alias_expansion of the policy). A string weighs
+    one node plus one node per alias_expansion_chars_per_node characters (setting of the policy), so
+    that repeating a long anchored string through many aliases counts against the limit. Structures
+    without shared references always pass this check.
 
-    Raise error_class as well if the containers of obj are nested more than max_depth levels deep
-    (default: MAX_NESTING_DEPTH), where obj itself is the first level. None disables this check.
+    Raise error_class as well if the containers of obj are nested more levels deep than
+    max_yaml_depth of the policy allows, where obj itself is the first level. Parsing a rule and
+    many later steps call themselves for each nesting level and would exceed the recursion limit of
+    Python for a deeper document. limit_depth=False disables this check.
+
+    The global default policy is used if no policy is given.
 
     Runs without recursion and in time linear in the size of the parsed structure.
 
     Returns the number of nodes of obj expanded as a tree.
     """
+    from sigma.policy import default_policy
+
+    effective_policy = policy or default_policy
     if max_expansion is None:
-        max_expansion = MAX_ALIAS_EXPANSION
-    if max_depth == "default":
-        max_depth = MAX_NESTING_DEPTH
+        max_expansion = effective_policy.max_alias_expansion
+    max_depth = effective_policy.max_yaml_depth if limit_depth else None
+    chars_per_node = effective_policy.alias_expansion_chars_per_node
     expanded: dict[int, int] = {}  # id of container -> size of its expansion as a tree
     depths: dict[int, int] = {}  # id of container -> number of nested levels, itself included
     unique = 0  # size of the structure counting every distinct container and string only once
@@ -137,8 +136,8 @@ def check_alias_expansion(
                     continue
                 size += 1
                 unique += 1
-                if isinstance(child, (str, bytes)):
-                    weight = len(child) // ALIAS_EXPANSION_CHARS_PER_NODE
+                if chars_per_node is not None and isinstance(child, (str, bytes)):
+                    weight = len(child) // chars_per_node
                     size += weight
                     if weight and id(child) not in seen_strings:
                         seen_strings.add(id(child))
@@ -150,7 +149,7 @@ def check_alias_expansion(
                 raise error_class(
                     f"YAML structure is nested more than {max_depth} levels deep", source=source
                 )
-            if size - unique > max_expansion:
+            if max_expansion is not None and size - unique > max_expansion:
                 raise error_class(
                     "YAML aliases expand to too many nodes (possible 'billion laughs' attack)",
                     source=source,
@@ -200,7 +199,7 @@ def check_lone_surrogates(
     while stack:
         node = stack.pop()
         if isinstance(node, str):
-            if len(node) >= ALIAS_EXPANSION_CHARS_PER_NODE:
+            if len(node) >= _LONG_STRING:
                 if id(node) in visited:
                     continue
                 visited.add(id(node))
@@ -310,6 +309,7 @@ class SigmaRuleBase:
         collect_errors: bool = False,
         source: SigmaRuleLocation | None = None,
         error_class: type[SigmaError] = sigma_exceptions.SigmaError,
+        policy: "SigmaPolicy | None" = None,
     ) -> SigmaError | None:
         """
         Check the whole parsed document with :func:`check_alias_expansion` before any part of it
@@ -318,7 +318,7 @@ class SigmaRuleBase:
         document would expand the aliases.
         """
         try:
-            check_alias_expansion(rule, error_class, source)
+            check_alias_expansion(rule, error_class, source, policy=policy)
         except sigma_exceptions.SigmaError as e:
             if not collect_errors:
                 raise
@@ -332,6 +332,7 @@ class SigmaRuleBase:
         collect_errors: bool = False,
         source: SigmaRuleLocation | None = None,
         error_class: type[SigmaError] = sigma_exceptions.SigmaError,
+        policy: "SigmaPolicy | None" = None,
     ) -> SigmaError | None:
         """
         Check the whole parsed document before any part of it is parsed: with
@@ -339,7 +340,7 @@ class SigmaRuleBase:
         error if collect_errors is False, else return it. The from_dict methods return an object
         that only carries this error.
         """
-        error = cls.alias_expansion_error(rule, collect_errors, source, error_class)
+        error = cls.alias_expansion_error(rule, collect_errors, source, error_class, policy)
         if error is not None:
             return error
         try:

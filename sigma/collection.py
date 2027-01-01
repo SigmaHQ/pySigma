@@ -254,7 +254,9 @@ class SigmaCollection:
                     raise not_a_mapping
             else:
                 try:  # reject alias bombs before global/repeat merging walks the document
-                    rule_size = check_alias_expansion(rule, SigmaCollectionError, source)
+                    rule_size = check_alias_expansion(
+                        rule, SigmaCollectionError, source, policy=policy
+                    )
                 except SigmaCollectionError as expansion_error:
                     if collect_errors:
                         errors.append(expansion_error)
@@ -357,7 +359,7 @@ class SigmaCollection:
 
         If collect_filters is set, filters are only collected in the collection but not yet applied to the rules.
 
-        A document that is nested more than sigma.rule.base.MAX_NESTING_DEPTH levels deep is
+        A document that is nested more levels deep than max_yaml_depth of the policy allows is
         rejected with a SigmaCollectionError and the other documents are loaded if collect_errors
         is set. If the nesting is too deep for the YAML parser itself, none of the documents can
         be loaded: the SigmaCollectionError is raised or the only content of the collection.

@@ -447,7 +447,20 @@ RULE_EXPANSION_LIMITS = (
 )
 OUTPUT_LIMITS = ("max_query_size", "max_output_size")
 ALL_LIMITS = (
-    RULE_GROWTH_LIMITS + RULE_EXPANSION_LIMITS + OUTPUT_LIMITS + ("max_regex_program_size",)
+    RULE_GROWTH_LIMITS
+    + RULE_EXPANSION_LIMITS
+    + OUTPUT_LIMITS
+    + (
+        "max_regex_program_size",
+        "max_yaml_depth",
+        "max_alias_expansion",
+        "alias_expansion_chars_per_node",
+        "max_placeholder_expansions",
+        "max_windash_dashes",
+        "max_json_indent",
+        "max_format_spec_number",
+        "max_external_response_size",
+    )
 )
 
 
@@ -552,7 +565,7 @@ def test_policy_positional_arguments_of_pysigma_2_5_0() -> None:
 
 def test_policy_limit_fields() -> None:
     assert SigmaPolicy.limit_fields == ALL_LIMITS
-    assert len(set(SigmaPolicy.limit_fields)) == 10
+    assert len(set(SigmaPolicy.limit_fields)) == 18
 
 
 @pytest.mark.parametrize(

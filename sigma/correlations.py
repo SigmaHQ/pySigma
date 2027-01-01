@@ -609,7 +609,7 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
         policy: "SigmaPolicy | None" = None,
     ) -> Self:
         document_error = cls.document_error(
-            rule, collect_errors, source, sigma_exceptions.SigmaCorrelationRuleError
+            rule, collect_errors, source, sigma_exceptions.SigmaCorrelationRuleError, policy
         )
         if document_error is not None:
             return cls(rules=[], errors=[document_error], source=source)

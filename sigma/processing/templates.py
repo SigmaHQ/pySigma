@@ -158,20 +158,24 @@ class _SigmaSimpleTemplateFormatter(SandboxedFormatter):
     through the Jinja2 sandbox (no underscore-prefixed attributes) and format specifications with
     large widths or precisions are rejected."""
 
-    max_format_spec_number = 1000
-
-    def __init__(self, max_output_size: int | None = None) -> None:
+    def __init__(
+        self, max_output_size: int | None = None, policy: "SigmaPolicy | None" = None
+    ) -> None:
         super().__init__(SigmaSandboxedEnvironment(undefined=StrictUndefined))
+        from sigma.policy import default_policy
+
         self.max_output_size = max_output_size
+        self.max_format_spec_number = (policy or default_policy).max_format_spec_number
         self.output_size = 0
 
     def format_field(self, value: Any, format_spec: str) -> Any:
-        if any(
-            int(number) > self.max_format_spec_number for number in re.findall(r"\d+", format_spec)
+        limit = self.max_format_spec_number
+        if limit is not None and any(
+            int(number) > limit for number in re.findall(r"\d+", format_spec)
         ):
             raise SigmaConfigurationError(
                 f"Format specification '{format_spec}' exceeds the allowed size limit of "
-                f"{self.max_format_spec_number}."
+                f"{limit}."
             )
         result = super().format_field(value, format_spec)
         self.output_size += len(result)
@@ -182,11 +186,17 @@ class _SigmaSimpleTemplateFormatter(SandboxedFormatter):
         return result
 
 
-def format_simple_template(template: str, max_output_size: int | None = None, **kwargs: Any) -> str:
+def format_simple_template(
+    template: str,
+    max_output_size: int | None = None,
+    policy: "SigmaPolicy | None" = None,
+    **kwargs: Any,
+) -> str:
     """Render a str.format() template in a sandboxed way. If *max_output_size* is given, the
-    formatted fields must not exceed this number of characters."""
+    formatted fields must not exceed this number of characters. The widths and precisions of format
+    specifications are limited by the policy (default: global default policy)."""
     try:
-        return _SigmaSimpleTemplateFormatter(max_output_size).format(template, **kwargs)
+        return _SigmaSimpleTemplateFormatter(max_output_size, policy).format(template, **kwargs)
     except SecurityError as e:
         raise SigmaSecurityError(f"Access denied in simple template: {e}") from e
     except UndefinedError as e:

@@ -37,7 +37,6 @@ if TYPE_CHECKING:
 PYSIGMA_ALLOW_EXTERNAL_SOURCES_ENV = "PYSIGMA_ALLOW_EXTERNAL_SOURCES"
 
 # Default cap on the amount of data accepted from an external source (10 MiB).
-DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 
 # Data formats understood by the external source parsers.
 SUPPORTED_FORMATS = ("plaintext", "csv", "json", "yaml")
@@ -157,6 +156,14 @@ class ExternalSourceBaseTransformation(BasePlaceholderTransformation):
         self._csv_filter_patterns = patterns
         self._csv_filter_engine = engine
         self._values_cache = None
+
+    def _effective_policy(self) -> "SigmaPolicy":
+        """Policy of this transformation, else the one of the pipeline or the global default."""
+        from sigma.policy import default_policy
+
+        if self.policy is not None:
+            return self.policy
+        return default_policy if self._pipeline is None else self._pipeline.resolve_policy()
 
     def _external_sources_allowed(self) -> bool:
         """Return *True* if external data sources are permitted."""
@@ -300,7 +307,9 @@ class ExternalSourceBaseTransformation(BasePlaceholderTransformation):
         except yaml.YAMLError as e:
             raise SigmaValueError(f"Failed to parse YAML data: {e}") from e
         # The nesting depth isn't limited: this is data, only the values selected by jq are used.
-        check_alias_expansion(parsed, SigmaValueError, max_depth=None)
+        check_alias_expansion(
+            parsed, SigmaValueError, policy=self._effective_policy(), limit_depth=False
+        )
         try:
             result = jq.all(self.jq_expression, parsed)
         except ValueError as e:
@@ -398,8 +407,9 @@ class HTTPPlaceholderTransformation(ExternalSourceBaseTransformation):
         Form-encoded request body (``application/x-www-form-urlencoded``).
     json_body : dict, optional
         JSON request body (``application/json``).
-    max_body_size : int
-        Maximum response body size in bytes (default 10 MiB).
+    max_body_size : int, optional
+        Maximum response body size in bytes. Defaults to ``max_external_response_size`` of the
+        policy (10 MiB).
     format : str
         Data format: ``"plaintext"`` (default), ``"csv"``, ``"json"``, ``"yaml"``.
     filter : str, optional
@@ -425,7 +435,7 @@ class HTTPPlaceholderTransformation(ExternalSourceBaseTransformation):
     params: dict[str, str] | None = None
     form_data: dict[str, Any] | None = None
     json_body: dict[str, Any] | None = None
-    max_body_size: int = DEFAULT_MAX_RESPONSE_BYTES
+    max_body_size: int | None = None
 
     def __post_init__(self) -> None:
         if not self.url:
@@ -437,6 +447,9 @@ class HTTPPlaceholderTransformation(ExternalSourceBaseTransformation):
     def _fetch_data(self) -> str:
         import requests
 
+        max_size = self.max_body_size
+        if max_size is None:
+            max_size = self._effective_policy().max_external_response_size
         try:
             with requests.request(
                 method=self.method,
@@ -452,10 +465,10 @@ class HTTPPlaceholderTransformation(ExternalSourceBaseTransformation):
                 content = bytearray()
                 for chunk in response.iter_content(chunk_size=8192):
                     content.extend(chunk)
-                    if len(content) > self.max_body_size:
+                    if max_size is not None and len(content) > max_size:
                         raise SigmaValueError(
                             f"HTTPPlaceholderTransformation: response from '{self.url}' "
-                            f"exceeds max_body_size ({self.max_body_size} bytes)"
+                            f"exceeds max_body_size ({max_size} bytes)"
                         )
                 # Without a declared charset, response.encoding is only a guess by requests.
                 declared = "charset" in response.headers.get("Content-Type", "").lower()
@@ -476,8 +489,9 @@ class CommandPlaceholderTransformation(ExternalSourceBaseTransformation):
         Command string (passed to ``/bin/sh -c``) or a list of arguments (required).
     timeout : int
         Maximum execution time in seconds (default: 30).
-    max_stdout : int
-        Maximum accepted stdout size in bytes (default 10 MiB).
+    max_stdout : int, optional
+        Maximum accepted stdout size in bytes. Defaults to ``max_external_response_size`` of the
+        policy (10 MiB).
     format : str
         Data format: ``"plaintext"`` (default), ``"csv"``, ``"json"``, ``"yaml"``.
     filter : str, optional
@@ -498,7 +512,7 @@ class CommandPlaceholderTransformation(ExternalSourceBaseTransformation):
 
     cmd: str | list[str] = ""
     timeout: int = 30
-    max_stdout: int = DEFAULT_MAX_RESPONSE_BYTES
+    max_stdout: int | None = None
 
     def __post_init__(self) -> None:
         if not self.cmd:
@@ -530,9 +544,12 @@ class CommandPlaceholderTransformation(ExternalSourceBaseTransformation):
                 f"CommandPlaceholderTransformation: command exited with code "
                 f"{result.returncode}: {result.stderr.strip()}"
             )
-        if len(result.stdout.encode("utf-8", errors="replace")) > self.max_stdout:
+        max_size = self.max_stdout
+        if max_size is None:
+            max_size = self._effective_policy().max_external_response_size
+        if max_size is not None and len(result.stdout.encode("utf-8", errors="replace")) > max_size:
             raise SigmaValueError(
                 f"CommandPlaceholderTransformation: command output exceeds "
-                f"max_stdout ({self.max_stdout} bytes)"
+                f"max_stdout ({max_size} bytes)"
             )
         return result.stdout

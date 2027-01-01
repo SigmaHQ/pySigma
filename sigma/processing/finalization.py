@@ -3,7 +3,7 @@ from __future__ import annotations
 from abc import abstractmethod
 from dataclasses import dataclass, field
 import json
-from typing import Any, ClassVar, Type, TYPE_CHECKING
+from typing import Any, Type, TYPE_CHECKING
 
 import yaml
 from sigma.exceptions import SigmaConfigurationError, SigmaTransformationError
@@ -33,6 +33,12 @@ class Finalizer:
             self._pipeline = pipeline
         else:
             raise SigmaTransformationError("Pipeline for finalizer was already set.")
+
+    def check_policy(self, policy: "SigmaPolicy") -> None:
+        """
+        Raise an error if a setting of the finalizer exceeds a limit of the policy. Called when a
+        pipeline definition is loaded, so that the error isn't only reported after the conversion.
+        """
 
     def _max_output_size(self) -> int | None:
         """Output size limit of the effective policy."""
@@ -81,11 +87,11 @@ class ConcatenateQueriesFinalizer(Finalizer):
 
 @dataclass
 class JSONFinalizer(Finalizer):
-    """Serialize queries as JSON. *indent* is the number of spaces (at most 16) or the string
-    used for indentation of pretty-printed output."""
+    """Serialize queries as JSON. *indent* is the number of spaces or the string used for
+    indentation of pretty-printed output. The number or the length of the string is limited to
+    max_json_indent of the policy (default 16)."""
 
     indent: int | str | None = None
-    max_indent: ClassVar[int] = 16
 
     def __post_init__(self) -> None:
         if not (
@@ -93,16 +99,31 @@ class JSONFinalizer(Finalizer):
             or (
                 isinstance(self.indent, int)
                 and not isinstance(self.indent, bool)
-                and 0 <= self.indent <= self.max_indent
+                and self.indent >= 0
             )
-            or (isinstance(self.indent, str) and len(self.indent) <= self.max_indent)
+            or isinstance(self.indent, str)
         ):
             raise SigmaConfigurationError(
-                f"JSON finalizer indent must be an integer between 0 and {self.max_indent} or a "
-                f"string of at most {self.max_indent} characters."
+                "JSON finalizer indent must be a non-negative integer or a string."
+            )
+
+    def check_policy(self, policy: "SigmaPolicy") -> None:
+        limit = policy.max_json_indent
+        if limit is None or self.indent is None:
+            return
+        size = len(self.indent) if isinstance(self.indent, str) else self.indent
+        if size > limit:
+            raise SigmaConfigurationError(
+                f"JSON finalizer indent must be an integer between 0 and {limit} or a string of at "
+                f"most {limit} characters (max_json_indent)."
             )
 
     def apply(self, queries: list[Any]) -> str:
+        from sigma.policy import default_policy
+
+        self.check_policy(
+            default_policy if self._pipeline is None else self._pipeline.resolve_policy()
+        )
         return json.dumps(queries, indent=self.indent)
 
 
@@ -200,6 +221,10 @@ class NestedFinalizer(Finalizer):
             else:
                 fs.append(finalizer_cls.from_dict(finalizer))
         return cls(finalizers=fs)
+
+    def check_policy(self, policy: "SigmaPolicy") -> None:
+        for finalizer in self.finalizers:
+            finalizer.check_policy(policy)
 
     def apply(self, queries: list[Any]) -> Any:
         if self._pipeline is not None:  # nested finalizers are subject to the pipeline's policy

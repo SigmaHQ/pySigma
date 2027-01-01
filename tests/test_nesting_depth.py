@@ -43,7 +43,7 @@ from sigma.policy import SigmaPolicy
 from sigma.policy.regex_engine import PythonRegexEngine
 from sigma.processing.pipeline import ProcessingPipeline
 from sigma.rule import SigmaRule
-from sigma.rule.base import MAX_NESTING_DEPTH, check_alias_expansion
+from sigma.rule.base import check_alias_expansion
 from sigma.validation import SigmaValidator
 
 SOURCE = SigmaRuleLocation(Path("rule.yml"))
@@ -666,29 +666,80 @@ def test_nesting_depth_of_all_containers(container: Callable[[list[Any]], Any]) 
     obj: Any = "x"
     for _ in range(4):
         obj = container([obj])
-    check_alias_expansion(obj, max_depth=4)
+    check_alias_expansion(obj, policy=SigmaPolicy(max_yaml_depth=4))
     with pytest.raises(SigmaError, match="YAML structure is nested more than 3 levels deep"):
-        check_alias_expansion(obj, max_depth=3)
+        check_alias_expansion(obj, policy=SigmaPolicy(max_yaml_depth=3))
 
 
 def test_nesting_depth_of_shared_container_counts_deepest_use() -> None:
     shared = lists(2)
     for obj in ([shared, [[shared]]], [[[shared]], shared]):  # three lists around the shared one
-        check_alias_expansion(obj, max_depth=5)
+        check_alias_expansion(obj, policy=SigmaPolicy(max_yaml_depth=5))
         with pytest.raises(SigmaError, match="nested more than 4 levels deep"):
-            check_alias_expansion(obj, max_depth=4)
-
-
-def test_nesting_depth_constant_is_read_at_each_call(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert MAX_NESTING_DEPTH == 50
-    monkeypatch.setattr("sigma.rule.base.MAX_NESTING_DEPTH", 3)
-    check_alias_expansion(lists(3))
-    with pytest.raises(SigmaError, match="nested more than 3 levels deep"):
-        check_alias_expansion(lists(4))
+            check_alias_expansion(obj, policy=SigmaPolicy(max_yaml_depth=4))
 
 
 def test_nesting_depth_check_disabled() -> None:
-    assert check_alias_expansion(lists(5000), max_depth=None) == 5001
+    assert check_alias_expansion(lists(5000), limit_depth=False) == 5001
+    assert check_alias_expansion(lists(5000), policy=SigmaPolicy(max_yaml_depth=None)) == 5001
+
+
+def _document(kind: str, value: Any) -> dict[str, Any]:
+    """Valid document of the given kind with an additional value."""
+    yaml_str = {
+        "rule": GOOD_RULE,
+        "correlation": correlation_yaml(),
+        "filter": filter_yaml(),
+        "pipeline": "name: Test",
+        "validator": "validators: []",
+    }[kind]
+    document: dict[str, Any] = yaml.safe_load(yaml_str)
+    document["vars" if kind == "pipeline" else "custom"] = {"value": value}
+    return document
+
+
+LOADERS: dict[str, Callable[[dict[str, Any], SigmaPolicy | None], Any]] = {
+    "rule": lambda d, p: SigmaRule.from_dict(d, policy=p),
+    "correlation": lambda d, p: SigmaCorrelationRule.from_dict(d, policy=p),
+    "filter": lambda d, p: SigmaFilter.from_dict(d, policy=p),
+    "pipeline": lambda d, p: ProcessingPipeline.from_dict(d, policy=p),
+    "validator": lambda d, p: SigmaValidator.from_dict(d, {}, policy=p),
+}
+
+
+@pytest.mark.parametrize("kind", LOADERS)
+def test_yaml_depth_limit_from_policy(kind: str) -> None:
+    load = LOADERS[kind]
+    load(_document(kind, lists(58)), SigmaPolicy(max_yaml_depth=60))
+    load(_document(kind, lists(70)), SigmaPolicy(max_yaml_depth=None))
+    with pytest.raises(SigmaError, match="nested more than 60 levels deep"):
+        load(_document(kind, lists(59)), SigmaPolicy(max_yaml_depth=60))
+    with pytest.raises(SigmaError, match=YAML_DEPTH_ERROR):
+        load(_document(kind, lists(58)), None)
+
+
+@pytest.mark.parametrize("kind", LOADERS)
+def test_alias_expansion_limit_from_policy(kind: str) -> None:
+    load = LOADERS[kind]
+    aliased = [["x"] * 99] * 200  # the aliases add about 20,000 nodes
+    load(_document(kind, aliased), SigmaPolicy(max_alias_expansion=30_000))
+    load(_document(kind, aliased), SigmaPolicy(max_alias_expansion=None))
+    with pytest.raises(SigmaError, match="YAML aliases expand to too many nodes"):
+        load(_document(kind, aliased), None)
+    with pytest.raises(SigmaError, match="YAML aliases expand to too many nodes"):
+        load(_document(kind, [["x"] * 9] * 20), SigmaPolicy(max_alias_expansion=100))
+
+
+def test_yaml_limits_of_collection_from_policy() -> None:
+    detection = {"sel": {"field": "good"}, "condition": "sel"}
+    document = {**yaml.safe_load(GOOD_RULE), "detection": detection, "custom": lists(59)}
+    policy = SigmaPolicy(max_yaml_depth=60)
+    assert len(SigmaCollection.from_dicts([document], policy=policy)) == 1
+    with pytest.raises(SigmaCollectionError, match=YAML_DEPTH_ERROR):
+        SigmaCollection.from_dicts([document])
+    document["custom"] = lists(60)
+    with pytest.raises(SigmaCollectionError, match="nested more than 60 levels deep"):
+        SigmaCollection.from_dicts([document], policy=policy)
 
 
 def test_deep_pipeline_rejected() -> None:

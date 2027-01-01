@@ -36,9 +36,10 @@ nested parentheses, so many of them can be too deep for it although they don't c
 YAML Nesting Depth Limit
 ------------------------
 
-The mappings and lists of a rule, correlation rule or filter may be nested at most 50 levels deep
-(``sigma.rule.base.MAX_NESTING_DEPTH``), where the document itself is the first level. A deeper
-document is rejected with a ``SigmaError`` when it is parsed. With ``collect_errors``,
+The mappings and lists of a rule, correlation rule or filter may be nested at most
+``max_yaml_depth`` levels deep, where the document itself is the first level. This is a setting of
+the :doc:`SigmaPolicy </guides/sigma_policy>` that the rule is parsed with (default 50, ``None``
+disables the limit). A deeper document is rejected with a ``SigmaError`` when it is parsed. With ``collect_errors``,
 ``SigmaCollection`` adds this error to its errors and loads the other documents.
 
 The YAML parser that ``SigmaCollection.from_yaml`` uses reaches the recursion limit of Python at
@@ -46,8 +47,8 @@ several hundred levels. None of the documents of the text can be loaded in this 
 is a ``SigmaCollectionError``. With ``SigmaCollection.load_ruleset`` and ``collect_errors``, the
 other files are still loaded.
 
-The definitions of processing pipelines and validators have the same limit of 50 levels. YAML data
-that a pipeline loads from external sources has no such limit.
+The definitions of processing pipelines and validators have the same limit, which
+is read from the policy they are loaded with. YAML data that a pipeline loads from external sources has no such limit.
 
 SigmaRule
 ---------

@@ -56,7 +56,7 @@ class SigmaGlobalFilter(SigmaDetections):
             rule reference in it isn't a string.
         :return: Parsed filter section.
         """
-        check_alias_expansion(detections, sigma_exceptions.SigmaFilterError, source)
+        check_alias_expansion(detections, sigma_exceptions.SigmaFilterError, source, policy=policy)
         try:
             if isinstance(detections["condition"], str):
                 condition = [detections["condition"]]
@@ -196,7 +196,7 @@ class SigmaFilter(SigmaRuleBase):
         :return: Parsed filter.
         """
         document_error = cls.document_error(
-            sigma_filter, collect_errors, source, sigma_exceptions.SigmaFilterError
+            sigma_filter, collect_errors, source, sigma_exceptions.SigmaFilterError, policy
         )
         if document_error is not None:
             return cls(

@@ -838,7 +838,9 @@ class ProcessingPipeline:
 
         # Validate aliases once at the pipeline root so nested from_dict calls don't
         # repeatedly traverse already checked substructures.
-        check_alias_expansion(d, SigmaConfigurationError)
+        from sigma.policy import default_policy
+
+        check_alias_expansion(d, SigmaConfigurationError, policy=policy)
 
         custom_keys = [
             k
@@ -927,6 +929,9 @@ class ProcessingPipeline:
         priority = d.get("priority", 0)
         name = d.get("name", None)
         allowed_backends = frozenset(d.get("allowed_backends", frozenset()))
+
+        for finalizer in fs:
+            finalizer.check_policy(policy or default_policy)
 
         return cls(
             processing_items,

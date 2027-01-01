@@ -133,6 +133,56 @@ Settings
    ``RecursionError``. The value must be a positive integer or ``None``. Applies to the policy
    that the rule was parsed with, see :doc:`/reference/rules` and :doc:`/reference/correlations`.
 
+``max_yaml_depth``
+   Maximum nesting depth of the mappings and lists in the YAML document of a rule, correlation
+   rule, filter, processing pipeline or validator configuration, where the document itself is the
+   first level. Defaults to 50. ``None`` disables the limit, a deeply nested document can then
+   exceed the recursion limit of Python and raise a ``RecursionError``. The value must be a
+   positive integer or ``None``. YAML data that a pipeline loads from external sources isn't
+   limited. Applies to the policy that is passed when the document is loaded, see
+   :doc:`/reference/rules`.
+
+``max_alias_expansion``
+   Maximum number of nodes that the aliases of a YAML document may add to it, compared to a
+   document where each aliased node is counted once. This
+   protects against small documents that expand to huge ones ("billion laughs"). Defaults to
+   10,000. ``None`` disables the limit, which is only safe for trusted documents. The value must
+   be a positive integer or ``None``. Applies to the same documents as ``max_yaml_depth`` and to
+   YAML data that a pipeline loads from external sources.
+
+``alias_expansion_chars_per_node``
+   Number of characters of a string that count as one additional node for ``max_alias_expansion``,
+   so that repeating a long string through many aliases is limited as well. A smaller value is
+   stricter. Defaults to 100. With ``None``, a string counts as one node regardless of its length.
+   The value must be a positive integer or ``None``.
+
+``max_placeholder_expansions``
+   Maximum number of values that result from replacing the placeholders of one value in a
+   processing pipeline. A value with several placeholders results in all combinations of their
+   replacements. Defaults to 200. ``None`` disables the limit. The value must be a positive integer
+   or ``None``. Applies to the policy of the pipeline.
+
+``max_windash_dashes``
+   Maximum number of dashes in one value that the ``windash`` modifier expands. Each dash multiplies
+   the number of resulting values by five. Defaults to 3, which results in up to 125 values.
+   ``None`` disables the limit. The value must be a positive integer or ``None``. Applies to the
+   policy that the rule was parsed with, see :doc:`/reference/modifiers`.
+
+``max_json_indent``
+   Maximum number of spaces, or length of the string, used as ``indent`` of the ``json`` finalizer.
+   Defaults to 16. ``None`` disables the limit. The value must be a positive integer or ``None``.
+
+``max_format_spec_number``
+   Maximum width and precision of format specifications in simple templates and query expressions
+   (e.g. ``{id:>1000}``). Defaults to 1,000. ``None`` disables the limit. The value must be a
+   positive integer or ``None``.
+
+``max_external_response_size``
+   Maximum size in bytes of the data that a pipeline loads from an HTTP endpoint or the output of a
+   command. Defaults to 10,485,760 (10 MiB). ``None`` disables the limit. The value must be a
+   positive integer or ``None``. The parameters ``max_body_size`` and ``max_stdout`` of the
+   transformations replace this limit if they are set.
+
 ``max_correlation_query_length``
    Maximum total length in characters of the converted queries of the rules that a correlation
    rule references. Defaults to 10,000,000. ``None`` disables the limit. The value must be a
@@ -177,16 +227,12 @@ Settings
    ``None``. ``PythonRegexEngine`` doesn't support this limit.
 
 If two pipelines with different policies are added, the stricter limit wins: the smaller value is
-used for each of the ten policy limits above independently and ``None`` (no limit) counts as
+used for each of the policy limits above independently and ``None`` (no limit) counts as
 infinity, so ``None`` and 500 result in 500 and 100 and 500 in 100. This doesn't depend on the
 order of the pipelines. Policy differences in other settings are handled as before. Two
 ``RE2RegexEngine`` objects with different ``max_mem`` or ``max_pattern_length`` are different
 regex engines, so pipelines whose policies use them can't be merged and raise a
 ``SigmaPolicyError``.
-
-The ``indent`` of the ``json`` finalizer must be an integer between 0 and 16 or a string of at
-most 16 characters. The width and precision of format specifications in simple templates and
-query expressions (e.g. ``{id:>1000}``) is limited to 1000.
 
 .. note::
 

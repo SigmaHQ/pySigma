@@ -195,14 +195,14 @@ class SigmaFilter(SigmaRuleBase):
         :raises SigmaFilterError: if the ``filter`` section is missing or isn't a map.
         :return: Parsed filter.
         """
-        alias_error = cls.alias_expansion_error(
+        document_error = cls.document_error(
             sigma_filter, collect_errors, source, sigma_exceptions.SigmaFilterError
         )
-        if alias_error is not None:
+        if document_error is not None:
             return cls(
                 logsource=EmptyLogSource(),
                 filter=EmptySigmaGlobalFilter(),
-                errors=[alias_error],
+                errors=[document_error],
                 source=source,
             )
         kwargs, errors = super().from_dict_common_params(
@@ -281,6 +281,11 @@ class SigmaFilter(SigmaRuleBase):
 
         # Don't apply filters to correlation rules
         if isinstance(rule, SigmaCorrelationRule):
+            return False
+
+        # A filter without a valid log source, e.g. one that was rejected with collect_errors,
+        # matches no rule
+        if isinstance(self.logsource, EmptyLogSource):
             return False
 
         # Check if logsource matches

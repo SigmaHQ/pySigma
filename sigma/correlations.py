@@ -883,16 +883,31 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
         Flattens the rules in the correlation rule and returns a list of Sigma rules. If include_correlations
         is set to False, only the Sigma rules are returned, excluding nested correlation rules.
 
+        Each rule is returned only once, at the position of its first reference, even if several
+        correlation rules refer to it.
+
         Returns:
             List of Sigma rules.
         """
         rules: list[SigmaRule | SigmaCorrelationRule] = []
-        for rule_ref in self.referenced_rules:
+        # Visiting each rule only once keeps the effort linear. Following every path instead would
+        # grow exponentially with the nesting depth if correlation rules share referenced rules. A
+        # stack is used because a chain of rules can be longer than the recursion limit of Python.
+        visited: set[int] = {id(self)}
+        stack = [iter(self.referenced_rules)]
+        while stack:
+            rule_ref = next(stack[-1], None)
+            if rule_ref is None:
+                stack.pop()
+                continue
             rule = rule_ref.rule
+            if id(rule) in visited:
+                continue
+            visited.add(id(rule))
             if isinstance(rule, SigmaCorrelationRule):
                 if include_correlations:
                     rules.append(rule)
-                rules.extend(rule.flatten_rules(include_correlations))
+                stack.append(iter(rule.referenced_rules))
             else:
                 rules.append(rule)
         return rules

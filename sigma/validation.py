@@ -119,6 +119,10 @@ class SigmaValidator:
             raise SigmaValidatorConfigurationParsingError(
                 f"Error in parsing of a Sigma validation configuration file: {str(e)}"
             ) from e
+        except RecursionError:  # the YAML parser calls itself for each nesting level
+            raise SigmaValidatorConfigurationParsingError(
+                "Sigma validation configuration file is nested too deeply to be parsed"
+            ) from None
 
     def validate_rule(self, rule: SigmaRule) -> list[SigmaValidationIssue]:
         """

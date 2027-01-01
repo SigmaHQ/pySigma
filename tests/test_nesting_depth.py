@@ -34,7 +34,9 @@ from sigma.exceptions import (
     SigmaDetectionError,
     SigmaError,
     SigmaFilterError,
+    SigmaPipelineParsingError,
     SigmaRuleLocation,
+    SigmaValidatorConfigurationParsingError,
 )
 from sigma.filters import SigmaFilter
 from sigma.policy import SigmaPolicy
@@ -42,6 +44,7 @@ from sigma.policy.regex_engine import PythonRegexEngine
 from sigma.processing.pipeline import ProcessingPipeline
 from sigma.rule import SigmaRule
 from sigma.rule.base import MAX_NESTING_DEPTH, check_alias_expansion
+from sigma.validation import SigmaValidator
 
 SOURCE = SigmaRuleLocation(Path("rule.yml"))
 YAML_DEPTH_ERROR = "YAML structure is nested more than 50 levels deep"
@@ -479,6 +482,9 @@ def test_long_chain_of_correlation_rules_loaded_in_reference_order() -> None:
     documents.append({**yaml.safe_load(GOOD_RULE), "name": "r0"})
     collection = SigmaCollection.from_dicts(documents)
     assert [rule.name for rule in collection.rules] == [f"r{i}" for i in range(count + 1)]
+    queries, errors = convert(collection)
+    assert len(queries) == 1
+    assert errors == []
 
 
 def test_references_of_referenced_rule_keep_their_order() -> None:
@@ -689,3 +695,15 @@ def test_deep_pipeline_rejected() -> None:
     """Pipeline definitions pass through the same check of the parsed document."""
     with pytest.raises(SigmaError, match=YAML_DEPTH_ERROR):
         ProcessingPipeline.from_dict({"name": "Test", "vars": {"v": lists(49)}})
+
+
+def test_pipeline_too_deep_for_parser() -> None:
+    with pytest.raises(SigmaPipelineParsingError, match="nested too deeply to be parsed"):
+        ProcessingPipeline.from_yaml(f"vars: {flow_lists(1000)}")
+
+
+def test_validator_configuration_too_deep_for_parser() -> None:
+    with pytest.raises(
+        SigmaValidatorConfigurationParsingError, match="nested too deeply to be parsed"
+    ):
+        SigmaValidator.from_yaml(f"validators: {flow_lists(1000)}", {})

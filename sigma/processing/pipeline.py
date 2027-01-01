@@ -980,6 +980,10 @@ class ProcessingPipeline:
             raise SigmaPipelineParsingError(
                 f"Error in parsing of a Sigma processing pipeline: {str(e)}"
             ) from e
+        except RecursionError:  # the YAML parser calls itself for each nesting level
+            raise SigmaPipelineParsingError(
+                "Sigma processing pipeline is nested too deeply to be parsed"
+            ) from None
         return cls.from_dict(
             parsed_pipeline,
             policy=policy,

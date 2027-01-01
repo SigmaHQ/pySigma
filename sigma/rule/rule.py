@@ -45,7 +45,8 @@ class SigmaRule(SigmaRuleBase, ProcessingItemTrackingMixin):
             collect_errors,
             source,
             sigma_exceptions.SigmaDetectionError,
-        ) or cls.document_error(rule, collect_errors, source)
+            policy,
+        ) or cls.document_error(rule, collect_errors, source, policy=policy)
         if document_error is not None:
             return cls(
                 logsource=EmptyLogSource(),

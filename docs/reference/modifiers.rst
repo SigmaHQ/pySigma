@@ -17,7 +17,8 @@ protect against rules that exhaust memory or CPU time:
 
 * The ``windash`` and ``base64offset`` modifiers expand each value into multiple values and can
   only be applied once per value. A repeated modifier raises a ``SigmaModifierError``. ``windash``
-  also expands at most three dash occurrences per value.
+  also expands at most ``max_windash_dashes`` dash occurrences per value (setting of the
+  :doc:`SigmaPolicy </guides/sigma_policy>`, default 3).
 * The modifiers of a detection item may add at most ``max_modifier_growth`` characters to the
   total length of its string values (default 100,000, including the values of expansions). The
   growth is checked while the values are expanded, so that a modifier chain over many values is

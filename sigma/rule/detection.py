@@ -627,7 +627,9 @@ class SigmaDetections:
                 "Sigma rule condition must be a string or a list of strings", source=source
             )
 
-        check_alias_expansion(detections, sigma_exceptions.SigmaDetectionError, source)
+        check_alias_expansion(
+            detections, sigma_exceptions.SigmaDetectionError, source, policy=policy
+        )
         with regex_check_scope(policy):
             parsed_detections = {
                 name: SigmaDetection.from_definition(definition, source, policy)

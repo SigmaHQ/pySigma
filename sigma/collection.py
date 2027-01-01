@@ -140,16 +140,23 @@ class SigmaCollection:
         ordered: list[SigmaRule | SigmaCorrelationRule] = []
         placed: set[int] = set()
 
-        def place(rule: SigmaRule | SigmaCorrelationRule) -> None:
-            if id(rule) in placed:
-                return
-            placed.add(id(rule))
-            for referenced in refers_to.get(id(rule), []):
-                place(referenced)
-            ordered.append(rule)
-
-        for rule in rules:
-            place(rule)
+        # Depth-first walk with a stack instead of recursion, because a chain of rules that refer to
+        # each other can be longer than the recursion limit of Python. Each entry is a rule and an
+        # iterator over the rules it refers to that still have to be placed before it.
+        for first in rules:
+            if id(first) in placed:
+                continue
+            placed.add(id(first))
+            stack = [(first, iter(refers_to.get(id(first), [])))]
+            while stack:
+                rule, remaining = stack[-1]
+                referenced = next(remaining, None)
+                if referenced is None:
+                    ordered.append(rule)
+                    stack.pop()
+                elif id(referenced) not in placed:
+                    placed.add(id(referenced))
+                    stack.append((referenced, iter(refers_to.get(id(referenced), []))))
         return ordered
 
     @classmethod
@@ -247,7 +254,9 @@ class SigmaCollection:
                     raise not_a_mapping
             else:
                 try:  # reject alias bombs before global/repeat merging walks the document
-                    rule_size = check_alias_expansion(rule, SigmaCollectionError, source)
+                    rule_size = check_alias_expansion(
+                        rule, SigmaCollectionError, source, policy=policy
+                    )
                 except SigmaCollectionError as expansion_error:
                     if collect_errors:
                         errors.append(expansion_error)
@@ -261,8 +270,12 @@ class SigmaCollection:
                                 rule,
                                 collect_errors,
                                 source,
+                                policy=policy,
                             )
                         )
+                        # The policy is only needed for parsing. It isn't kept in the rule, because
+                        # policies with the RE2 engine can't be copied with copy.deepcopy.
+                        parsed_correlation_rule.policy = None
                         parsed_rules.append(parsed_correlation_rule)
                         errors.extend(parsed_correlation_rule.errors)  # Propagate errors from rule
                     elif "filter" in rule:  # filter - no global rule merge
@@ -345,9 +358,23 @@ class SigmaCollection:
         in the errors property individually for each Sigma rule and the whole SigmaCollection.
 
         If collect_filters is set, filters are only collected in the collection but not yet applied to the rules.
+
+        A document that is nested more levels deep than max_yaml_depth of the policy allows is
+        rejected with a SigmaCollectionError and the other documents are loaded if collect_errors
+        is set. If the nesting is too deep for the YAML parser itself, none of the documents can
+        be loaded: the SigmaCollectionError is raised or the only content of the collection.
         """
+        try:
+            documents = list(yaml.safe_load_all(yaml_str))
+        except RecursionError:  # the YAML parser calls itself for each nesting level
+            nesting_error = SigmaCollectionError(
+                "YAML is nested too deeply to be parsed", source=source
+            )
+            if not collect_errors:
+                raise nesting_error from None
+            return cls(init_rules=[], errors=[nesting_error])
         return cls.from_dicts(
-            list(yaml.safe_load_all(yaml_str)),
+            documents,
             collect_errors,
             source,
             collect_filters,

@@ -22,7 +22,7 @@ from pyparsing import (
 from abc import ABC
 
 import sigma.exceptions as sigma_exceptions
-from sigma.conditions import unwrap_parse_result_operand
+from sigma.conditions import condition_depth, unwrap_parse_result_operand
 from sigma.exceptions import SigmaRuleLocation, SigmaTimespanError
 from sigma.processing.tracking import ProcessingItemTrackingMixin
 from sigma.rule import EnumLowercaseStringMixin, SigmaRule, SigmaRuleBase
@@ -278,6 +278,10 @@ class SigmaExtendedCorrelationCondition:
     """
     Extended correlation condition supporting boolean expressions with 'and', 'or', and 'not' operators.
     Uses pyparsing to parse the condition string into a structured representation.
+
+    The nesting depth of the operators isn't limited here: SigmaCorrelationRule.from_dict checks it
+    when a correlation rule is loaded. A condition that is created directly in Python is trusted. If
+    it is nested very deeply, further steps like the conversion can raise a RecursionError.
     """
 
     expression: str
@@ -295,6 +299,11 @@ class SigmaExtendedCorrelationCondition:
                 f"Failed to parse extended condition expression: {str(e)}",
                 source=self.source,
             )
+        except RecursionError:  # most pyparsing versions call themselves for each nesting level
+            raise sigma_exceptions.SigmaCorrelationConditionError(
+                "Extended condition expression is nested too deeply to be parsed",
+                source=self.source,
+            ) from None
 
     @classmethod
     def parse(cls, expression: str) -> CorrelationConditionItem | SigmaRuleReference:
@@ -600,7 +609,7 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
         policy: "SigmaPolicy | None" = None,
     ) -> Self:
         document_error = cls.document_error(
-            rule, collect_errors, source, sigma_exceptions.SigmaCorrelationRuleError
+            rule, collect_errors, source, sigma_exceptions.SigmaCorrelationRuleError, policy
         )
         if document_error is not None:
             return cls(rules=[], errors=[document_error], source=source)
@@ -765,10 +774,25 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
                     )
                 else:
                     # Extended condition - parse as SigmaExtendedCorrelationCondition
+                    from sigma.policy import default_policy
+
                     try:
-                        condition = SigmaExtendedCorrelationCondition(
+                        extended_condition = SigmaExtendedCorrelationCondition(
                             condition_value, source=source
                         )
+                        # Checked before anything else walks the parse tree, because these steps
+                        # call themselves for each level.
+                        depth = condition_depth(
+                            extended_condition.parsed, (CorrelationConditionItem,)
+                        )
+                        limit = (policy or default_policy).max_condition_depth
+                        if limit is not None and depth > limit:
+                            raise sigma_exceptions.SigmaCorrelationConditionError(
+                                f"Extended condition expression is nested more than {limit} levels"
+                                + " deep",
+                                source=source,
+                            )
+                        condition = extended_condition
                     except sigma_exceptions.SigmaCorrelationConditionError as e:
                         errors.append(e)
             else:

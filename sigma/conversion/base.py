@@ -41,6 +41,7 @@ from sigma.exceptions import (
     SigmaFeatureNotSupportedByBackendError,
     SigmaValueError,
 )
+from sigma.policy import SigmaPolicy
 from sigma.policy.regex_check import regex_check_scope
 from sigma.processing.pipeline import ProcessingPipeline
 from sigma.rule import SigmaRule
@@ -234,6 +235,11 @@ class Backend(ABC):
             )
         ]
         return self.finalize(queries, output_format or self.default_format)
+
+    def _pipeline_policy(self) -> SigmaPolicy | None:
+        """Policy of the processing pipeline used for the conversion, None if there is none yet."""
+        pipeline: ProcessingPipeline | None = getattr(self, "last_processing_pipeline", None)
+        return None if pipeline is None else pipeline.resolve_policy()
 
     def convert_rule(
         self,
@@ -2400,7 +2406,10 @@ class TextQueryBackend(Backend):
     ) -> str | DeferredQueryExpression:
         """Conversion of field is null expression value expressions"""
         if isinstance(cond.value, SigmaQueryExpression):
-            return cond.value.finalize(field=self.escape_and_quote_field(cond.field))
+            return cond.value.finalize(
+                field=self.escape_and_quote_field(cond.field),
+                policy=self._pipeline_policy(),
+            )
         else:
             raise TypeError(f"Expected SigmaQueryExpression for cond.value, got {type(cond.value)}")
 
@@ -2456,7 +2465,7 @@ class TextQueryBackend(Backend):
         cond_value = cond.value
         if not isinstance(cond_value, SigmaQueryExpression):
             raise TypeError(f"Expected SigmaQueryExpression for cond.value, got {type(cond_value)}")
-        return cond_value.finalize()
+        return cond_value.finalize(policy=self._pipeline_policy())
 
     def convert_condition(
         self,

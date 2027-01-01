@@ -73,7 +73,10 @@ class BasePlaceholderTransformation(ValueTransformation, PlaceholderIncludeExclu
         if isinstance(val, (SigmaString, SigmaRegularExpression)) and val.contains_placeholder(
             self.include, self.exclude
         ):
-            return val.replace_placeholders(self.placeholder_replacements_base)
+            return val.replace_placeholders(
+                self.placeholder_replacements_base,
+                policy=None if self._pipeline is None else self._pipeline.resolve_policy(),
+            )
         else:
             return None
 

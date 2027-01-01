@@ -4,7 +4,7 @@ import os
 import platform
 
 import pytest
-from jinja2.exceptions import SecurityError
+from jinja2.exceptions import SecurityError, UndefinedError
 
 from sigma.backends.test import TextQueryTestBackend
 from sigma.collection import SigmaCollection
@@ -84,15 +84,14 @@ def test_template_pipeline_classmethod_call_blocked(tmp_path, rule_collection, s
             ]
         }
     )
-    # The call is blocked either at the call site (is_safe_callable) or, with the attribute-access
-    # hardening, already when the live-object method is obtained as a value (is_safe_attribute).
-    with pytest.raises(SecurityError, match="unsafe|not safely callable"):
+    # The template only gets the data of the pipeline, which has no methods.
+    with pytest.raises(UndefinedError, match="no attribute 'from_yaml'"):
         convert(pipeline, rule_collection)
     assert not marker.exists()
 
 
 def test_indirect_context_call_postprocessing_blocked(tmp_path, rule_collection):
-    """Regression: Context.call gadget must not bypass is_safe_callable in postprocessing."""
+    """Regression: Context.call gadget must not be reachable in postprocessing."""
     marker = tmp_path / "pwned"
     pipeline = ProcessingPipeline.from_dict(
         {
@@ -106,13 +105,13 @@ def test_indirect_context_call_postprocessing_blocked(tmp_path, rule_collection)
             ]
         }
     )
-    with pytest.raises(SecurityError):
+    with pytest.raises(UndefinedError, match="no attribute 'postprocessing_items'"):
         convert(pipeline, rule_collection)
     assert not marker.exists()
 
 
 def test_indirect_context_call_finalizer_blocked(tmp_path, rule_collection):
-    """Regression: Context.call gadget must not bypass is_safe_callable in finalizers."""
+    """Regression: Context.call gadget must not be reachable in finalizers."""
     marker = tmp_path / "pwned"
     pipeline = ProcessingPipeline.from_dict(
         {
@@ -126,7 +125,7 @@ def test_indirect_context_call_finalizer_blocked(tmp_path, rule_collection):
             ]
         }
     )
-    with pytest.raises(SecurityError):
+    with pytest.raises(UndefinedError, match="no attribute 'finalizers'"):
         convert(pipeline, rule_collection)
     assert not marker.exists()
 
@@ -137,10 +136,28 @@ def test_indirect_context_call_finalizer_blocked(tmp_path, rule_collection):
         "{{ rule.to_dict() }}",
         "{{ pipeline.field_was_processed_by('fieldA', 'x') }}",
         "{{ pipeline.apply(rule) }}",
-        "{{ rule.__class__.from_yaml }}",
+        "{{ rule.source.path.write_text('x') }}",
     ],
 )
-def test_template_live_object_methods_blocked(rule_collection, template):
+def test_template_live_object_methods_not_available(rule_collection, template):
+    pipeline = ProcessingPipeline.from_dict(
+        {"postprocessing": [{"type": "template", "template": template}]}
+    )
+    with pytest.raises(UndefinedError):
+        convert(pipeline, rule_collection)
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "{{ rule.__class__.from_yaml }}",
+        "{{ rule.title.__class__.__mro__ }}",
+        "{{ rule.status.__new__.__globals__ }}",  # string type defined by pySigma
+        "{{ (rule.status | attr('__class__')).__mro__ }}",
+        "{{ '{0.__class__.__mro__}'.format(rule.status) }}",
+    ],
+)
+def test_template_internal_attributes_of_data_blocked(rule_collection, template):
     pipeline = ProcessingPipeline.from_dict(
         {"postprocessing": [{"type": "template", "template": template}]}
     )
@@ -150,19 +167,35 @@ def test_template_live_object_methods_blocked(rule_collection, template):
 
 @pytest.mark.parametrize("section", ["postprocessing", "finalizers"])
 def test_template_callable_smuggled_into_stdlib_sort_blocked(rule_collection, section):
-    """A bound method of a live object must not be obtainable as a value and smuggled into a
-    stdlib callable that invokes it without consulting is_safe_callable.
-
-    ``list.sort(key=...)`` calls its key argument internally (in C), bypassing the direct-call
-    check. Combined with attribute traversal to a live-object method (e.g. a pathlib.Path's
-    ``write_text`` reached via ``rule.source.path``), this is an arbitrary file write / RCE. The
-    attribute-access hardening blocks obtaining the bound method as a value in the first place.
+    """``list.sort(key=...)`` calls its key argument internally, bypassing the call check of the
+    sandbox. There must be no bound method of a pySigma object that can be passed to it.
     """
-    # pipeline is a live object in both the postprocessing and the finalizer context.
     template = "{{ ['x'].sort(key=pipeline.resolve_policy) }}"
     pipeline = ProcessingPipeline.from_dict({section: [{"type": "template", "template": template}]})
-    with pytest.raises(SecurityError, match="unsafe"):
+    with pytest.raises(UndefinedError, match="no attribute 'resolve_policy'"):
         convert(pipeline, rule_collection)
+
+
+def test_template_callable_of_rule_source_smuggled_into_sort_blocked(tmp_path):
+    rule_path = tmp_path / "rule.yml"
+    rule = (
+        "title: Test\nlogsource:\n  category: test\n"
+        "detection:\n  sel:\n    fieldA: value\n  condition: sel\n"
+    )
+    rule_path.write_text(rule)
+    pipeline = ProcessingPipeline.from_dict(
+        {
+            "postprocessing": [
+                {
+                    "type": "template",
+                    "template": "{{ ['pwned'].sort(key=rule.source.path.write_text) }}",
+                }
+            ]
+        }
+    )
+    with pytest.raises(UndefinedError, match="no attribute 'write_text'"):
+        convert(pipeline, SigmaCollection.load_ruleset([rule_path]))
+    assert rule_path.read_text() == rule
 
 
 def test_template_legitimate_usage(rule_collection):
@@ -265,15 +298,29 @@ def test_template_path_allowed_with_external_sources_opt_in(secret_dir, rule_col
     assert convert(pipeline, rule_collection) == ["SECRET=hunter2"]
 
 
-def test_simple_template_globals_traversal_blocked(rule_collection, monkeypatch):
+@pytest.mark.parametrize(
+    "template, error, match",
+    [
+        (  # methods of the pipeline object aren't available
+            "{pipeline.set_pipeline.__globals__[os].environ[PS_SECRET]}",
+            SigmaConfigurationError,
+            "no attribute 'set_pipeline'",
+        ),
+        (  # the string type of the status is defined by pySigma
+            "{rule.status.__new__.__globals__}",
+            SigmaSecurityError,
+            "unsafe",
+        ),
+    ],
+)
+def test_simple_template_globals_traversal_blocked(
+    rule_collection, monkeypatch, template, error, match
+):
     monkeypatch.setenv("PS_SECRET", "envsecret42")
-    pipeline = ProcessingPipeline.from_yaml(
-        "postprocessing:\n  - type: simple_template\n"
-        '    template: "{pipeline.set_pipeline.__globals__[os].environ[PS_SECRET]}"\n'
+    pipeline = ProcessingPipeline.from_dict(
+        {"postprocessing": [{"type": "simple_template", "template": template}]}
     )
-    # Blocked either at __globals__ access or, with the attribute-access hardening, already when
-    # the bound method 'set_pipeline' of the live pipeline object is obtained as a value.
-    with pytest.raises(SigmaSecurityError, match="unsafe|__globals__"):
+    with pytest.raises(error, match=match):
         convert(pipeline, rule_collection)
 
 

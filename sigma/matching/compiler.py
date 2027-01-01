@@ -62,6 +62,8 @@ class MatchCompiler:
         import sigma.policy as _policy
 
         self.policy: "SigmaPolicy" = policy or _policy.default_policy
+        # Compiled patterns. Rules can use the same pattern many times, e.g. with YAML aliases.
+        self._patterns: dict[tuple[str, int], RegexPattern] = {}
 
     @property
     def _engine(self) -> "RegexEngine":
@@ -74,9 +76,12 @@ class MatchCompiler:
             SigmaRegularExpressionError: if the engine rejects the pattern, e.g. because it is
                 invalid or exceeds a limit of the engine.
         """
+        key = (pattern, int(flags))
+        if key in self._patterns:
+            return self._patterns[key]
         engine = self._engine
         try:
-            return engine.compile(pattern, flags)
+            return self._patterns.setdefault(key, engine.compile(pattern, flags))
         except engine.error as error:
             raise SigmaRegularExpressionError(
                 f"Regular expression '{pattern}' is invalid: {error}"

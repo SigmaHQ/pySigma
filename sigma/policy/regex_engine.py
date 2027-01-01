@@ -36,6 +36,17 @@ class RegexEngine(ABC):
     def compile(self, pattern: str, flags: int = 0) -> RegexPattern:
         """Compile a regex pattern and return a compiled pattern object."""
 
+    def check(self, pattern: str, flags: int = 0, budget: int | None = None) -> int:
+        """
+        Raise :attr:`error` if the engine rejects the pattern. Return the size that counts against
+        the max_regex_program_size limit of the policy, or 0 if compiling the pattern is cheap.
+        *budget* is the rest of this limit, None means no limit. An engine that supports the limit
+        rejects patterns that aren't cheap if nothing is left. This default implementation compiles
+        the pattern and doesn't support the limit.
+        """
+        self.compile(pattern, flags)
+        return 0
+
     @property
     @abstractmethod
     def error(self) -> type[Exception]:
@@ -69,6 +80,13 @@ _MAX_MAX_MEM_EXPONENT = 62  # max_mem must be less than 2**62
 # max_pattern_length is only compared with the length of a pattern here and never reaches RE2,
 # so its upper limit is just that of a signed 64-bit integer.
 _MAX_PATTERN_LENGTH_EXPONENT = 63
+
+# Patterns that compile with this memory budget are cheap and aren't counted by
+# RE2RegexEngine.check. It allows programs of roughly 1,000 instructions, which compile in about a
+# millisecond at most. The time grows with the square of the size: patterns that need the default
+# budget of 512 KiB can take half a second. 99% of the patterns in the SigmaHQ rules have
+# programs of about 100 instructions or less.
+_CHEAP_MAX_MEM = 16 * 1024
 
 
 def _check_limit(name: str, value: object, minimum: int, exponent: int) -> int:
@@ -104,8 +122,8 @@ class RE2RegexEngine(RegexEngine):
       has many counted repetitions can run more slowly, because RE2 falls back to a slower
       matching method when the memory for its faster one runs out.
 
-    The limits apply to each pattern on its own, so a rule with many patterns takes time in
-    proportion to the total length of its patterns.
+    The limits apply to each pattern on its own. The policy setting max_regex_program_size limits
+    the total size of the large patterns in a collection of rules, see :meth:`check`.
 
     A pattern over either limit is rejected as invalid: :meth:`compile` raises :attr:`error`.
     *max_mem* must be an integer of at least 4,096 and less than 2**62, and *max_pattern_length*
@@ -149,7 +167,8 @@ class RE2RegexEngine(RegexEngine):
     def __hash__(self) -> int:
         return hash((type(self), self._max_mem, self._max_pattern_length))
 
-    def compile(self, pattern: str, flags: int = 0) -> RegexPattern:
+    def _prepare(self, pattern: str, flags: int) -> str:
+        """Add the flags to the pattern and reject it if it is too long."""
         # RE2's Python binding doesn't accept Python re int-flags as a positional arg;
         # embed them as inline flags instead, which RE2 supports natively.
         import re
@@ -163,23 +182,62 @@ class RE2RegexEngine(RegexEngine):
                 f"pattern is {len(pattern)} characters long, longer than the limit of "
                 f"{self._max_pattern_length} characters (max_pattern_length)"
             )
+        return pattern
+
+    def _compile(self, pattern: str, max_mem: int) -> Any:
+        """Compile a prepared pattern with the given memory budget."""
         options = self._re2.Options()
-        options.max_mem = self._max_mem
+        options.max_mem = max_mem
         # A low memory budget would otherwise make RE2 write a line to stderr for each search
         # that exceeds it.
         options.log_errors = False
+        return self._re2.compile(pattern, options)
+
+    @staticmethod
+    def _is_too_large(exc: Exception) -> bool:
+        """Return True if RE2 rejected a pattern because of its memory budget."""
+        message = exc.args[0] if exc.args else ""
+        if isinstance(message, bytes):
+            message = message.decode("utf-8", errors="replace")
+        return isinstance(message, str) and message.startswith("pattern too large")
+
+    def _compile_limited(self, pattern: str) -> Any:
+        """Compile a prepared pattern with the memory budget of this engine."""
         try:
-            return cast(RegexPattern, self._re2.compile(pattern, options))
+            return self._compile(pattern, self._max_mem)
         except self._re2.error as exc:
-            message = exc.args[0] if exc.args else ""
-            if isinstance(message, bytes):
-                message = message.decode("utf-8", errors="replace")
-            if isinstance(message, str) and message.startswith("pattern too large"):
+            if self._is_too_large(exc):
                 raise self._re2.error(
                     "pattern needs more memory to compile than the limit of "
                     f"{self._max_mem} bytes (max_mem)"
                 ) from exc
             raise
+
+    def compile(self, pattern: str, flags: int = 0) -> RegexPattern:
+        return cast(RegexPattern, self._compile_limited(self._prepare(pattern, flags)))
+
+    def check(self, pattern: str, flags: int = 0, budget: int | None = None) -> int:
+        """
+        Raise :attr:`error` if the pattern is invalid or exceeds a limit. Return the number of
+        instructions of its compiled program, or 0 if it is small. If *budget* is 0, only small
+        patterns are accepted.
+        """
+        prepared = self._prepare(pattern, flags)
+        if self._max_mem <= _CHEAP_MAX_MEM:
+            self._compile_limited(prepared)
+            return 0
+        try:
+            self._compile(prepared, _CHEAP_MAX_MEM)
+            return 0
+        except self._re2.error as exc:
+            if not self._is_too_large(exc):
+                raise
+        if budget is not None and budget <= 0:
+            raise self._re2.error(
+                "the large regular expressions checked together with this one exceed the limit "
+                "for their total size (max_regex_program_size)"
+            )
+        return int(self._compile_limited(prepared).programsize)
 
     @property
     def error(self) -> type[Exception]:

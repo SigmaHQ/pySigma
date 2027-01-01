@@ -445,7 +445,9 @@ RULE_EXPANSION_LIMITS = (
     "max_modifier_growth",
 )
 OUTPUT_LIMITS = ("max_query_size", "max_output_size")
-ALL_LIMITS = RULE_GROWTH_LIMITS + RULE_EXPANSION_LIMITS + OUTPUT_LIMITS
+ALL_LIMITS = (
+    RULE_GROWTH_LIMITS + RULE_EXPANSION_LIMITS + OUTPUT_LIMITS + ("max_regex_program_size",)
+)
 
 
 def test_rule_growth_limit_defaults_in_profiles() -> None:
@@ -528,7 +530,7 @@ def test_stricter_limit(a: int | None, b: int | None, expected: int | None) -> N
 
 def test_policy_limit_fields() -> None:
     assert SigmaPolicy.limit_fields == ALL_LIMITS
-    assert len(set(SigmaPolicy.limit_fields)) == 8
+    assert len(set(SigmaPolicy.limit_fields)) == 9
 
 
 @pytest.mark.parametrize(

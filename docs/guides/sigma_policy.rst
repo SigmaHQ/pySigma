@@ -52,8 +52,7 @@ Settings
 
    ``RE2RegexEngine`` has two limits that bound the time and memory needed to compile each
    pattern, for example a pattern with many counted repetitions like ``a{1,1000}``. They apply to
-   each pattern on its own, so a rule with many patterns takes time in proportion to the total
-   length of its patterns.
+   each pattern on its own, ``max_regex_program_size`` below limits all patterns together.
 
    * ``max_pattern_length`` is the longest pattern in characters that is compiled. Defaults to
      4,096. When the matcher compiles a ``|re`` value, the count includes the inline flags (like
@@ -153,8 +152,25 @@ Settings
    finalizer checks the resulting size before it concatenates. Defaults to 100,000,000. ``None``
    disables the limit. The value must be a positive integer or ``None``.
 
+``max_regex_program_size``
+   Maximum total size of the large regular expressions that are checked while rules are loaded,
+   measured in instructions of the compiled RE2 programs. Defaults to 250,000, which takes a few
+   seconds to compile at most. Only patterns that need more than 16 KiB of memory to compile are
+   counted, which is the case from roughly 1,000 instructions. Ordinary patterns are much smaller
+   and are still accepted after the limit is reached; further large ones are rejected as invalid
+   regular expressions. The pattern that reaches the limit is still accepted. Each distinct
+   pattern is compiled and counted only once, no matter how often YAML aliases or the ``repeat``
+   collection action use it.
+
+   The limit applies to all rules of one call of ``SigmaCollection.from_dicts`` or ``from_yaml``,
+   to each file loaded by ``load_ruleset``, and to a rule or filter that is loaded on its own. It
+   is read from the policy that the rules are parsed with. Patterns that a processing pipeline
+   creates in a rule, e.g. by replacing placeholders, are limited for each converted rule by the
+   policy of the pipeline. ``None`` disables the limit. The value must be a positive integer or
+   ``None``. ``PythonRegexEngine`` doesn't support this limit.
+
 If two pipelines with different policies are added, the stricter limit wins: the smaller value is
-used for each of the eight policy limits above independently and ``None`` (no limit) counts as
+used for each of the nine policy limits above independently and ``None`` (no limit) counts as
 infinity, so ``None`` and 500 result in 500 and 100 and 500 in 100. This doesn't depend on the
 order of the pipelines. Policy differences in other settings are handled as before. Two
 ``RE2RegexEngine`` objects with different ``max_mem`` or ``max_pattern_length`` are different

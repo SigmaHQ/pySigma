@@ -9,6 +9,9 @@ from typing import Any
 # Escape sequence in a JSON string
 _JSON_ESCAPE = re.compile(r"\\(?:u[0-9a-f]{4}|.)")
 
+# What json.dumps escapes with ensure_ascii=False, by escape sequence
+_JSON_UNESCAPED = {json.dumps(char)[1:-1]: char for char in [*map(chr, range(32)), '"', "\\"]}
+
 
 @dataclass(frozen=True)
 class EventLogSource:
@@ -52,7 +55,7 @@ class Event:
             return self.raw
         if self._raw_cache is None:
             self._raw_cache = _JSON_ESCAPE.sub(
-                lambda escape: str(json.loads(f'"{escape[0]}"')),
+                lambda escape: _JSON_UNESCAPED[escape[0]],
                 json.dumps(self.data, ensure_ascii=False),
             )
         return self._raw_cache

@@ -239,7 +239,7 @@ def test_long_flat_condition_accepted() -> None:
 
 def test_condition_too_deep_for_parser(monkeypatch: pytest.MonkeyPatch) -> None:
     """
-    pyparsing 3.3.3 parses nested conditions without recursion, others raise RecursionError. The
+    Some pyparsing versions parse nested conditions without recursion, others raise RecursionError. The
     parser is replaced to get the same error with every version.
     """
 
@@ -420,10 +420,10 @@ def test_depth_of_correlation_condition_created_in_python_not_limited() -> None:
     assert condition_depth(condition.parsed, (CorrelationConditionItem,)) == 51
 
 
-# SigmaExtendedCorrelationCondition can be used and subclassed as in pySigma 2.5.0
+# The depth limit must not change how SigmaExtendedCorrelationCondition is used and subclassed
 
 
-def test_extended_correlation_condition_signature_of_pysigma_2_5_0() -> None:
+def test_extended_correlation_condition_public_signature() -> None:
     cls = SigmaExtendedCorrelationCondition
     assert list(inspect.signature(cls).parameters) == ["expression", "source"]
     assert list(inspect.signature(cls.__post_init__).parameters) == ["self"]

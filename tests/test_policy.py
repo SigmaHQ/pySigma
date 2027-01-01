@@ -543,7 +543,7 @@ def test_stricter_limit(a: int | None, b: int | None, expected: int | None) -> N
     assert stricter_limit(a, b) == expected
 
 
-def test_policy_positional_arguments_of_pysigma_2_5_0() -> None:
+def test_policy_new_fields_keep_positional_arguments() -> None:
     engine = PythonRegexEngine()
     policy = SigmaPolicy(engine, True, ("/x",), True, 1, 2, 3, 4, 5, 6, 7, 8)
     assert policy == SigmaPolicy(

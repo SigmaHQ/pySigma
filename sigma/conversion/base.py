@@ -148,6 +148,9 @@ class Backend(ABC):
     in_expressions_allow_wildcards: ClassVar[bool] = (
         False  # Values in list can contain wildcards. If set to False (default) only plain values are converted into in-expressions.
     )
+    in_expressions_allow_cased: ClassVar[bool] = (
+        False  # In-expression can match case-sensitive values (cased modifier). If set to False (default) such values are converted into separate conditions.
+    )
 
     # not exists: convert as "not exists-expression" or as dedicated expression
     explicit_not_exists_expression: ClassVar[bool] = False
@@ -395,6 +398,12 @@ class Backend(ABC):
 
         # All argument values must be strings or numbers
         if not all([isinstance(arg.value, (SigmaString, SigmaNumber)) for arg in args]):
+            return False
+
+        # The in-expression doesn't distinguish case-sensitive (cased modifier) from other values. Use it
+        # for them only if the backend allows it and never for a mix of both.
+        cased = [isinstance(arg.value, SigmaCasedString) for arg in args]
+        if any(cased) and not (self.in_expressions_allow_cased and all(cased)):
             return False
 
         # SigmaTimestampPart is a SigmaNumber, but must be compared with a part of the field value. An

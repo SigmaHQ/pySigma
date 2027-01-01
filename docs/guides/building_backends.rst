@@ -169,6 +169,9 @@ Here are the most important categories:
 * ``convert_or_as_in``: Convert OR-linked same-field values to in-expressions.
 * ``convert_and_as_in``: Convert AND-linked same-field values to in-expressions.
 * ``in_expressions_allow_wildcards``: Allow wildcards in in-expressions.
+* ``in_expressions_allow_cased``: Allow lists of case-sensitive values (``cased`` modifier) in
+  in-expressions. Set it only if the in-expression generated for them is case-sensitive. By default
+  such values are converted into separate conditions.
 * ``field_in_list_expression``: Format string with ``{field}``, ``{op}``, ``{list}``.
 * ``or_in_operator``: Operator string for OR in-expressions (e.g., ``"in"``).
 * ``and_in_operator``: Operator string for AND in-expressions (e.g., ``"contains-all"``).

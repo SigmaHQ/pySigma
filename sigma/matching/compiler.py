@@ -115,9 +115,11 @@ class MatchCompiler:
             expr = "(" + " or ".join(parts) + ")"
 
         # The flat variant evaluates the field comparisons directly on the event data.
-        flat_expr = expr
-        for wrapped, expression in closures.pop("_wrapped"):
-            flat_expr = flat_expr.replace(wrapped, expression)
+        # Markers contain NUL characters, which repr() always escapes. Therefore, field names and
+        # values from the rule can't contain a marker.
+        variants = closures.pop("_wrapped")
+        flat_expr = _MARKER_RE.sub(lambda m: variants[int(m[1])][1], expr)
+        expr = _MARKER_RE.sub(lambda m: variants[int(m[1])][0], expr)
 
         func_code = (
             f"def _match_flat(data, raw):\n    return {flat_expr}\n"
@@ -164,8 +166,7 @@ class MatchCompiler:
             closures["_field_exists"] = _field_exists
             lookup = f"_field_exists(data, {field_name!r})"
             wrapped = f"({lookup})" if value.exists else f"(not {lookup})"
-            closures["_wrapped"].append((wrapped, expression))
-            return wrapped
+            return _add_variants(closures, wrapped, expression)
         predicate = f"_field_{len(closures)}"
         closures[predicate] = _compile_predicate(expression, closures)
         closures["_match_values"] = _match_values
@@ -176,8 +177,7 @@ class MatchCompiler:
         wrapped = (
             f"({expression} if {fast_path} else _match_values(data, {field_name!r}, {predicate}))"
         )
-        closures["_wrapped"].append((wrapped, expression))
-        return wrapped
+        return _add_variants(closures, wrapped, expression)
 
     def _compile_field_value(self, field_name: str, value: Any, closures: dict[str, Any]) -> str:
         if isinstance(value, SigmaNull):
@@ -221,8 +221,7 @@ class MatchCompiler:
             closures[predicate] = _compile_predicate(expression, closures)
             closures["_match_field_reference"] = _match_field_reference
             wrapped = f"_match_field_reference(data, {field_name!r}, {ref_field!r}, {predicate})"
-            closures["_wrapped"].append((wrapped, expression))
-            return wrapped
+            return _add_variants(closures, wrapped, expression)
 
         elif isinstance(value, SigmaCompareExpression):
             num_val = value.number.number
@@ -386,6 +385,15 @@ class MatchCompiler:
     def _unsupported(self, message: str) -> str:
         """Raise an error for a detection item that can't be matched."""
         raise SigmaFeatureNotSupportedByBackendError(f"Matching: {message}")
+
+
+_MARKER_RE = re.compile("\x00([0-9]+)\x00")
+
+
+def _add_variants(closures: dict[str, Any], nested: str, flat: str) -> str:
+    """Register the nested and flat variant of an expression and return a marker for them."""
+    closures["_wrapped"].append((nested, flat))
+    return f"\x00{len(closures['_wrapped']) - 1}\x00"
 
 
 def _present(field_name: str, expression: str) -> str:

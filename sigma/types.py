@@ -754,8 +754,10 @@ class SigmaNumber(SigmaType):
     def __post_init__(self, init_number: Any) -> None:
         try:  # Only use float number if it can't be represented as int.
             if isinstance(init_number, str):
-                try:  # Parse as int first, because float rounds large integers.
-                    init_number = int(init_number)
+                # Parse whole numbers as int, also if written like "42.0": float() rounds large ones.
+                whole, _, fraction = init_number.strip().partition(".")
+                try:
+                    init_number = int(init_number if fraction.strip("0") else whole)
                 except ValueError:
                     init_number = float(init_number)
             if not isfinite(init_number):

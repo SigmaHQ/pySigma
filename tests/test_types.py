@@ -673,7 +673,7 @@ def test_number_float():
 @pytest.mark.parametrize("value", [2**53 + 1, -(2**53) - 1, 2**64 - 1])
 def test_number_large_int(value):
     # These integers are not representable as float and must not be rounded.
-    for number in (SigmaNumber(value), SigmaNumber(str(value))):
+    for number in (SigmaNumber(value), SigmaNumber(str(value)), SigmaNumber(f"{value}.0")):
         assert number.number == value
         assert str(number) == str(value)
 

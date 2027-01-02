@@ -7,7 +7,9 @@ Security note: Because these transformations access external sources, they are *
 default** and must be explicitly enabled by using a
 :class:`~sigma.policy.SigmaPolicy` with ``allow_external_sources=True`` when loading a
 :class:`~sigma.processing.pipeline.ProcessingPipeline` or by setting the
-environment variable ``PYSIGMA_ALLOW_EXTERNAL_SOURCES=1``.
+environment variable ``PYSIGMA_ALLOW_EXTERNAL_SOURCES=1``. Both enable all kinds of external
+sources, including the execution of commands. The policy settings ``allow_file_sources``,
+``allow_http_sources`` and ``allow_command_sources`` enable only one kind of source.
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ import re
 import subprocess
 from abc import abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Iterable
+from typing import Any, ClassVar, Iterable
 
 import yaml
 
@@ -89,8 +91,18 @@ class ExternalSourceBaseTransformation(BasePlaceholderTransformation):
     **Security**: external-source transformations are disabled by default.
     Enable them by setting ``allow_external_sources=True`` in the
     :class:`~sigma.policy.SigmaPolicy` used for the pipeline or by setting the environment
-    variable ``PYSIGMA_ALLOW_EXTERNAL_SOURCES=1``.
+    variable ``PYSIGMA_ALLOW_EXTERNAL_SOURCES=1``. Both enable all kinds of external sources.
+    To enable only one kind, set ``allow_file_sources``, ``allow_http_sources`` or
+    ``allow_command_sources`` in the policy instead.
+
+    A pipeline that is allowed to use an external source must be trusted with the data it can
+    reach: a jq expression can read the environment variables of the process (``env``,
+    ``$ENV``) and its run time is not limited.
     """
+
+    #: Kind of the external source. It selects the policy setting ``allow_<kind>_sources`` that
+    #: enables the transformation in addition to ``allow_external_sources``.
+    source_kind: ClassVar[str | None] = None
 
     format: str = "plaintext"
     filter: str | None = None
@@ -167,7 +179,13 @@ class ExternalSourceBaseTransformation(BasePlaceholderTransformation):
 
     def _external_sources_allowed(self) -> bool:
         """Return *True* if external data sources are permitted."""
-        if self.policy is not None and self.policy.allow_external_sources:
+        if self.policy is not None and (
+            self.policy.allow_external_sources
+            or (
+                self.source_kind is not None
+                and getattr(self.policy, f"allow_{self.source_kind}_sources", False) is True
+            )
+        ):
             return True
         return os.environ.get(PYSIGMA_ALLOW_EXTERNAL_SOURCES_ENV, "").lower() in (
             "1",
@@ -194,9 +212,10 @@ class ExternalSourceBaseTransformation(BasePlaceholderTransformation):
         if not self._external_sources_allowed():
             raise SigmaSecurityError(
                 "External data source transformations are disabled by default for security "
-                "reasons. Enable them by setting allow_external_sources=True in the SigmaPolicy "
-                "used for the pipeline or by setting the environment variable "
-                f"{PYSIGMA_ALLOW_EXTERNAL_SOURCES_ENV}=1."
+                "reasons. Enable them by setting allow_external_sources=True"
+                + ("" if self.source_kind is None else f" or allow_{self.source_kind}_sources=True")
+                + " in the SigmaPolicy used for the pipeline or by setting the environment "
+                f"variable {PYSIGMA_ALLOW_EXTERNAL_SOURCES_ENV}=1."
             )
 
         data = self._fetch_data().removeprefix("\ufeff")  # byte order mark
@@ -349,7 +368,8 @@ class FilePlaceholderTransformation(ExternalSourceBaseTransformation):
     Parameters
     ----------
     path : str
-        Path to the file (required).
+        Path to the file (required). At most ``max_external_response_size`` bytes of the policy
+        (10 MiB) are accepted.
     format : str
         Data format: ``"plaintext"`` (default), ``"csv"``, ``"json"``, ``"yaml"``.
     filter : str, optional
@@ -368,6 +388,8 @@ class FilePlaceholderTransformation(ExternalSourceBaseTransformation):
         Placeholder name exclusion list.
     """
 
+    source_kind: ClassVar[str | None] = "file"
+
     path: str = ""
 
     def __post_init__(self) -> None:
@@ -378,12 +400,27 @@ class FilePlaceholderTransformation(ExternalSourceBaseTransformation):
         super().__post_init__()
 
     def _fetch_data(self) -> str:
+        max_size = self._effective_policy().max_external_response_size
         try:
-            with open(self.path, encoding="utf-8") as fh:
-                return fh.read()
+            with open(self.path, "rb") as fh:
+                # Read one byte more than allowed instead of the whole file: the path could be
+                # a huge file or a device that never ends.
+                content = fh.read() if max_size is None else fh.read(max_size + 1)
         except OSError as e:
             raise SigmaValueError(
                 f"FilePlaceholderTransformation: failed to read '{self.path}': {e}"
+            ) from e
+        if max_size is not None and len(content) > max_size:
+            raise SigmaValueError(
+                f"FilePlaceholderTransformation: '{self.path}' exceeds "
+                f"max_external_response_size ({max_size} bytes)"
+            )
+        try:
+            # Line endings are normalized like they were by reading the file in text mode.
+            return content.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        except UnicodeDecodeError as e:
+            raise SigmaValueError(
+                f"FilePlaceholderTransformation: '{self.path}' is not valid UTF-8: {e}"
             ) from e
 
 
@@ -427,6 +464,8 @@ class HTTPPlaceholderTransformation(ExternalSourceBaseTransformation):
     exclude : list, optional
         Placeholder name exclusion list.
     """
+
+    source_kind: ClassVar[str | None] = "http"
 
     url: str = ""
     method: str = "GET"
@@ -509,6 +548,8 @@ class CommandPlaceholderTransformation(ExternalSourceBaseTransformation):
     exclude : list, optional
         Placeholder name exclusion list.
     """
+
+    source_kind: ClassVar[str | None] = "command"
 
     cmd: str | list[str] = ""
     timeout: int = 30

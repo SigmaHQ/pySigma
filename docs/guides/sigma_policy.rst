@@ -97,7 +97,21 @@ Settings
 
 ``allow_external_sources``
    Enables transformations that load data from local files, HTTP endpoints, or command output.
-   These transformations are disabled by default.
+   These transformations are disabled by default. This setting enables all of them, which
+   includes the execution of commands, and it lifts the restriction of template paths. The
+   environment variable ``PYSIGMA_ALLOW_EXTERNAL_SOURCES=1`` enables all external source
+   transformations as well, even if the policy doesn't.
+
+``allow_file_sources``, ``allow_http_sources``, ``allow_command_sources``
+   Enable only the transformations that read local files (``file_placeholders``), request HTTP
+   endpoints (``http_placeholders``) or run commands (``command_placeholders``). Use them instead
+   of ``allow_external_sources`` if a pipeline needs only one kind of source, e.g. a lookup file
+   but no command execution. All of them are disabled by default.
+
+   A pipeline that may use an external source must still be trusted with the data this source
+   can reach: a file source reads any file the process can read, an HTTP source can request
+   internal endpoints, and the ``jq_expression`` of the ``json`` and ``yaml`` formats can read
+   the environment variables of the process and isn't limited in its run time.
 
 ``max_rule_elements``
    Maximum number of detection items and values a detection item transformation may grow a rule
@@ -178,21 +192,21 @@ Settings
    positive integer or ``None``.
 
 ``max_external_response_size``
-   Maximum size in bytes of the data that a pipeline loads from an HTTP endpoint or the output of a
-   command. Defaults to 10,485,760 (10 MiB). ``None`` disables the limit. The value must be a
-   positive integer or ``None``. The parameters ``max_body_size`` and ``max_stdout`` of the
-   transformations replace this limit if they are set.
+   Maximum size in bytes of the data that a pipeline loads from a file, an HTTP endpoint or the
+   output of a command. Defaults to 10,485,760 (10 MiB). ``None`` disables the limit. The value
+   must be a positive integer or ``None``. The parameters ``max_body_size`` and ``max_stdout`` of
+   the HTTP and command transformations replace this limit if they are set.
 
 ``max_regex_work``
-   Maximum work that the regular expressions of a processing pipeline may spend on one rule and
-   the queries generated from it. The work of one search is the number of searched characters
-   multiplied by the size of the compiled pattern (at least 250 for ``replace_string``). This covers the patterns of
-   ``replace_string``, ``extract_fields``, the ``match_string`` and ``include_fields`` conditions
-   and the ``replace`` query postprocessing, also in nested pipelines. RE2 searches in time linear
-   in the length of the text, but a large pattern applied many times to a long value still adds
-   up. Defaults to 500,000,000, which bounds this work to some seconds per rule in the worst case
-   and is far above what the rules of the SigmaHQ repository need. ``None`` disables the limit.
-   The value must be a positive integer or ``None``. Applies to the policy of the pipeline.
+   Maximum work that the regular expressions of a processing pipeline may spend on one rule and the
+   queries generated from it. The work of one search is the number of searched characters multiplied
+   by the size of the compiled pattern (at least 250 for ``replace_string``). This covers the
+   patterns of ``replace_string``, ``extract_fields``, the ``match_string`` and ``include_fields``
+   conditions and the ``replace`` query postprocessing, also in nested pipelines. RE2 searches in
+   time linear in the length of the text, but a large pattern applied many times to a long value
+   still adds up. Defaults to 500,000,000, which bounds this work to some seconds per rule in the
+   worst case and is far above what the rules of the SigmaHQ repository need. ``None`` disables the
+   limit. The value must be a positive integer or ``None``. Applies to the policy of the pipeline.
 
 ``max_correlation_query_length``
    Maximum total length in characters of the converted queries of the rules that a correlation

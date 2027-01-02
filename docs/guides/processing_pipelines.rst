@@ -872,8 +872,8 @@ This pipeline selects ``one.example`` as the replacement for ``%myvar%``:
          kind: '^domain$'
 
 External-source access still requires an explicit policy with
-``allow_external_sources=True`` or ``PYSIGMA_ALLOW_EXTERNAL_SOURCES=1``;
-see :doc:`sigma_policy`. The example URL is illustrative, not a live feed.
+``allow_external_sources=True`` (or ``allow_http_sources=True`` for HTTP sources only) or
+``PYSIGMA_ALLOW_EXTERNAL_SOURCES=1``; see :doc:`sigma_policy`. The example URL is illustrative, not a live feed.
 
 ``csv_filters`` requires ``format: csv`` and ``csv_has_header: true`` (the default).
 ``csv_column`` can still be a header name or a zero-based integer index. Missing

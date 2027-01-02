@@ -4539,6 +4539,31 @@ def test_extract_fields_transformation_leading_zero_float():
     assert result.detection_items[1].value == [SigmaString("03.14")]
 
 
+@pytest.mark.parametrize(
+    "value",
+    ["1e5", "12E45", "1_000", "+5", "-01", " 7", "1.", "-.5", "\u0663", "nan", "inf"],
+)
+def test_extract_fields_transformation_keeps_other_number_notations(value):
+    """Values that would be written differently as a number are kept as strings."""
+    transformation = ExtractFieldsTransformation(regex=r"id=(?P<id>.*)")
+    detection_item = SigmaDetectionItem("field", [], [SigmaString("id=" + value)])
+    result = transformation.apply_detection_item(detection_item)
+
+    assert result.detection_items[0].value == [SigmaString(value)]
+
+
+@pytest.mark.parametrize(
+    "value, number",
+    [("0", 0), ("5", 5), ("-5", -5), ("100", 100), ("3.14", 3.14), ("-0.5", -0.5)],
+)
+def test_extract_fields_transformation_converts_plain_numbers(value, number):
+    transformation = ExtractFieldsTransformation(regex=r"id=(?P<id>.*)")
+    detection_item = SigmaDetectionItem("field", [], [SigmaString("id=" + value)])
+    result = transformation.apply_detection_item(detection_item)
+
+    assert result.detection_items[0].value == [SigmaNumber(number)]
+
+
 def test_extract_fields_transformation_partial_match_preserve_false():
     """Test ExtractFieldsTransformation with partial match and preserve_unmatched=False (default)."""
     transformation = ExtractFieldsTransformation(

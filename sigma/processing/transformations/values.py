@@ -602,7 +602,9 @@ class ExtractFieldsTransformation(DetectionItemTransformation):
     - All other strings -> SigmaString
 
     Strings with leading zeros (e.g., "00001", "03.14") are preserved as SigmaString to avoid
-    losing the leading zero information.
+    losing the leading zero information. The same applies to other notations that Python accepts as
+    numbers (e.g., "1e5", "1_000", "+5"), because the number would be written differently in the
+    query.
 
     To restrict this transformation to specific fields, use the
     :class:`~sigma.processing.conditions.IncludeFieldCondition` in the processing item's
@@ -619,6 +621,7 @@ class ExtractFieldsTransformation(DetectionItemTransformation):
     regex: str
     field_prefix: str | None = None
     preserve_unmatched: bool = False
+    number_pattern: ClassVar[re.Pattern[str]] = re.compile(r"-?(0|[1-9][0-9]*)(\.[0-9]+)?")
 
     def __post_init__(self) -> None:
         if hasattr(super(), "__post_init__"):
@@ -649,6 +652,8 @@ class ExtractFieldsTransformation(DetectionItemTransformation):
         if value.lower() in ("null", "none", ""):
             return SigmaNull()
         if value != "0" and value.startswith("0"):
+            return SigmaString(value)
+        if not self.number_pattern.fullmatch(value):
             return SigmaString(value)
         try:
             return SigmaNumber(int(value))

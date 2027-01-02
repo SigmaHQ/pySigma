@@ -11,8 +11,11 @@ from __future__ import annotations
 import datetime
 from collections.abc import Mapping
 from enum import Enum
+from pathlib import PurePath
 from typing import Any
 from uuid import UUID
+
+from markupsafe import Markup
 
 from sigma.conditions import ConditionOR
 from sigma.correlations import (
@@ -44,6 +47,7 @@ _SCALAR_TYPES: frozenset[type] = frozenset(
         float,
         complex,
         str,
+        Markup,  # string that is not escaped again by autoescaping
         bytes,
         datetime.date,
         datetime.datetime,
@@ -79,7 +83,7 @@ def to_template_data(value: Any) -> Any:
       their data attributes.
     * Mappings, lists, tuples and sets are copied recursively into the corresponding builtin type.
     * Numbers, strings, dates, UUIDs etc. are passed unchanged.
-    * Enumeration values, tags and locations are converted into a :class:`TemplateString`.
+    * Enumeration values, tags, locations and paths are converted into a :class:`TemplateString`.
     * Each other object is converted into its string representation.
     """
     return _convert(value, {})
@@ -131,7 +135,9 @@ def _convert(value: Any, memo: _Memo) -> Any:
         return TemplateString(str(value), namespace=str(value.namespace), name=str(value.name))
     if isinstance(value, SigmaRuleLocation):
         return _location(value)
-    return str(value)
+    if isinstance(value, PurePath):
+        return _path(value)
+    return str.__str__(str(value))  # __str__ of the object can return a subclass of str
 
 
 def _attributes(obj: Any, names: tuple[str, ...], memo: _Memo) -> dict[str, Any]:
@@ -148,12 +154,15 @@ def _enum(value: Enum) -> TemplateString:
 
 
 def _location(location: SigmaRuleLocation) -> TemplateString:
-    path = location.path
     result = TemplateString(str(location), line=location.line, char=location.char)
-    result.__dict__["path"] = TemplateString(
+    result.__dict__["path"] = _path(location.path)
+    return result
+
+
+def _path(path: PurePath) -> TemplateString:
+    return TemplateString(
         str(path), name=path.name, stem=path.stem, suffix=path.suffix, parent=str(path.parent)
     )
-    return result
 
 
 def _rule_base(rule: SigmaRuleBase, memo: _Memo) -> dict[str, Any]:

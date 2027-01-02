@@ -710,8 +710,19 @@ following variables are available:
 
 Other Python objects, e.g. in the pipeline state or returned as query by a backend, are passed as
 their string representation. Functions from a ``vars`` file get the same plain data if a template
-passes them one of these variables. Everything that a ``vars`` file exports can be used by the
-template without restrictions, so export only functions and values that templates may use.
+passes them one of these variables.
+
+The exports of a ``vars`` file are restricted as well, because a template can come from a less
+trusted source than the ``vars`` file:
+
+* Templates can call exported functions with arbitrary arguments, so export only functions that are
+  safe for this. Their result is converted into plain data. Iterators, dictionary views and ranges
+  become lists, paths become strings with the attributes ``name``, ``stem``, ``suffix`` and
+  ``parent``, and ``markupsafe.Markup`` strings are kept. Other objects are passed as their string
+  representation, their methods and attributes are not available.
+* Exported values are converted into plain data in the same way as the variables above.
+* Modules and classes can't be exported and cause a ``SigmaSecurityError``. Export a function that
+  returns the required data instead.
 
 Complete YAML Example
 ---------------------

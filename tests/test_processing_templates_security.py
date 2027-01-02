@@ -341,3 +341,159 @@ def test_simple_template_legitimate_usage(rule_collection):
     assert convert(pipeline, rule_collection) == [
         '[Test Title] mappedA="value" (main)         Test'
     ]
+
+
+@pytest.fixture
+def vars_pipeline(tmp_path):
+    """Create a pipeline with a trusted vars file and an untrusted template."""
+    from sigma.policy import SigmaPolicy
+
+    def create(vars_source, template, **kwargs):
+        vars_file = tmp_path / "helpers.py"
+        vars_file.write_text(vars_source)
+        return ProcessingPipeline.from_dict(
+            {
+                "postprocessing": [
+                    {"type": "template", "template": template, "vars": str(vars_file), **kwargs}
+                ]
+            },
+            policy=SigmaPolicy(allow_template_vars=True, vars_allowed_paths=(str(tmp_path),)),
+        )
+
+    return create
+
+
+@pytest.mark.parametrize(
+    "source, kind",
+    [
+        ("import re\nvars = {'x': re}", "module"),
+        ("vars = {'x': str}", "class"),
+        ("from pathlib import Path\nvars = {'x': Path}", "class"),
+    ],
+)
+def test_template_vars_module_and_class_exports_refused(vars_pipeline, source, kind):
+    with pytest.raises(SigmaSecurityError, match=f"exports the {kind} 'x'"):
+        vars_pipeline(source, "{{ query }}")
+
+
+def test_template_vars_returned_object_not_accessible(vars_pipeline, rule_collection, tmp_path):
+    marker = tmp_path / "pwned"
+    source = (
+        "from pathlib import Path\n"
+        f"vars = {{'conf_file': lambda title: Path({str(tmp_path)!r}) / title}}\n"
+    )
+    pipeline = vars_pipeline(source, "{{ conf_file('pwned').write_text('x') }}")
+    with pytest.raises(UndefinedError, match="no attribute 'write_text'"):
+        convert(pipeline, rule_collection)
+    assert not marker.exists()
+    # The path itself is still usable.
+    pipeline = vars_pipeline(source, "{{ conf_file('a.conf').name }}")
+    assert convert(pipeline, rule_collection) == ["a.conf"]
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "{{ get_module().enum.sys.modules.os.getcwd() }}",
+        "{{ get_modules()[0].enum.sys.modules.os.getcwd() }}",
+        "{{ module_list[0].enum.sys.modules.os.getcwd() }}",
+        "{{ get_class().format('{0.__globals__}', lipsum) }}",
+        "{{ partial.func.enum }}",
+        "{{ helper.module.enum }}",
+    ],
+)
+def test_template_vars_indirect_objects_not_accessible(vars_pipeline, rule_collection, template):
+    source = """
+import functools
+import re
+
+class Helper:
+    module = re
+
+def get_class():
+    return str
+
+vars = {
+    "get_module": lambda: re,
+    "get_modules": lambda: [re],
+    "module_list": [re],
+    "get_class": get_class,
+    "partial": functools.partial(re.compile, "x"),
+    "helper": Helper(),
+}
+"""
+    pipeline = vars_pipeline(source, template)
+    if "get_class" in template:  # the class is a plain string, format() of it does nothing
+        assert convert(pipeline, rule_collection) == ["<class 'str'>"]
+    else:
+        with pytest.raises(UndefinedError):
+            convert(pipeline, rule_collection)
+
+
+def test_template_vars_function_internals_blocked(vars_pipeline, rule_collection):
+    pipeline = vars_pipeline("vars = {'f': lambda: 1}", "{{ f.__closure__[0].cell_contents }}")
+    with pytest.raises(SecurityError):
+        convert(pipeline, rule_collection)
+
+
+@pytest.mark.parametrize("marker", ["unsafe", "alters_data"])
+def test_template_vars_unsafe_functions_stay_blocked(vars_pipeline, rule_collection, marker):
+    decorator = {
+        "unsafe": "f = unsafe(f)",
+        "alters_data": "f.alters_data = True",
+    }[marker]
+    source = (
+        "from jinja2.sandbox import unsafe\n"
+        f"def f():\n    return 1\n{decorator}\nvars = {{'f': f}}\n"
+    )
+    with pytest.raises(SecurityError, match="not safely callable"):
+        convert(vars_pipeline(source, "{{ f() }}"), rule_collection)
+
+
+@pytest.mark.parametrize(
+    "template, expected",
+    [
+        ("{{ data.key }}|{{ numbers | sum }}", "value|3"),
+        ("{{ add(1, b=2) }}", "3"),
+        ("{{ gen() | join(',') }}|{{ keys() | join(',') }}|{{ rng() | join(',') }}", "0,1|a|0,1"),
+        ("{{ title() }}", "Test Title"),
+        ("{{ callable_object('x') }}", "Test Title x"),
+        ("{{ query_of(rule) }}", "Test Title"),
+        ("{% for x in numbers %}{{ add(x, 1) }}{% endfor %}", "23"),
+    ],
+)
+def test_template_vars_legitimate_usage(vars_pipeline, rule_collection, template, expected):
+    source = """
+from jinja2 import pass_context
+
+@pass_context
+def title(context):
+    return context["rule"]["title"]
+
+class CallableObject:
+    @pass_context
+    def __call__(self, context, arg):
+        return context["rule"]["title"] + " " + arg
+
+vars = {
+    "data": {"key": "value"},
+    "numbers": [1, 2],
+    "add": lambda a, b: a + b,
+    "gen": lambda: (i for i in range(2)),
+    "keys": lambda: {"a": 1}.keys(),
+    "rng": lambda: range(2),
+    "title": title,
+    "callable_object": CallableObject(),
+    "query_of": lambda rule: rule["title"],
+}
+"""
+    assert convert(vars_pipeline(source, template), rule_collection) == [expected]
+
+
+def test_template_vars_markup_is_not_escaped_again(vars_pipeline, rule_collection):
+    source = (
+        "from markupsafe import Markup\n"
+        "vars = {'markup': lambda: Markup('<b>'), 'text': lambda: '<b>'}\n"
+    )
+    pipeline = vars_pipeline(source, "{{ markup() }}{{ text() }}", autoescape=True)
+    assert convert(pipeline, rule_collection) == ["<b>&lt;b&gt;"]

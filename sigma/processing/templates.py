@@ -1,8 +1,10 @@
+from collections.abc import ItemsView, Iterator, KeysView, ValuesView
 from dataclasses import dataclass
 import importlib.util
 import os
 import re
 import sys
+from types import ModuleType
 from typing import Any, Callable, TYPE_CHECKING
 
 from jinja2.sandbox import SandboxedEnvironment, SandboxedFormatter
@@ -19,6 +21,44 @@ if TYPE_CHECKING:
     from sigma.policy import SigmaPolicy
 
 PYSIGMA_ALLOW_VARS_EXECUTION_ENV = "PYSIGMA_ALLOW_VARS_EXECUTION"
+
+# Attributes that Jinja2 uses to mark functions: the first one is set by pass_context,
+# pass_eval_context and pass_environment, the others declare a function as unsafe for the sandbox.
+_JINJA_FUNCTION_MARKERS = ("jinja_pass_arg", "unsafe_callable", "alters_data")
+
+
+def _export_to_template(name: str, value: Any) -> Any:
+    """
+    Convert the export *name* of a template vars file into an object that can be used by untrusted
+    templates without giving access to anything else than the export itself.
+
+    Functions are wrapped, so that a template gets only plain data as their result and can't use
+    the methods and attributes of a returned object. Values are converted into plain data. Modules
+    and classes are refused, because a template could reach arbitrary code from them.
+    """
+    from sigma.processing.template_data import to_template_data
+
+    if isinstance(value, (ModuleType, type)):
+        kind = "module" if isinstance(value, ModuleType) else "class"
+        raise SigmaSecurityError(
+            f"Template vars file exports the {kind} '{name}'. Modules and classes can't be "
+            "exported to templates, export a function that returns the required data instead."
+        )
+    if not callable(value):
+        return to_template_data(value)
+
+    def call(*args: Any, **kwargs: Any) -> Any:
+        result = value(*args, **kwargs)
+        if isinstance(result, (Iterator, KeysView, ValuesView, ItemsView, range)):
+            result = list(result)
+        return to_template_data(result)
+
+    for marker in _JINJA_FUNCTION_MARKERS:
+        for source in (value, value.__call__):  # a callable object can have a marked __call__
+            if hasattr(source, marker):
+                setattr(call, marker, getattr(source, marker))
+                break
+    return call
 
 
 class _ConfinedFileSystemLoader(FileSystemLoader):
@@ -113,8 +153,11 @@ class TemplateBase:
     Templates are rendered by :meth:`render_template`, which passes only plain data to the
     template, see :func:`sigma.processing.template_data.to_template_data`. Live pySigma objects
     are never accessible from a template. In addition, templates are rendered in the Jinja2
-    sandbox, which denies the access to internal attributes of the data. Everything exported by an
-    opted-in vars file is passed to the template as it is.
+    sandbox, which denies the access to internal attributes of the data.
+
+    The exports of an opted-in vars file are restricted in the same way: templates can call
+    exported functions, but get only plain data as their result. Exported values are converted
+    into plain data. Exported modules and classes are refused with a ``SigmaSecurityError``.
 
     If *restrict_template_path* is set (the default for pipelines loaded from YAML or
     dictionaries unless ``SigmaPolicy.allow_external_sources`` is enabled), the template
@@ -160,7 +203,9 @@ class TemplateBase:
                     f"variable {PYSIGMA_ALLOW_VARS_EXECUTION_ENV}=1."
                 )
             custom_vars = self._load_vars_from_file(self.vars)
-            self.j2template.globals.update(custom_vars)
+            self.j2template.globals.update(
+                {name: _export_to_template(name, value) for name, value in custom_vars.items()}
+            )
 
     def render_template(self, **variables: Any) -> str:
         """Render the template with *variables* converted into plain data."""

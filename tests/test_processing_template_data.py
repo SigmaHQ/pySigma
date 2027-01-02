@@ -262,6 +262,11 @@ class Opaque:
         return "opaque"
 
 
+class StrReturnsSubclass:
+    def __str__(self):
+        return Text("text")
+
+
 def test_unknown_objects_become_strings():
     data = to_template_data(
         {
@@ -269,6 +274,7 @@ def test_unknown_objects_become_strings():
             "nested": [(Opaque(), {Opaque()})],
             "function": len,
             "text": Text("text"),
+            "str_returns_subclass": StrReturnsSubclass(),
             "enum": Number.ONE,
             "defaultdict": defaultdict(list, {"k": [Opaque()]}),
         }
@@ -277,6 +283,7 @@ def test_unknown_objects_become_strings():
     assert data["object"] == "opaque"
     assert data["nested"] == [("opaque", {"opaque"})]
     assert type(data["text"]) is str
+    assert type(data["str_returns_subclass"]) is str
     assert data["enum"].name == "ONE"
     assert data["enum"].value == 1
     assert data["defaultdict"] == {"k": ["opaque"]}

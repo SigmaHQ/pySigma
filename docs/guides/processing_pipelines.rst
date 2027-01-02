@@ -586,6 +586,9 @@ the ``windash`` modifier. Values encoded by the ``base64offset`` modifier are le
      - ``CommandPlaceholderTransformation``
      - Replace placeholders with values from external command outputs.
 
+Value and wildcard placeholder transformations preserve the ``cased`` modifier on the
+original string. The replacement values inherit its case-sensitive matching behavior.
+
 **Failure Transformations:**
 
 .. list-table::

@@ -549,6 +549,7 @@ class SigmaString(SigmaType):
 
         The total number of expanded strings is limited to max_placeholder_expansions of the policy (default: global
         default policy). limit_expansions=False disables the limit.
+        Expanded strings retain the type of the source string, including case-sensitive strings.
         """
         if (
             not self.contains_placeholder()
@@ -593,7 +594,7 @@ class SigmaString(SigmaType):
                         f"Placeholder replacement of unsupported type {type(replacement).__name__}"
                     )
                 parts.extend(segment)
-            result = SigmaString()
+            result = self.__class__()
             result.s = parts
             results.append(result._merge_strs())
         return results

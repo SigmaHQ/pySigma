@@ -3151,20 +3151,27 @@ class TextQueryBackend(Backend):
             return None
         template = self.referenced_rules_expression[method]
 
-        def convert_ruleid(ruleid: str | object | None) -> str:
-            ruleid_str = str(ruleid)
-            if self.referenced_rules_plain_ruleid_pattern.fullmatch(ruleid_str):
-                return ruleid_str
-            return self.convert_correlation_ruleid(ruleid_str, template)
-
         return self.referenced_rules_expression_joiner[method].join(
             (
                 template.format(
-                    ruleid=convert_ruleid(rule_reference.rule.name or rule_reference.rule.id)
+                    ruleid=self.convert_referenced_ruleid(
+                        rule_reference.rule.name or rule_reference.rule.id, template
+                    )
                 )
                 for rule_reference in referenced_rules
             )
         )
+
+    def convert_referenced_ruleid(self, ruleid: str | object | None, template: str) -> str:
+        """
+        Convert the name or identifier of a referenced rule for an expression that refers to the
+        rule. Names and identifiers matching referenced_rules_plain_ruleid_pattern are inserted
+        as-is, all others are escaped and quoted like string values.
+        """
+        ruleid_str = str(ruleid)
+        if self.referenced_rules_plain_ruleid_pattern.fullmatch(ruleid_str):
+            return ruleid_str
+        return self.convert_correlation_ruleid(ruleid_str, template)
 
     # Implementation of the condition phase of the correlation query.
     def convert_correlation_condition_from_template(
@@ -3330,7 +3337,7 @@ class TextQueryBackend(Backend):
             ruleid = cond.rule.name or cond.rule.id
         else:
             ruleid = cond.reference
-        return template.format(ruleid=ruleid)
+        return template.format(ruleid=self.convert_referenced_ruleid(ruleid, template))
 
     def convert_timespan(
         self,

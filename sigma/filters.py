@@ -152,6 +152,12 @@ class SigmaGlobalFilter(SigmaDetections):
                 source=source,
             )
 
+        for name in detections:
+            if not isinstance(name, str):  # the condition can only refer to names that are strings
+                raise sigma_exceptions.SigmaFilterError(
+                    f"Filter detection name '{name}' must be a string, got {type(name).__name__}",
+                    source=source,
+                )
         with regex_check_scope(policy), modifier_growth_scope(policy):
             parsed_detections = {
                 name: SigmaDetection.from_definition(definition, source, policy)
@@ -248,7 +254,9 @@ class SigmaFilter(SigmaRuleBase):
         :raises SigmaFilterError: if the ``filter`` section is missing or isn't a map.
         :return: Parsed filter.
         """
-        document_error = cls.document_error(
+        document_error = cls.mapping_error(
+            sigma_filter, collect_errors, source, sigma_exceptions.SigmaFilterError
+        ) or cls.document_error(
             sigma_filter, collect_errors, source, sigma_exceptions.SigmaFilterError, policy
         )
         if document_error is not None:

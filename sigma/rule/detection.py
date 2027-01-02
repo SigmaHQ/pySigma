@@ -178,6 +178,11 @@ class SigmaDetectionItem(ProcessingItemTrackingMixin, ParentChainMixin):
             field = None
             modifier_ids = list()
         else:  # key-value detection
+            if not isinstance(key, str):  # possible in rules that were not loaded from YAML
+                raise sigma_exceptions.SigmaDetectionError(
+                    f"Field name '{key}' must be a string, got {type(key).__name__}",
+                    source=source,
+                )
             field, *modifier_ids = key.split("|")
             if field == "":
                 field = None
@@ -662,6 +667,12 @@ class SigmaDetections:
         check_alias_expansion(
             detections, sigma_exceptions.SigmaDetectionError, source, policy=policy
         )
+        for name in detections:
+            if not isinstance(name, str):  # conditions can only refer to names that are strings
+                raise sigma_exceptions.SigmaDetectionError(
+                    f"Detection name '{name}' must be a string, got {type(name).__name__}",
+                    source=source,
+                )
         with regex_check_scope(policy), modifier_growth_scope(policy):
             parsed_detections = {
                 name: SigmaDetection.from_definition(definition, source, policy)

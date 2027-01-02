@@ -1325,3 +1325,34 @@ def test_filter_with_many_rule_references_is_applied_fast():
     )
     filtered = [rule.name for rule in collection.rules if rule.detection.condition != ["sel"]]
     assert filtered == ["rule_499"]
+
+
+@pytest.mark.parametrize("name", [1, 1.5, True, None, ("a", "b")])
+def test_filter_detection_name_not_a_string(name):
+    filter = {
+        "title": "Filter",
+        "logsource": {"category": "test"},
+        "filter": {"rules": "any", "excluded": {"User": "admin"}, name: {"User": "x"}}
+        | {"condition": "not excluded"},
+    }
+    with pytest.raises(SigmaFilterError, match="Filter detection name .* must be a string"):
+        SigmaFilter.from_dict(filter)
+    parsed = SigmaFilter.from_dict(filter, collect_errors=True)
+    assert [type(error) for error in parsed.errors] == [SigmaFilterError]
+
+    rule = {
+        "title": "Rule",
+        "logsource": {"category": "test"},
+        "detection": {"sel": {"Image": "evil.exe"}, "condition": "sel"},
+    }
+    collection = SigmaCollection.from_dicts([rule, filter], collect_errors=True)
+    assert [type(error) for error in collection.errors] == [SigmaFilterError]
+    assert collection.rules[0].detection.condition == ["sel"]
+
+
+@pytest.mark.parametrize("document", [["a", "b"], "text", 42])
+def test_filter_from_dict_not_a_mapping(document):
+    with pytest.raises(SigmaFilterError, match="Sigma rule must be a mapping, got"):
+        SigmaFilter.from_dict(document)
+    parsed = SigmaFilter.from_dict(document, collect_errors=True)
+    assert [type(error) for error in parsed.errors] == [SigmaFilterError]

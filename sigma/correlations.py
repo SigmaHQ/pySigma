@@ -135,7 +135,8 @@ class SigmaCorrelationCondition:
         unknown_keys = d_keys.difference(ops).difference({"field", "percentile"})
         if unknown_keys:
             raise sigma_exceptions.SigmaCorrelationConditionError(
-                "Sigma correlation condition contains invalid items: " + ", ".join(unknown_keys),
+                "Sigma correlation condition contains invalid items: "
+                + ", ".join(str(key) for key in unknown_keys),
                 source=source,
             )
 
@@ -405,7 +406,12 @@ class SigmaCorrelationTimespan:
         parsed = self.timespan_re.fullmatch(self.spec) if isinstance(self.spec, str) else None
         if parsed is None:
             raise sigma_exceptions.SigmaTimespanError(f"Timespan '{ self.spec }' is invalid.")
-        count = int(parsed.group("count"))
+        try:
+            count = int(parsed.group("count"))
+        except ValueError:  # more digits than Python converts
+            raise sigma_exceptions.SigmaTimespanError(
+                f"Timespan '{ self.spec[:20] }...' is invalid: the count has too many digits."
+            ) from None
         if count <= 0:
             raise sigma_exceptions.SigmaTimespanError(
                 f"Timespan '{ self.spec }' must be greater than zero."
@@ -608,7 +614,9 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
         source: SigmaRuleLocation | None = None,
         policy: "SigmaPolicy | None" = None,
     ) -> Self:
-        document_error = cls.document_error(
+        document_error = cls.mapping_error(
+            rule, collect_errors, source, sigma_exceptions.SigmaCorrelationRuleError
+        ) or cls.document_error(
             rule, collect_errors, source, sigma_exceptions.SigmaCorrelationRuleError, policy
         )
         if document_error is not None:
@@ -744,6 +752,7 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
                         "Sigma correlation aliases definition must be a dict", source=source
                     )
                 )
+                aliases = SigmaCorrelationFieldAliases()
         else:
             aliases = SigmaCorrelationFieldAliases()
 
@@ -833,17 +842,23 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
         ):
             rules = None
 
-        return cls(
-            type=correlation_type,
-            rules=rules,
-            generate=generate,
-            timespan=timespan,
-            group_by=group_by,
-            aliases=aliases,
-            condition=condition,
-            errors=errors,
-            **kwargs,
-        )
+        try:
+            return cls(
+                type=correlation_type,
+                rules=rules,
+                generate=generate,
+                timespan=timespan,
+                group_by=group_by,
+                aliases=aliases,
+                condition=condition,
+                errors=errors,
+                **kwargs,
+            )
+        except sigma_exceptions.SigmaError as e:
+            # The checks of the whole rule, e.g. if the rules match the extended condition.
+            if not collect_errors:
+                raise
+            return cls(rules=[], errors=errors + [e], **kwargs)
 
     @classmethod
     def from_yaml(

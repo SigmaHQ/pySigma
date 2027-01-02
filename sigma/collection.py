@@ -98,7 +98,12 @@ class SigmaCollection:
         Check if a rule differs from the rule that is already known by the same identifier or
         name. A rule that is contained twice, e.g. because its file was loaded twice, doesn't.
         """
-        return known is not None and known is not rule and known != rule
+        if known is None or known is rule:
+            return False
+        try:
+            return bool(known != rule)
+        except Exception:  # values of different types can refuse to be compared
+            return True
 
     def apply_filters(self: Self, filters: list[SigmaFilter]) -> None:
         """
@@ -586,9 +591,15 @@ class SigmaCollection:
 
 
 def deep_dict_update(dest: dict[Any, Any], src: dict[Any, Any]) -> dict[Any, Any]:
+    """
+    Update the mapping dest with the items of the mapping src and return it. Mappings that both
+    contain under the same key are merged in the same way. All other values of src, and mappings
+    of src where dest has another value than a mapping, replace the value of dest.
+    """
     for k, v in src.items():
         if isinstance(v, dict):
-            dest[k] = deep_dict_update(dest.get(k, {}), v)
+            existing = dest.get(k)
+            dest[k] = deep_dict_update(existing if isinstance(existing, dict) else {}, v)
         else:
             dest[k] = v
     return dest

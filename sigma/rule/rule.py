@@ -40,13 +40,17 @@ class SigmaRule(SigmaRuleBase, ProcessingItemTrackingMixin):
         SigmaRule object. Else the first recognized error is raised as exception.
         """
         # Errors in the detection are raised as SigmaDetectionError.
-        document_error = cls.document_error(
-            rule.get("detection") if isinstance(rule, dict) else None,
-            collect_errors,
-            source,
-            sigma_exceptions.SigmaDetectionError,
-            policy,
-        ) or cls.document_error(rule, collect_errors, source, policy=policy)
+        document_error = (
+            cls.mapping_error(rule, collect_errors, source, sigma_exceptions.SigmaTypeError)
+            or cls.document_error(
+                rule.get("detection"),
+                collect_errors,
+                source,
+                sigma_exceptions.SigmaDetectionError,
+                policy,
+            )
+            or cls.document_error(rule, collect_errors, source, policy=policy)
+        )
         if document_error is not None:
             return cls(
                 logsource=EmptyLogSource(),

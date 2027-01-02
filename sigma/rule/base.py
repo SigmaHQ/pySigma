@@ -543,6 +543,28 @@ class SigmaRuleBase:
         return None
 
     @classmethod
+    def mapping_error(
+        cls: type[Self],
+        rule: Any,
+        collect_errors: bool = False,
+        source: SigmaRuleLocation | None = None,
+        error_class: type[SigmaError] = sigma_exceptions.SigmaError,
+    ) -> SigmaError | None:
+        """
+        Check that the parsed document is a mapping, which a YAML document that is a list or a
+        plain value isn't. Raise the error if collect_errors is False, else return it. The
+        from_dict methods return an object that only carries this error.
+        """
+        if isinstance(rule, dict):
+            return None
+        error = error_class(
+            f"Sigma rule must be a mapping, got {type(rule).__name__}", source=source
+        )
+        if not collect_errors:
+            raise error
+        return error
+
+    @classmethod
     def document_error(
         cls: type[Self],
         rule: Any,

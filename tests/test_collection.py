@@ -18,6 +18,7 @@ from sigma.exceptions import (
     SigmaAmbiguousRuleReferenceError,
     SigmaCollectionError,
     SigmaDetectionError,
+    SigmaLogsourceError,
     SigmaModifierError,
     SigmaRuleLocation,
     SigmaError,
@@ -316,6 +317,57 @@ def test_deep_dict_update_subdict():
             "key2": "val2",
         }
     }
+
+
+def test_deep_dict_update_mapping_replaces_other_value():
+    assert deep_dict_update({"key": "text", "list": [1]}, {"key": {"a": 1}, "list": {"b": 2}}) == {
+        "key": {"a": 1},
+        "list": {"b": 2},
+    }
+    assert deep_dict_update({"key": {"a": 1}}, {"key": "text"}) == {"key": "text"}
+
+
+@pytest.mark.parametrize("detection", ["text", "[a, b]", "42", "~"])
+def test_action_global_mapping_merged_into_other_value(detection):
+    # Merging the mapping into a plain value raised a TypeError or an AttributeError.
+    collection = SigmaCollection.from_yaml(
+        f"""
+action: global
+detection:
+    selection:
+        field: value
+    condition: selection
+---
+title: Test
+logsource:
+    category: test
+detection: {detection}
+""",
+        collect_errors=True,
+    )
+    assert collection.errors == []
+    assert collection.rules[0].detection.condition == ["selection"]
+
+
+def test_action_repeat_mapping_merged_into_other_value():
+    collection = SigmaCollection.from_yaml(
+        """
+title: Test
+logsource: test
+detection:
+    selection:
+        field: value
+    condition: selection
+---
+action: repeat
+logsource:
+    category: test
+""",
+        collect_errors=True,
+    )
+    assert [type(error) for error in collection.errors] == [SigmaLogsourceError]
+    assert [rule.logsource.category for rule in collection] == [None, "test"]
+    assert [bool(rule.errors) for rule in collection] == [True, False]
 
 
 def test_action_global():
@@ -623,6 +675,16 @@ def test_index_rule_ambiguous(reference):
         collection[reference]
     assert [rule.title for rule in collection] == ["Legit", "Shadow"]
     assert collection[0].title == "Legit"
+
+
+def test_index_rule_ambiguous_rules_that_cant_be_compared():
+    # A string and a number in the same place of two rules refuse to be compared.
+    collection = SigmaCollection.from_yaml(
+        DUPLICATE_RULE.format(title="Rule", value="text")
+        + "---"
+        + DUPLICATE_RULE.format(title="Rule", value="123")
+    )
+    assert collection.ambiguous_names == {"base_rule"}
 
 
 def test_index_rule_contained_twice_is_not_ambiguous():

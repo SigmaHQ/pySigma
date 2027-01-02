@@ -571,6 +571,66 @@ def test_load_ruleset_with_error_collect_errors():
     assert len(sc.rules) == 1
 
 
+@pytest.fixture
+def ruleset_with_symlinks(tmp_path):
+    """
+    A rule directory with a rule, links to a file and to a directory outside of it and a link to
+    its own rule, and the directory itself reached through a link.
+    """
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.yml").write_text("title: Secret\npassword: hunter2\n")
+    rules = tmp_path / "rules"
+    (rules / "sub").mkdir(parents=True)
+    (rules / "sub" / "rule.yml").write_text(YAML_GOOD_RULE)
+    (rules / "file_link.yml").symlink_to(outside / "secret.yml")
+    (rules / "dir_link").symlink_to(outside, target_is_directory=True)
+    (rules / "inside_link.yml").symlink_to(rules / "sub" / "rule.yml")
+    (rules / "broken_link.yml").symlink_to(outside / "missing.yml")
+    (tmp_path / "rules_link").symlink_to(rules, target_is_directory=True)
+    return tmp_path
+
+
+def test_load_ruleset_follows_symlinks_by_default(ruleset_with_symlinks):
+    collection = SigmaCollection.load_ruleset(
+        [ruleset_with_symlinks / "rules"], collect_errors=True
+    )
+    assert sorted(rule.title for rule in collection) == ["Secret", "Test", "Test"]
+
+
+@pytest.mark.parametrize("directory", ["rules", "rules_link"])
+@pytest.mark.parametrize("pattern", ["**/*.yml", "*/*.yml", "*.yml"])
+def test_load_ruleset_without_following_symlinks(ruleset_with_symlinks, directory, pattern):
+    # The directory itself may be a link, it was given by the user.
+    collection = SigmaCollection.load_ruleset(
+        [ruleset_with_symlinks / directory],
+        collect_errors=True,
+        recursion_pattern=pattern,
+        follow_symlinks=False,
+    )
+    assert [rule.title for rule in collection] == (["Test"] if pattern != "*.yml" else [])
+    assert collection.errors == []
+    paths = list(
+        SigmaCollection.resolve_paths(
+            [ruleset_with_symlinks / directory], pattern, follow_symlinks=False
+        )
+    )
+    assert [path.name for path in paths] == (["rule.yml"] if pattern != "*.yml" else [])
+
+
+def test_load_ruleset_file_given_as_symlink_is_loaded(ruleset_with_symlinks):
+    link = ruleset_with_symlinks / "rules" / "inside_link.yml"
+    collection = SigmaCollection.load_ruleset([link], follow_symlinks=False)
+    assert [rule.title for rule in collection] == ["Test"]
+
+
+def test_load_ruleset_skips_directories_with_matching_name(tmp_path):
+    (tmp_path / "directory.yml").mkdir()
+    (tmp_path / "directory.yml" / "rule.yml").write_text(YAML_GOOD_RULE)
+    collection = SigmaCollection.load_ruleset([tmp_path])
+    assert [rule.title for rule in collection] == ["Test"]
+
+
 def test_load_ruleset_nolist():
     with pytest.raises(TypeError, match="must be list"):
         SigmaCollection.load_ruleset("tests/files/ruleset")

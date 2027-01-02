@@ -29,6 +29,17 @@ are still loaded. A rejected filter isn't applied to any rule. A lone surrogate 
 ``repeat`` document affects every rule that the document is merged into. Loading still fails with a
 ``SigmaRuleNotFoundError`` if a correlation rule refers to a rejected rule by its name or ID.
 
+Rule Sets from Untrusted Sources
+--------------------------------
+
+``SigmaCollection.load_ruleset`` loads the regular files in the given directories that match the
+recursion pattern and follows symbolic links to files. A symbolic link in a rule directory can
+point to any file that the process can read, and the content of a YAML file ends up in the
+attributes of a rule or in error messages. Pass ``follow_symlinks=False`` for directories with
+content from untrusted sources, e.g. a cloned repository: files that are reached through a
+symbolic link below a given directory are then left out. Files and directories that are passed to
+``load_ruleset`` themselves are loaded even if they are symbolic links.
+
 Ambiguous Rule Identifiers and Names
 ------------------------------------
 

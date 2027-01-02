@@ -435,18 +435,48 @@ class SigmaCollection:
         cls: type[Self],
         inputs: list[str | Path],
         recursion_pattern: str = "**/*.yml",
+        follow_symlinks: bool = True,
     ) -> Iterable[Path]:
         """
         Resolve list of paths *inputs* that can contain files as well as directories into a flat list of
         files matching *resursion_pattern*.
+
+        Only regular files are returned from a directory, but no directories, pipes or devices
+        with a matching name. If *follow_symlinks* is False, files that are reached through a
+        symbolic link below the directory are left out as well. Paths that are given in *inputs*
+        themselves are always returned as they are.
         """
         paths = (  # Normalize all inputs into paths
             input if isinstance(input, Path) else Path(input) for input in inputs
         )
         paths_recurse = (  # Recurse into directories if provided
-            path.glob(recursion_pattern) if path.is_dir() else (path,) for path in paths
+            (
+                cls._files_in_directory(path, recursion_pattern, follow_symlinks)
+                if path.is_dir()
+                else (path,)
+            )
+            for path in paths
         )
         return (subpath for subpaths in paths_recurse for subpath in subpaths)  # Flatten the list
+
+    @staticmethod
+    def _files_in_directory(
+        directory: Path, recursion_pattern: str, follow_symlinks: bool
+    ) -> Iterator[Path]:
+        """Yield the regular files in a directory that match the pattern, see resolve_paths."""
+        resolved_directory = directory.resolve() if not follow_symlinks else directory
+        for path in directory.glob(recursion_pattern):
+            if not path.is_file():
+                continue
+            if not follow_symlinks:
+                # Without symbolic links the file is where its path below the directory says.
+                try:
+                    expected = resolved_directory / path.relative_to(directory)
+                    if path.resolve() != expected:
+                        continue
+                except (OSError, ValueError):
+                    continue
+            yield path
 
     @classmethod
     def load_ruleset(
@@ -458,6 +488,7 @@ class SigmaCollection:
         recursion_pattern: str = "**/*.yml",
         resolve_references: bool = True,
         policy: "SigmaPolicy | None" = None,
+        follow_symlinks: bool = True,
     ) -> Self:
         """
         Load a ruleset from a list of files or directories and construct a :class:`SigmaCollection`
@@ -477,6 +508,12 @@ class SigmaCollection:
         :param recursion_pattern: Pattern used to recurse into directories, defaults to ``**/*.yml``.
         :param policy: :class:`sigma.policy.SigmaPolicy` used for parsing the rules, defaults to
         ``sigma.policy.default_policy``.
+        :param follow_symlinks: If ``False``, files that are reached through a symbolic link below
+        a directory of *inputs* are not loaded. Set this for directories with content from
+        untrusted sources, e.g. a cloned repository: a symbolic link can point to any file that
+        the process can read, and the content of a YAML file ends up in the attributes of a rule or
+        in error messages. Files and directories that are given in *inputs* themselves are loaded
+        even if they are symbolic links. Defaults to ``True``.
 
         :return: :class:`SigmaCollection` of all sigma rules contained in given paths.
 
@@ -487,7 +524,7 @@ class SigmaCollection:
                 + str(type(inputs))
             )
 
-        paths = cls.resolve_paths(inputs, recursion_pattern)
+        paths = cls.resolve_paths(inputs, recursion_pattern, follow_symlinks)
         sigma_collections = list()
         for path in paths:
             if (

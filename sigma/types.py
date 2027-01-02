@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from abc import ABC, abstractmethod
 from dataclasses import InitVar, dataclass, field
+from decimal import Decimal
 from enum import Enum, auto
 from ipaddress import IPv4Network, IPv6Address, IPv6Network, ip_network
 from itertools import islice, product
@@ -772,7 +773,14 @@ class SigmaNumber(SigmaType):
                 try:
                     init_number = int(init_number if fraction.strip("0") else whole)
                 except ValueError:
-                    init_number = float(init_number)
+                    value = float(init_number)
+                    # Check the magnitude before expanding an exponent into an integer.
+                    if value and value.is_integer() and "e" in init_number.lower():
+                        exact = Decimal(init_number)
+                        integer = int(exact)
+                        if exact == integer:
+                            value = integer
+                    init_number = value
             if not isfinite(init_number):
                 raise ValueError("Invalid number")
             i = int(init_number)

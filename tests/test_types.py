@@ -697,6 +697,18 @@ def test_number_from_string(value, expected):
     assert str(SigmaNumber(value)) == expected
 
 
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("-9.007199254740993E+15", -(2**53) - 1),
+        ("90071992547409930e-1", 2**53 + 1),
+        ("1.25e-1", 0.125),
+    ],
+)
+def test_number_from_exponent_string(value, expected):
+    assert SigmaNumber(value).number == expected
+
+
 def test_number_to_plain():
     assert SigmaNumber(123).to_plain() == 123
 
@@ -722,9 +734,10 @@ def test_number_equal_wrong_type():
         SigmaNumber(123) == "123"
 
 
-def test_number_invalid():
+@pytest.mark.parametrize("value", ["test", "1e_3", "1e309"])
+def test_number_invalid(value):
     with pytest.raises(SigmaValueError):
-        SigmaNumber("test")
+        SigmaNumber(value)
 
 
 def test_number_invalid_non_finite():

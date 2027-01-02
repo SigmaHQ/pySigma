@@ -1417,7 +1417,7 @@ def test_convert_value_cidr_wildcard_native_ipv4(test_backend):
                             field A|cidr: 192.168.0.0/14
                         condition: sel
                 """))
-        == ["cidrmatch('mappedA', \"192.168.0.0/14\") and cidrmatch('field A', \"192.168.0.0/14\")"]
+        == ['cidrmatch(mappedA, "192.168.0.0/14") and cidrmatch(\'field A\', "192.168.0.0/14")']
     )
 
 
@@ -1436,7 +1436,7 @@ def test_convert_value_cidr_wildcard_native_ipv6(test_backend):
                         condition: sel
                 """))
         == [
-            "cidrmatch('mappedA', \"1234:5678:0:ab00::/56\") and cidrmatch('field A', \"1234:5678:0:ab00::/56\")"
+            'cidrmatch(mappedA, "1234:5678:0:ab00::/56") and cidrmatch(\'field A\', "1234:5678:0:ab00::/56")'
         ]
     )
 
@@ -2858,7 +2858,7 @@ def test_convert_list_cidr_wildcard_none(test_backend):
                                 - 10.10.10.0/24
                         condition: sel
                 """))
-        == ["cidrmatch('mappedA', \"192.168.0.0/14\") or cidrmatch('mappedA', \"10.10.10.0/24\")"]
+        == ['cidrmatch(mappedA, "192.168.0.0/14") or cidrmatch(mappedA, "10.10.10.0/24")']
     )
 
 
@@ -3309,7 +3309,20 @@ quoting_escaping_testcases = (
             "foo 'bar'",
             "'foo \\'bar\\''",
         ),
+        "escape_quote_escape_char": (
+            quote_escape_config,
+            "foo\\bar",
+            "foo\\\\bar",
+        ),
+        "escape_quote_trailing_escape_char": (
+            quote_always_escape_quote_config,
+            "foo bar\\",
+            "'foo bar\\\\'",
+        ),
+        "escape_quote_trailing_newline": (quote_escape_config, "foobar\n", "'foobar\n'"),
         "quote_only": (quote_only_config, "foo bar", "'foo bar'"),
+        "quote_only_no_match": (quote_only_config, "foobar", "foobar"),
+        "quote_only_trailing_newline": (quote_only_config, "foobar\n", "'foobar\n'"),
         "escape_only": (escape_only_config, "foo bar", "foo\\ bar"),
         "escape_only_start_end": (escape_only_config, " foo bar ", "\\ foo\\ bar\\ "),
     }
@@ -3336,6 +3349,62 @@ def test_quote_escape(backend_parameters, input, expected_result, test_backend):
         setattr(test_backend, param, value)
 
     assert test_backend.escape_and_quote_field(input) == expected_result
+
+
+@pytest.mark.parametrize(
+    "field_escape,field_escape_quote",
+    [(None, True), ("", True), ("\\", False)],
+    ids=["no_escape", "empty_escape", "quote_not_escaped"],
+)
+def test_quote_field_with_unescapable_quote(test_backend, field_escape, field_escape_quote):
+    test_backend.field_quote = "'"
+    test_backend.field_quote_pattern = None
+    test_backend.field_escape = field_escape
+    test_backend.field_escape_quote = field_escape_quote
+
+    assert test_backend.escape_and_quote_field("foo bar") == "'foo bar'"
+    with pytest.raises(SigmaValueError, match="field quote"):
+        test_backend.escape_and_quote_field("foo' or bar")
+
+
+def test_quote_field_with_quote_unquoted(test_backend):
+    """A field name that is not quoted can contain the quoting character."""
+    test_backend.field_quote = "'"
+    test_backend.field_quote_pattern = re.compile("^[\\w']+$")
+    test_backend.field_escape = None
+
+    assert test_backend.escape_and_quote_field("foo'bar") == "foo'bar"
+
+
+@pytest.mark.parametrize(
+    "negation,value,expected",
+    [
+        (True, "foobar", False),
+        (True, "foo bar", True),
+        (True, "foobar\n", True),
+        (False, "foobar", True),
+        (False, "foo bar", False),
+        (False, "foobar\n", True),
+    ],
+)
+def test_decide_string_quoting_pattern(test_backend, monkeypatch, negation, value, expected):
+    monkeypatch.setattr(test_backend, "str_quote_pattern", re.compile("^\\w+$"))
+    monkeypatch.setattr(test_backend, "str_quote_pattern_negation", negation)
+    assert test_backend.decide_string_quoting(SigmaString(value)) == expected
+
+
+def test_convert_value_cidr_field_quoting(test_backend):
+    assert test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            "field A) or (field B|cidr": 192.168.0.0/14
+                        condition: sel
+                """)) == ["cidrmatch('field A) or (field B', \"192.168.0.0/14\")"]
 
 
 def test_multi_field_mapping_conversion():
@@ -3679,7 +3748,7 @@ def not_eq_backend(test_backend, monkeypatch):
                             fieldA|cidr: 192.168.0.0/16
                         condition: not sel
             """,
-            "not cidrmatch('mappedA', \"192.168.0.0/16\")",
+            'not cidrmatch(mappedA, "192.168.0.0/16")',
             id="cidr_without_negated_expression",
         ),
         pytest.param(

@@ -60,7 +60,7 @@ class TextQueryTestBackend(TextQueryBackend):
     case_sensitive_endswith_expression: ClassVar[str] = "{field} endswith_cased {value}"
     case_sensitive_contains_expression: ClassVar[str] = "{field} contains_cased {value}"
 
-    cidr_expression: ClassVar[str] = "cidrmatch('{field}', \"{value}\")"
+    cidr_expression: ClassVar[str] = 'cidrmatch({field}, "{value}")'
 
     compare_op_expression: ClassVar[str] = "{field}{operator}{value}"
     compare_operators: ClassVar[dict[CompareOperators, str]] = {

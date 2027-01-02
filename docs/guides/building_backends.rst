@@ -143,8 +143,12 @@ condition raises a ``SigmaFeatureNotSupportedByBackendError``.
 * ``field_quote``: Character to quote field names (e.g., ``"'"`` or ``'``"``.
 * ``field_quote_pattern``: Regex pattern — fields matching (or not matching, depending on
   negation) this pattern are quoted.
-* ``field_quote_pattern_negation``: If ``True``, quote fields that do NOT match the pattern.
-* ``field_escape``: Character used to escape special characters in field names.
+* ``field_quote_pattern_negation``: If ``True`` (default), quote fields that do NOT match the
+  pattern as a whole. If ``False``, quote fields that match the pattern at their beginning.
+* ``field_escape``: Character used to escape special characters in field names. The quoting
+  character (unless ``field_escape_quote`` is disabled) and the escaping character itself are
+  escaped too. A field name that contains the quoting character and can't be escaped raises a
+  ``SigmaValueError``.
 
 **String/Value Handling:**
 

@@ -2087,24 +2087,34 @@ class TextQueryBackend(Backend):
         Escape field name by prepending pattern matches of field_escape_pattern with field_escape
         string. If field_escape_quote is set to True (default) and field escaping string is defined
         in field_escape, all instances of the field quoting character are escaped before quoting.
+        The field escaping string itself is escaped too, so that it can't change the meaning of a
+        following escaped or quoting character.
 
         Quote field name with field_quote if field_quote_pattern (doesn't) matches the original
         (unescaped) field name. If field_quote_pattern_negation is set to True (default) the pattern matching
         result is negated, which is the default behavior. In this case the field name is quoted if
-        the pattern doesn't matches.
+        the pattern doesn't match the whole field name. If it is set to False, the field name is
+        quoted if the pattern matches at the beginning of the field name.
+
+        A field name that contains the field quoting character and gets quoted raises a
+        SigmaValueError if the quoting character can't be escaped.
         """
-        if self.field_escape is not None:  # field name escaping
+        if self.field_escape:  # field name escaping
             if (
                 self.field_escape_pattern is not None
-            ):  # Match all occurrences of field_escpae_pattern if defined and initialize match position set with result.
+            ):  # Match all occurrences of field_escape_pattern if defined and initialize match position set with result.
                 match_positions = {
                     match.start() for match in self.field_escape_pattern.finditer(field_name)
                 }
             else:
                 match_positions = set()
 
+            # Add positions of the escape string itself to match position set
+            re_escape = re.compile(re.escape(self.field_escape))
+            match_positions.update((match.start() for match in re_escape.finditer(field_name)))
+
             if (
-                self.field_escape_quote and self.field_quote is not None
+                self.field_escape_quote and self.field_quote
             ):  # Add positions of quote string to match position set
                 re_quote = re.compile(re.escape(self.field_quote))
                 match_positions.update((match.start() for match in re_quote.finditer(field_name)))
@@ -2122,22 +2132,46 @@ class TextQueryBackend(Backend):
 
         if self.field_quote is not None:  # Field quoting
             if self.field_quote_pattern is not None:  # Match field quote pattern...
-                quote = bool(self.field_quote_pattern.match(escaped_field_name))
-                if (
-                    self.field_quote_pattern_negation
-                ):  # ...negate result of matching, if requested...
-                    quote = not quote
+                quote = self.match_quote_pattern(
+                    self.field_quote_pattern, self.field_quote_pattern_negation, escaped_field_name
+                )
             else:
                 quote = True
 
             if quote:  #  ...and quote if pattern (doesn't) matches
+                if (
+                    self.field_quote != ""
+                    and self.field_quote in field_name
+                    and not (self.field_escape and self.field_escape_quote)
+                ):
+                    raise SigmaValueError(
+                        f"Field name '{field_name}' contains the field quote {self.field_quote} "
+                        "that can't be escaped by the backend."
+                    )
                 return self.field_quote + escaped_field_name + self.field_quote
         return escaped_field_name
+
+    @staticmethod
+    def match_quote_pattern(pattern: re.Pattern[str], negation: bool, value: str) -> bool:
+        """
+        Decide with a field_quote_pattern or str_quote_pattern if a value has to be quoted.
+
+        With negation the pattern describes values that need no quoting and must match the whole
+        value. A pattern like ^\\w+$ would otherwise accept a value with a trailing line break,
+        and a pattern without end anchor each value with a harmless beginning. Without negation
+        the pattern describes values that need quoting and a match at the beginning of the value
+        is sufficient.
+        """
+        if negation:
+            return pattern.fullmatch(value) is None
+        else:
+            return pattern.match(value) is not None
 
     def decide_string_quoting(self, s: SigmaString) -> bool:
         """
         Decide if string is quoted based on the pattern in the class attribute str_quote_pattern. If
-        this matches (or not matches if str_quote_pattern_negation is set to True), the string is quoted.
+        this matches (or doesn't match the whole string if str_quote_pattern_negation is set to
+        True), the string is quoted.
         """
         if self.str_quote == "":  # No quoting if quoting string is empty.
             return False
@@ -2145,10 +2179,9 @@ class TextQueryBackend(Backend):
         if self.str_quote_pattern is None:  # Always quote if pattern is not set.
             return True
         else:
-            match = bool(self.str_quote_pattern.match(str(s)))
-            if self.str_quote_pattern_negation:
-                match = not match
-            return match
+            return self.match_quote_pattern(
+                self.str_quote_pattern, self.str_quote_pattern_negation, str(s)
+            )
 
     def quote_string(self, s: str) -> str:
         """Put quotes around string."""
@@ -2458,7 +2491,7 @@ class TextQueryBackend(Backend):
             self.cidr_expression is not None
         ):  # native CIDR support from backend with expression templates.
             return self.cidr_expression.format(
-                field=cond.field,
+                field=self.escape_and_quote_field(cond.field),
                 value=str(cidr.network),
                 network=cidr.network.network_address,
                 prefixlen=cidr.network.prefixlen,

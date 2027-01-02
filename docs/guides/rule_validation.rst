@@ -275,6 +275,9 @@ Check detection values for potential issues.
    * - ``EscapedWildcardValidator``
      - ``escaped_wildcard``
      - Detects escaped wildcards (``\*`` or ``\?``) in rule logic.
+   * - ``EmptySubstringValueValidator``
+     - ``empty_substring_value``
+     - Detects empty string values with ``contains``, ``startswith``, or ``endswith`` modifiers.
 
 Log Source Validators (``sigma.validators.core.logsources``)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

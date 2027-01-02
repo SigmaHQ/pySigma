@@ -496,3 +496,28 @@ detection:
         SigmaRule.from_yaml(yaml_str)
     with pytest.raises(SigmaYAMLError, match="for merging, but found scalar"):
         SigmaCollection.from_yaml(yaml_str)
+
+
+@pytest.mark.parametrize("merged", ["{1: v}", "[{f: v}, {yes: v}]", "{f: v, f: w}"])
+def test_merge_key_with_mapping_written_as_value_is_checked(merged):
+    # A mapping that is written as the value of a merge key is merged without being constructed.
+    yaml_str = f"""
+title: t
+logsource: {{product: x}}
+detection:
+    s:
+        <<: {merged}
+        g: v
+    condition: s
+"""
+    if "f: w" in merged:  # duplicates in merged mappings override each other like in PyYAML
+        for rule in (SigmaRule.from_yaml(yaml_str), SigmaCollection.from_yaml(yaml_str).rules[0]):
+            assert [item.field for item in rule.detection.detections["s"].detection_items] == [
+                "f",
+                "g",
+            ]
+    else:
+        with pytest.raises(yaml.YAMLError, match="mapping keys must be strings"):
+            SigmaRule.from_yaml(yaml_str)
+        with pytest.raises(SigmaYAMLError, match="mapping keys must be strings"):
+            SigmaCollection.from_yaml(yaml_str)

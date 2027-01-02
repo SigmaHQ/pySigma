@@ -108,9 +108,12 @@ class SigmaYAMLRestrictions(yaml.constructor.SafeConstructor, yaml.resolver.Reso
         if isinstance(node, yaml.MappingNode):
             self.flatten_mapping(node)
             keys = set()
-            # Entries added by merge keys are overridden by the own entries of the mapping and
-            # were already checked in the mapping they originate from.
-            for key_node, _ in node.value[self._merged_counts.get(node, 0) :]:
+            # Entries added by merge keys come first. They may be overridden by each other and
+            # by the own entries of the mapping, so only the own entries are checked for
+            # duplicates. Their keys must be strings as well: the mapping they come from isn't
+            # constructed itself if it is written as the value of the merge key.
+            merged_entries = self._merged_counts.get(node, 0)
+            for position, (key_node, _) in enumerate(node.value):
                 key = self.construct_object(key_node, deep=deep)
                 if not isinstance(key, str):
                     raise yaml.constructor.ConstructorError(
@@ -119,6 +122,8 @@ class SigmaYAMLRestrictions(yaml.constructor.SafeConstructor, yaml.resolver.Reso
                         f"found a key of type {type(key).__name__}, mapping keys must be strings",
                         key_node.start_mark,
                     )
+                if position < merged_entries:
+                    continue
                 if key in keys:
                     raise yaml.constructor.ConstructorError(
                         "while constructing a mapping",

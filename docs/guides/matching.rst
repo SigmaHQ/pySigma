@@ -90,7 +90,14 @@ does not contain a ``users.tags`` field.
 Field values do not have to be typed. Events parsed from XML or text, like Windows event logs,
 usually carry every value as a string, so numeric values in rules (``EventID: 4688``) and the
 ``|lt``, ``|lte``, ``|gt`` and ``|gte`` modifiers also match numeric strings like ``"4688"``, and
-boolean values match the strings ``"true"`` and ``"false"``.
+boolean values match the strings ``"true"`` and ``"false"``. A numeric string is a decimal number
+in ASCII digits with an optional sign, fraction and exponent, and it can be surrounded by
+whitespace: ``" 4688"``, ``"4688.0"`` and ``"4.688e3"`` are numbers, while ``"4_688"``, ``"nan"``
+and ``"inf"`` are not. A value that can't be compared with a number, like ``"many"`` or an object,
+doesn't match the ``|lt``, ``|lte``, ``|gt`` and ``|gte`` modifiers.
+
+Subclasses of ``dict`` and ``list`` are handled like nested objects and lists. Other containers,
+like tuples, are matched as a single value.
 
 An optional ``raw`` string can be supplied when keyword (field-less) detection items need to
 search the raw log text:
@@ -118,7 +125,9 @@ a matching pair.
 
 If ``raw`` is omitted, the matcher falls back to a JSON serialisation of ``data`` for keyword
 searches. The values in it are not escaped, so keywords with backslashes, quotes or non-ASCII
-characters are found.
+characters are found. Values that JSON can't represent, like ``datetime`` objects, are contained
+as their string representation. The serialisation is only created if a rule with keywords is
+evaluated for the event.
 
 Keyword searches are case-insensitive by default. Use a field-less ``|cased`` item to search
 case-sensitively, including when the value contains wildcards:
@@ -230,7 +239,11 @@ for its faster one runs out.
 
 RE2 does not support backreferences or lookaround assertions. Rules using these constructs
 raise an error when the matcher is constructed under ``SafePolicy``. Only for trusted rule sets,
-the Python ``re`` engine can be selected explicitly:
+the Python ``re`` engine can be selected explicitly. The patterns for wildcard strings are built
+in a way that doesn't backtrack with this engine, so the time to match them doesn't depend on
+the content of an event. This does not apply to ``|re`` values: with the Python ``re`` engine, a
+long event value can take very long to match against a regular expression that is prone to
+backtracking, even if the rule is trustworthy.
 
 .. code-block:: python
 
@@ -249,6 +262,9 @@ keyword. Instead of compiling them to expressions that never match, which would 
 false negatives, :class:`~sigma.matching.SigmaMatcher` (and
 :class:`~sigma.matching.compiler.MatchCompiler`) raise a
 :class:`~sigma.exceptions.SigmaFeatureNotSupportedByBackendError` with the location of the rule.
+
+The same error is raised for a correlation rule that references another correlation rule.
+Correlation rules only receive the matches of detection rules, so such a rule would never fire.
 
 Bulk Matching
 -------------
@@ -300,7 +316,7 @@ Error Handling
 
 By default, errors are raised: a rule that can't be processed by the pipeline or compiled
 aborts the creation of the :class:`~sigma.matching.SigmaMatcher`, and an error raised while
-evaluating a rule (e.g. comparing a non-numeric string with a number) aborts the matching of the
+evaluating a rule aborts the matching of the
 event. With ``collect_errors=True``, errors are isolated per rule: rules that can't be compiled
 are skipped, and an error while evaluating a rule doesn't affect the other rules. The errors are
 collected as :class:`~sigma.matching.SigmaMatchError` objects in
@@ -347,7 +363,9 @@ The fields in ``group-by`` and ``condition.field`` are resolved like the fields 
 a list, the event belongs to the group of each distinct element. If ``condition.field`` contains a
 list, ``value_count`` counts its distinct elements, while the numeric aggregations (``value_sum``,
 ``value_avg``, ``value_median`` and ``value_percentile``) use every element, including duplicates.
-Objects and lists within lists are treated like a missing value.
+Objects and lists within lists are treated like a missing value. The numeric aggregations skip
+values that aren't finite numbers, like ``"nan"`` or ``"inf"``, so that a single event can't
+decide the result for the whole time window.
 
 For extended ``temporal_ordered`` conditions, positive operands of ``and`` must match in
 timestamp order, including operands within parentheses. Repeated events can provide a later
@@ -403,7 +421,7 @@ For ``value_percentile`` correlations, ``condition.percentile`` defaults to ``95
 when omitted. An explicit ``0`` selects the smallest numeric value in the current group
 and time window; ``100`` selects the largest.
 
-Three constructor parameters control memory use for correlation state:
+Four constructor parameters control memory use for correlation state:
 
 * ``max_events_per_match`` (default ``100``) — caps the number of events stored per
   correlation match to avoid unbounded memory growth on high-cardinality rules. It only limits
@@ -419,7 +437,13 @@ Three constructor parameters control memory use for correlation state:
   entries are all outside of the time window is removed, or, if there is none, the least recently
   updated group. Set it to ``None`` for no limit.
 
-Both limits must be positive integers or ``None``, otherwise the constructor raises a
+* ``max_correlation_groups_per_event`` (default ``1000``) — limits the number of groups of a
+  correlation rule that one event is added to. An event belongs to one group for each
+  combination of the values of its ``group-by`` fields, so a few lists in one event can result in
+  millions of groups. Further groups are dropped with a warning and the event is counted as
+  ``truncated_matches`` in the statistics. Set it to ``None`` for no limit.
+
+These three limits must be positive integers or ``None``, otherwise the constructor raises a
 :class:`~sigma.exceptions.SigmaConfigurationError`.
 
 A limit can make a rule unusable: ``gte: 1500`` can never fire if only 1000 entries are kept per
@@ -441,10 +465,12 @@ are treated as UTC, naive and aware timestamps can be mixed.
 
 The size of the state and the removals caused by the limits are available as
 ``matcher.correlation_state_statistics`` (a :class:`~sigma.matching.CorrelationStateStatistics`
-with ``groups``, ``entries``, ``evicted_entries``, ``evicted_groups`` and ``evicted_live_groups``,
-the latter counting groups removed although they had entries within the time window). A
-``RuntimeWarning`` is emitted when the entry limit is first reached and when groups with entries
-in the time window are removed.
+with ``groups``, ``entries``, ``evicted_entries``, ``evicted_groups``, ``evicted_live_groups``,
+counting groups removed although they had entries within the time window, and
+``truncated_matches``, counting events that belonged to more groups than
+``max_correlation_groups_per_event``). A ``RuntimeWarning`` is emitted when the entry limit is
+first reached, when groups with entries in the time window are removed and when an event first
+exceeds the number of groups per event.
 
 .. warning::
 
@@ -454,7 +480,10 @@ in the time window are removed.
      create many distinct group keys can evict the state of a group that is waiting for further
      matches (e.g. a victim with 9 of 10 failed logons). With ``max_correlation_groups=100000``
      and a timespan of 5 minutes about 333 events per second are enough to evict every group
-     with entries in the time window. Watch ``evicted_live_groups`` and the warning, size the
+     with entries in the time window. ``max_correlation_groups_per_event`` keeps a single event
+     with lists in its group-by fields from doing the same, but an event that exceeds it is not
+     counted in the groups that were dropped. Watch ``evicted_live_groups``,
+     ``truncated_matches`` and the warnings, size the
      limits for the expected cardinality of the group-by fields, and choose group-by fields the
      attacker can't choose freely where possible. The same applies to timestamps: an event with
      a timestamp far in the future expires the entries of its group before its window, with or

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import warnings
 from bisect import bisect_left
 from collections import defaultdict
 from datetime import datetime
-from itertools import product
+from itertools import islice, product
+from math import isfinite, prod
 from statistics import median
 from typing import Any
 from uuid import UUID
@@ -21,7 +23,7 @@ from sigma.correlations import (
     SigmaRuleReference,
 )
 from sigma.exceptions import SigmaConfigurationError
-from sigma.matching.compiler import field_values
+from sigma.matching.compiler import _to_number, field_values
 from sigma.matching.event import Event
 from sigma.matching.match import SigmaMatch
 from sigma.matching.state import SlidingWindowState, normalize_timestamp
@@ -94,6 +96,7 @@ class SigmaCorrelationRuleMatcher:
         max_state: int | None = None,
         max_events_per_match: int | None = 100,
         max_groups: int | None = None,
+        max_groups_per_event: int | None = None,
     ) -> None:
         required = required_state_entries(rule)
         if max_state is not None and required > max_state:
@@ -105,6 +108,9 @@ class SigmaCorrelationRuleMatcher:
             )
         self.rule = rule
         self.max_events_per_match = max_events_per_match
+        self.max_groups_per_event = max_groups_per_event
+        self.truncated_matches = 0
+        """Number of matches that belonged to more groups than ``max_groups_per_event``."""
         self._state = SlidingWindowState(
             window_seconds=rule.timespan.seconds,
             max_entries=max_state,
@@ -131,7 +137,11 @@ class SigmaCorrelationRuleMatcher:
     def _extract_group_keys(self, match: SigmaMatch) -> list[tuple[Any, ...]]:
         """Extract group-by field values from match events.
 
-        A match belongs to multiple groups if a group-by field has multiple values (lists).
+        A match belongs to multiple groups if a group-by field has multiple values (lists): one
+        group for each combination of the values. The number of combinations is the product of
+        the numbers of values, so they are never built as a whole. At most
+        ``max_groups_per_event`` groups are returned, further ones are dropped (counted in
+        :attr:`truncated_matches`, with a warning).
         """
         if not self.rule.group_by:
             return [()]
@@ -144,8 +154,19 @@ class SigmaCorrelationRuleMatcher:
         for field_name in self.rule.group_by:
             # Check aliases
             resolved_field = self._resolve_alias(field_name, match)
-            values.append(field_values(event.data, resolved_field) or [None])
-        return list(dict.fromkeys(product(*values)))
+            # Distinct values yield distinct combinations.
+            values.append(list(dict.fromkeys(field_values(event.data, resolved_field))) or [None])
+        limit = self.max_groups_per_event
+        if limit is not None and prod(len(field) for field in values) > limit:
+            self.truncated_matches += 1
+            if self.truncated_matches == 1:
+                warnings.warn(
+                    f"An event belongs to more than {limit} groups of the correlation rule "
+                    f"'{self.rule.name or self.rule.title}', further groups are dropped.",
+                    RuntimeWarning,
+                    stacklevel=4,
+                )
+        return list(islice(product(*values), limit))
 
     def _resolve_alias(self, field_name: str, match: SigmaMatch) -> str:
         """Resolve field alias to actual field name based on source rule."""
@@ -416,14 +437,21 @@ class SigmaCorrelationRuleMatcher:
         if field_ref is None:
             return []
 
+        # Values that aren't finite numbers are skipped like missing values. A single "nan" or
+        # "inf" in an event would otherwise decide the result for the whole time window.
         values: list[float] = []
         for m in matches:
             for e in m.events:
                 for val in field_values(e.data, field_ref):  # type: ignore[arg-type]
+                    val = _to_number(val)
+                    if isinstance(val, str):
+                        continue
                     try:
-                        values.append(float(val))
-                    except (ValueError, TypeError):
-                        pass
+                        number = float(val)
+                    except (ValueError, TypeError, OverflowError):
+                        continue
+                    if isfinite(number):
+                        values.append(number)
 
         if not values:
             return []

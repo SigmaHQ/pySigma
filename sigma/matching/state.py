@@ -36,6 +36,9 @@ class CorrelationStateStatistics:
     """Groups removed because the number of groups exceeded ``max_correlation_groups``."""
     evicted_live_groups: int = 0
     """Removed groups that still had entries within the time window (possibly lost detections)."""
+    truncated_matches: int = 0
+    """Matches that belonged to more groups than ``max_correlation_groups_per_event`` and were
+    only added to the first of them (possibly lost detections)."""
 
     def __add__(self, other: CorrelationStateStatistics) -> CorrelationStateStatistics:
         return CorrelationStateStatistics(
@@ -44,6 +47,7 @@ class CorrelationStateStatistics:
             self.evicted_entries + other.evicted_entries,
             self.evicted_groups + other.evicted_groups,
             self.evicted_live_groups + other.evicted_live_groups,
+            self.truncated_matches + other.truncated_matches,
         )
 
 

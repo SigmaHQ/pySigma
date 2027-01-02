@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import replace
 from typing import Any, Iterable, Self
 
 from sigma.collection import SigmaCollection
 from sigma.correlations import SigmaCorrelationRule, SigmaExtendedCorrelationCondition
-from sigma.exceptions import SigmaConfigurationError
+from sigma.exceptions import SigmaConfigurationError, SigmaFeatureNotSupportedByBackendError
 from sigma.matching.compiler import MatchCompiler
 from sigma.matching.correlation_matcher import (
     SigmaCorrelationRuleMatcher,
@@ -49,6 +50,7 @@ class SigmaMatcher:
         policy: SigmaPolicy | None = None,
         collect_errors: bool = False,
         max_correlation_groups: int | None = 100_000,
+        max_correlation_groups_per_event: int | None = 1000,
     ) -> None:
         """
         Args:
@@ -59,6 +61,9 @@ class SigmaMatcher:
             max_correlation_state: maximum number of entries in the correlation state per group.
             max_correlation_groups: maximum number of groups (distinct group-by values) kept per
                 correlation rule.
+            max_correlation_groups_per_event: maximum number of groups of a correlation rule
+                that one event is added to. An event belongs to multiple groups if its group-by
+                fields contain lists.
             policy: Sigma policy with the regular expression engine (default: pipeline policy or
                 the global default policy).
             collect_errors: isolate errors per rule instead of raising them: rules that can't
@@ -68,6 +73,7 @@ class SigmaMatcher:
         """
         _check_limit("max_correlation_state", max_correlation_state)
         _check_limit("max_correlation_groups", max_correlation_groups)
+        _check_limit("max_correlation_groups_per_event", max_correlation_groups_per_event)
         self.collect_errors = collect_errors
         self.errors: list[SigmaMatchError] = []
         """Errors collected in ``collect_errors`` mode."""
@@ -100,6 +106,15 @@ class SigmaMatcher:
         self._correlation_map: dict[str, list[SigmaCorrelationRuleMatcher]] = defaultdict(list)
         self._correlation_matchers: list[SigmaCorrelationRuleMatcher] = []
 
+        # Correlation rules only receive the matches of detection rules. A correlation rule that
+        # references another correlation rule would never fire.
+        correlation_keys = {
+            key
+            for rule in rules
+            if isinstance(rule, SigmaCorrelationRule)
+            for key in rule_keys(rule)
+        }
+
         for rule in rules:
             if isinstance(rule, SigmaRule):
                 try:
@@ -115,23 +130,33 @@ class SigmaMatcher:
                 )
                 self._dispatch[key].append(rm)
             elif isinstance(rule, SigmaCorrelationRule):
-                try:
-                    cm = SigmaCorrelationRuleMatcher(
-                        rule,
-                        max_state=max_correlation_state,
-                        max_events_per_match=max_events_per_match,
-                        max_groups=max_correlation_groups,
-                    )
-                except SigmaConfigurationError as error:
-                    self._handle_compile_error(rule, error)
-                    continue
-                self._correlation_matchers.append(cm)
                 references: list[str] = []
                 if rule.rules:
                     references = [ref.reference for ref in rule.rules]
                 elif isinstance(rule.condition, SigmaExtendedCorrelationCondition):
                     references = rule.condition.get_referenced_rules()
-                for reference in dict.fromkeys(reference_key(r) for r in references):
+                reference_keys = list(dict.fromkeys(reference_key(r) for r in references))
+                try:
+                    for reference in reference_keys:
+                        if reference in correlation_keys:
+                            raise SigmaFeatureNotSupportedByBackendError(
+                                f"Matching: correlation rule '{rule.name or rule.title}' "
+                                f"references the correlation rule '{reference}', which is not "
+                                "supported",
+                                source=rule.source,
+                            )
+                    cm = SigmaCorrelationRuleMatcher(
+                        rule,
+                        max_state=max_correlation_state,
+                        max_events_per_match=max_events_per_match,
+                        max_groups=max_correlation_groups,
+                        max_groups_per_event=max_correlation_groups_per_event,
+                    )
+                except (SigmaConfigurationError, SigmaFeatureNotSupportedByBackendError) as error:
+                    self._handle_compile_error(rule, error)
+                    continue
+                self._correlation_matchers.append(cm)
+                for reference in reference_keys:
                     self._correlation_map[reference].append(cm)
 
     def _handle_compile_error(
@@ -151,13 +176,13 @@ class SigmaMatcher:
     @property
     def correlation_state_statistics(self) -> CorrelationStateStatistics:
         """
-        Size of the correlation state and number of entries and groups removed because of the
-        limits ``max_correlation_state`` and ``max_correlation_groups``, summed over all
-        correlation rules.
+        Size of the correlation state and number of entries, groups and matches affected by the
+        limits ``max_correlation_state``, ``max_correlation_groups`` and
+        ``max_correlation_groups_per_event``, summed over all correlation rules.
         """
         total = CorrelationStateStatistics()
         for cm in self._correlation_matchers:
-            total = total + cm._state.statistics
+            total = total + replace(cm._state.statistics, truncated_matches=cm.truncated_matches)
         return total
 
     @property

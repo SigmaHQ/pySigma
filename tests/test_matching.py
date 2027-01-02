@@ -446,13 +446,28 @@ detection:
             ]
         )
 
+    @staticmethod
+    def _fail_for_count(matcher, count):
+        """Let the rule "numeric" raise a TypeError for events with this value of count."""
+        rule_matcher = next(rm for rm in matcher._all_rule_matchers if rm.rule.name == "numeric")
+        matches = rule_matcher.matches
+
+        def failing_matches(event):
+            if event.data.get("count") == count:
+                raise TypeError("evaluation failed")
+            return matches(event)
+
+        rule_matcher.matches = failing_matches
+
     def test_match_error_raised_by_default(self):
         matcher = SigmaMatcher(SigmaCollection.from_yaml(self.RULES))
+        self._fail_for_count(matcher, "many")
         with pytest.raises(TypeError):
             matcher.match(self._event({"count": "many", "user": "admin"}))
 
     def test_match_error_collected(self):
         matcher = SigmaMatcher(SigmaCollection.from_yaml(self.RULES), collect_errors=True)
+        self._fail_for_count(matcher, "many")
         for _ in range(2):
             matches = matcher.match(self._event({"count": "many", "user": "admin"}))
             assert [m.rule.name for m in matches] == ["plain"]
@@ -3822,3 +3837,497 @@ class TestRegexEngineLimits:
             f"longer than the limit of 10 characters (max_pattern_length) in {path.resolve()}"
         )
         assert isinstance(excinfo.value.__cause__, policy.regex_engine.error)
+
+
+def _rule(detection: str, name: str = "test") -> str:
+    return f"""
+title: Test
+name: {name}
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+{detection}
+"""
+
+
+class TestCompiledCodeSize:
+    """The memory used by a compiled rule must grow linearly with the number of its values."""
+
+    def test_predicates_share_one_namespace(self):
+        from sigma.matching.compiler import MatchCompiler
+
+        values = "".join(f"            - 'value{i}'\n" for i in range(50))
+        rule = SigmaCollection.from_yaml(
+            _rule(f"    sel:\n        Image:\n{values}    condition: sel")
+        ).rules[0]
+        flat, nested = MatchCompiler().compile_rule_variants(rule)
+        namespace = nested.__globals__
+        assert flat.__globals__ is namespace
+        predicates = [value for name, value in namespace.items() if name.startswith("_field_")]
+        assert len(predicates) == 50
+        assert all(predicate.__globals__ is namespace for predicate in predicates)
+        assert nested({"Image": ["other", "VALUE49"]}, None)
+        assert not nested({"Image": ["other"]}, None)
+
+    def test_many_values_reused_with_aliases(self):
+        """A small rule that uses the same values in many detection items."""
+        import tracemalloc
+
+        values = ", ".join(f"v{i}" for i in range(100))
+        selections = "".join(f"    sel{i}:\n        f{i}: *values\n" for i in range(50))
+        collection = SigmaCollection.from_yaml(
+            _rule(f"    sel:\n        f: &values [{values}]\n{selections}    condition: 1 of sel*")
+        )
+        tracemalloc.start()
+        try:
+            matcher = SigmaMatcher(collection)
+            size, _ = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert size < 30_000_000  # about 10 MB, it was about 370 MB with a namespace per value
+        assert len(matcher.match(_make_event({"f49": ["x", "V99"]}))) == 1
+        assert len(matcher.match(_make_event({"f49": ["x", "V100"]}))) == 0
+
+
+class TestEventValuesAreNotTrusted:
+    """Event values chosen by an attacker must neither raise errors nor slow down matching."""
+
+    COMPARE_RULES = (
+        _rule("    sel:\n        count|gt: 5\n    condition: sel", "numeric")
+        + "---"
+        + _rule("    sel:\n        user: admin\n    condition: sel", "plain")
+    )
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "many",
+            "",
+            "5x",
+            "nan",
+            "inf",
+            "Infinity",
+            "1_000",
+            "１０",
+            {"a": 10},
+            [["10"]],
+            [{"a": 10}],
+        ],
+        ids=repr,
+    )
+    @pytest.mark.parametrize("modifier", ["lt", "lte", "gt", "gte"])
+    def test_comparison_with_value_that_is_not_a_number(self, modifier, value):
+        rules = self.COMPARE_RULES.replace("count|gt", f"count|{modifier}")
+        matcher = SigmaMatcher(SigmaCollection.from_yaml(rules))
+        events = [_make_event({"count": value, "user": "admin"})] * 2
+        assert [m.rule.name for m in matcher.bulk_match(events)] == ["plain", "plain"]
+
+    def test_comparison_of_other_list_elements(self):
+        matcher = SigmaMatcher(SigmaCollection.from_yaml(self.COMPARE_RULES))
+        matches = matcher.match(_make_event({"count": ["many", {"a": 1}, "6"]}))
+        assert [m.rule.name for m in matches] == ["numeric"]
+
+    def test_neq_with_value_that_is_not_a_number(self):
+        rules = SigmaCollection.from_yaml(self.COMPARE_RULES.replace("count|gt", "count|neq"))
+        matcher = SigmaMatcher(rules)
+        assert len(matcher.match(_make_event({"count": "many"}))) == 1
+        assert len(matcher.match(_make_event({"count": "5"}))) == 0
+
+    @pytest.mark.parametrize(
+        "value,expected",
+        [
+            (4688, True),
+            (4688.0, True),
+            ("4688", True),
+            (" 4688\n", True),
+            ("+4688", True),
+            ("4688.0", True),
+            ("4688.", True),
+            ("4.688e3", True),
+            ("46880E-1", True),
+            ("4_688", False),
+            ("４６８８", False),
+            ("4688 0", False),
+            ("0x1250", False),
+            ("4688f", False),
+            ("", False),
+            (".", False),
+            ("e3", False),
+        ],
+    )
+    def test_numeric_strings(self, value, expected):
+        rules = SigmaCollection.from_yaml(
+            _rule("    sel:\n        EventID: 4688\n    condition: sel")
+        )
+        assert bool(SigmaMatcher(rules).match(_make_event({"EventID": value}))) == expected
+
+    @pytest.mark.parametrize("value", ["nan", "NaN", "inf", "-inf", "infinity", "1_0"])
+    def test_to_number_keeps_strings_that_are_not_decimal_numbers(self, value):
+        from sigma.matching.compiler import _to_number
+
+        assert _to_number(value) is value
+
+    def test_raw_log_is_only_built_for_keyword_rules(self):
+        from sigma.matching.compiler import MatchCompiler
+
+        fields = SigmaCollection.from_yaml(
+            _rule("    sel:\n        user: admin\n    condition: sel")
+        )
+        keywords = SigmaCollection.from_yaml(
+            _rule(
+                "    sel:\n        user: admin\n    keywords:\n        - root\n    condition: sel or keywords"
+            )
+        )
+        compiler = MatchCompiler()
+        assert [m.uses_raw for m in compiler.compile_rule_variants(fields.rules[0])] == [False] * 2
+        assert [m.uses_raw for m in compiler.compile_rule_variants(keywords.rules[0])] == [True] * 2
+
+        event = _make_event({"user": "admin"})
+        assert len(SigmaMatcher(fields).match(event)) == 1
+        assert event._raw_cache is None
+        assert len(SigmaMatcher(keywords).match(event)) == 1
+        assert event._raw_cache == '{"user": "admin"}'
+
+    @pytest.mark.parametrize(
+        "value", [datetime(2026, 1, 2, tzinfo=timezone.utc), b"bytes", {1, 2}, object()], ids=repr
+    )
+    def test_event_value_that_json_cannot_represent(self, value):
+        fields = _rule("    sel:\n        user: admin\n    condition: sel", "fields")
+        keywords = _rule(
+            "    keywords:\n        - admin\n        - '2026-01-02*'\n    condition: keywords",
+            "keywords",
+        )
+        matcher = SigmaMatcher(SigmaCollection.from_yaml(fields + "---" + keywords))
+        matches = matcher.match(_make_event({"user": "admin", "value": value}))
+        assert [m.rule.name for m in matches] == ["fields", "keywords"]
+
+    def test_raw_log_contains_string_of_value_that_json_cannot_represent(self):
+        event = _make_event({"time": datetime(2026, 1, 2, tzinfo=timezone.utc)})
+        assert event.get_raw() == '{"time": "2026-01-02 00:00:00+00:00"}'
+
+    def test_list_values_are_matched_without_copying_the_event(self):
+        from sigma.matching.compiler import _match_field_reference, _match_values
+
+        data = {"field": ["a", "b"], "other": ["b"], **{f"key{i}": i for i in range(100)}}
+        seen = []
+
+        def predicate(event_data):
+            seen.append(event_data)
+            return False
+
+        assert not _match_values(data, "field", predicate)
+        assert not _match_field_reference(data, "field", "other", predicate)
+        assert seen == [
+            {"field": "a"},
+            {"field": "b"},
+            {"field": "a", "other": "b"},
+            {"field": "b", "other": "b"},
+        ]
+
+    def test_large_list_in_event_with_many_fields(self):
+        import time
+
+        rules = _rule("    sel:\n        field|contains: evil\n    condition: sel") + "---"
+        rules += _rule("    sel:\n        field|fieldref: other\n    condition: sel", "reference")
+        matcher = SigmaMatcher(SigmaCollection.from_yaml(rules))
+        data = {f"key{i}": "value" for i in range(20_000)}
+        data["field"] = ["value"] * 20_000 + ["EVIL"]
+        data["other"] = ["evil"]
+        event = _make_event(data)
+        start = time.perf_counter()
+        matches = matcher.match(event)
+        assert time.perf_counter() - start < 1.0  # it took some seconds with a copy for each value
+        assert [m.rule.name for m in matches] == ["test", "reference"]
+
+    @pytest.mark.parametrize("kind", ["dict", "list"])
+    def test_subclasses_of_dict_and_list(self, kind):
+        from collections import OrderedDict, UserList
+
+        class Values(list):
+            pass
+
+        rules = _rule("    sel:\n        process.name: evil.exe\n    condition: sel") + "---"
+        rules += _rule("    sel:\n        tags: admin\n    condition: sel", "tags")
+        matcher = SigmaMatcher(SigmaCollection.from_yaml(rules))
+        if kind == "dict":
+            event = _make_event({"process": OrderedDict(name="evil.exe")})
+            expected = ["test"]
+        else:
+            event = _make_event({"tags": Values(["user", "admin"])})
+            expected = ["tags"]
+        assert not event.is_flat()
+        assert [m.rule.name for m in matcher.match(event)] == expected
+
+
+class TestBacktrackingEngineWildcards:
+    """Wildcards must not cause backtracking in the regex engine of Python's re module."""
+
+    @pytest.mark.parametrize(
+        "value,anchored,pattern",
+        [
+            ("abc", True, "^abc$"),
+            ("a?c", True, "^a.c$"),
+            ("a*", True, "^a.*"),
+            ("*a", True, "^.*a$"),
+            ("*a*", True, "^(?>.*?a).*"),
+            ("a*b?*c.d", True, r"^a(?>.*?b.).*c\.d$"),
+            ("*a**b*", True, "^(?>.*?a)(?>.*?b).*"),
+            ("*", True, "^.*"),
+            ("a?c", False, "^(?>.*?a.c)"),
+            ("a*b", False, "^(?>.*?a)(?>.*?b)"),
+            ("*a*b*", False, "^(?>.*?a)(?>.*?b)"),
+        ],
+    )
+    def test_pattern(self, value, anchored, pattern):
+        from sigma.matching.compiler import MatchCompiler
+        from sigma.types import SigmaString
+
+        assert MatchCompiler._sigma_string_to_atomic_regex(SigmaString(value), anchored) == pattern
+
+    def test_pattern_is_only_used_for_python_engine(self):
+        from sigma.matching.compiler import MatchCompiler
+        from sigma.policy.profiles import SafePolicy, TrustedPolicy
+        from sigma.types import SigmaString
+
+        value = SigmaString("*a*b")
+        assert MatchCompiler(SafePolicy)._sigma_string_to_regex(value) == ".*a.*b$"
+        assert MatchCompiler(TrustedPolicy)._sigma_string_to_regex(value) == "^(?>.*?a).*b$"
+
+    def test_same_results_as_re2(self):
+        """Fields and keywords with random wildcard values match like with the RE2 engine."""
+        import random
+
+        from sigma.policy.profiles import SafePolicy, TrustedPolicy
+
+        rnd = random.Random(20270102)
+        values = sorted(
+            {"".join(rnd.choice("ab*?") for _ in range(rnd.randint(1, 7))) for _ in range(300)}
+            - {"*", "**", "***"}
+        )
+        texts = ["", "\n", "a\nb", "AB"] + [
+            "".join(rnd.choice("abAB\n") for _ in range(rnd.randint(0, 9))) for _ in range(200)
+        ]
+        rules = "---".join(
+            _rule(f"    sel:\n        field: '{value}'\n    condition: sel", f"field {value}")
+            + "---"
+            + _rule(f"    sel:\n        - '{value}'\n    condition: sel", f"keyword {value}")
+            + "---"
+            + _rule(
+                f"    sel:\n        field|cased: '{value}'\n    condition: sel", f"cased {value}"
+            )
+            for value in values
+        )
+        collection = SigmaCollection.from_yaml(rules)
+        safe = SigmaMatcher(collection, policy=SafePolicy)
+        trusted = SigmaMatcher(collection, policy=TrustedPolicy)
+        total = 0
+        for text in texts:
+            event = _make_event({"field": text}, raw=text)
+            expected = [m.rule.name for m in safe.match(event)]
+            assert [m.rule.name for m in trusted.match(event)] == expected, repr(text)
+            total += len(expected)
+        assert total > 10_000  # the values and texts are matching and not matching ones
+
+    @pytest.mark.parametrize(
+        "detection",
+        [
+            r"        CommandLine: '*\\AppData\\*\\Temp\\*.exe'",
+            r"        CommandLine|contains: '\\AppData\\*\\Temp\\*.exe'",
+            r"        - '\\AppData\\*\\Temp\\*.exe'",
+        ],
+        ids=["field", "contains", "keyword"],
+    )
+    def test_long_event_value(self, detection):
+        import time
+
+        from sigma.policy.profiles import TrustedPolicy
+
+        rules = SigmaCollection.from_yaml(_rule(f"    sel:\n{detection}\n    condition: sel"))
+        matcher = SigmaMatcher(rules, policy=TrustedPolicy)
+        # The longest command line of Windows has 32,767 characters.
+        value = "\\AppData\\" * 1800 + "\\Temp\\" * 2700
+        start = time.perf_counter()
+        assert matcher.match(_make_event({"CommandLine": value}, raw=value)) == []
+        assert time.perf_counter() - start < 1.0  # it took 15 seconds with backtracking
+        value += ".exe"
+        assert len(matcher.match(_make_event({"CommandLine": value}, raw=value))) == 1
+
+
+class TestCorrelationWithUntrustedEvents:
+    BASE = _rule("    sel:\n        EventID: 4625\n    condition: sel", "failed_logon")
+
+    @classmethod
+    def _rules(cls, correlation_type="event_count", group_by="[User]", condition="gte: 2"):
+        return SigmaCollection.from_yaml(cls.BASE + f"""---
+title: Correlation
+name: correlation
+status: test
+correlation:
+    type: {correlation_type}
+    rules: [failed_logon]
+    group-by: {group_by}
+    timespan: 5m
+    condition:
+        {condition}
+""")
+
+    @staticmethod
+    def _logon(seconds=0, **data):
+        return Event(
+            timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=seconds),
+            logsource=EventLogSource(category="test", product="test"),
+            data={"EventID": 4625, **data},
+        )
+
+    def test_default_limit_of_groups_per_event(self):
+        matcher = SigmaMatcher(self._rules(group_by="[User, Source]"))
+        assert matcher._correlation_matchers[0].max_groups_per_event == 1000
+        users = [f"user{i}" for i in range(40)]
+        matcher.match(self._logon(User=users, Source=[f"source{i}" for i in range(25)]))
+        assert matcher.correlation_state_statistics == CorrelationStateStatistics(
+            groups=1000, entries=1000
+        )
+
+    def test_groups_per_event_are_limited(self):
+        matcher = SigmaMatcher(
+            self._rules(group_by="[User, Source, Target]"), max_correlation_groups_per_event=10
+        )
+        values = [f"value{i}" for i in range(10_000)]  # 10**12 combinations
+        with pytest.warns(RuntimeWarning, match="more than 10 groups of the correlation rule"):
+            matches = matcher.match(self._logon(User=values, Source=values, Target=values))
+        assert [m.rule.name for m in matches] == ["failed_logon"]
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")  # only the first one causes a warning
+            matches = matcher.match(self._logon(User=values, Source=values, Target=values))
+        assert [m.rule.name for m in matches] == ["failed_logon"] + ["correlation"] * 10
+        assert [m.group_values for m in matches[1:]] == [
+            {"User": "value0", "Source": "value0", "Target": f"value{i}"} for i in range(10)
+        ]
+        assert matcher.correlation_state_statistics == CorrelationStateStatistics(
+            groups=10, entries=20, truncated_matches=2
+        )
+
+    def test_event_with_many_groups_does_not_evict_other_groups(self):
+        matcher = SigmaMatcher(
+            self._rules(condition="gte: 3"),
+            max_correlation_groups=100,
+            max_correlation_groups_per_event=50,
+        )
+        assert matcher.match(self._logon(0, User="admin"))[1:] == []
+        assert matcher.match(self._logon(1, User="admin"))[1:] == []
+        with pytest.warns(RuntimeWarning, match="more than 50 groups"):
+            matcher.match(self._logon(2, User=[f"user{i}" for i in range(1000)]))
+        assert [m.rule.name for m in matcher.match(self._logon(3, User="admin"))] == [
+            "failed_logon",
+            "correlation",
+        ]
+        assert matcher.correlation_state_statistics.evicted_groups == 0
+
+    def test_duplicate_values_are_one_group(self):
+        matcher = SigmaMatcher(
+            self._rules(group_by="[User, Source]"), max_correlation_groups_per_event=4
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            matcher.match(self._logon(User=["a", "b", "a", "b"], Source=["x", "y", "x"]))
+        assert matcher.correlation_state_statistics == CorrelationStateStatistics(
+            groups=4, entries=4
+        )
+
+    def test_no_limit_of_groups_per_event(self):
+        matcher = SigmaMatcher(
+            self._rules(group_by="[User, Source]"), max_correlation_groups_per_event=None
+        )
+        values = [f"value{i}" for i in range(40)]
+        matcher.match(self._logon(User=values, Source=values))
+        assert matcher.correlation_state_statistics.groups == 1600
+        assert matcher.correlation_state_statistics.truncated_matches == 0
+
+    @pytest.mark.parametrize("limit", [0, -1, 1.5, True, "10"])
+    def test_invalid_limit_of_groups_per_event(self, limit):
+        with pytest.raises(SigmaConfigurationError, match="max_correlation_groups_per_event"):
+            SigmaMatcher(self._rules(), max_correlation_groups_per_event=limit)
+
+    def test_statistics_are_added(self):
+        assert CorrelationStateStatistics(1, 2, 3, 4, 5, 6) + CorrelationStateStatistics(
+            truncated_matches=1
+        ) == CorrelationStateStatistics(1, 2, 3, 4, 5, 7)
+
+    @pytest.mark.parametrize(
+        "correlation_type", ["value_sum", "value_avg", "value_median", "value_percentile"]
+    )
+    @pytest.mark.parametrize(
+        "value",
+        ["nan", "NaN", "inf", "-inf", "-Infinity", float("nan"), float("-inf"), 10**400, "1_0"],
+        ids=repr,
+    )
+    def test_value_that_is_not_a_finite_number_is_skipped(self, correlation_type, value):
+        rules = self._rules(correlation_type, condition="gt: 100\n        field: Bytes")
+        matcher = SigmaMatcher(rules)
+        matcher.match(self._logon(0, User="admin", Bytes=value))
+        matches = matcher.match(self._logon(1, User="admin", Bytes=[value, "500", 500]))
+        assert [m.rule.name for m in matches] == ["failed_logon", "correlation"]
+
+    def test_only_values_that_are_not_finite_numbers(self):
+        rules = self._rules("value_sum", condition="lt: 100\n        field: Bytes")
+        matcher = SigmaMatcher(rules)
+        matches = matcher.match(self._logon(User="admin", Bytes=["nan", "-inf", "many"]))
+        assert [m.rule.name for m in matches] == ["failed_logon"]
+
+    CHAINED = """---
+title: Chained correlation
+name: chained
+status: test
+correlation:
+    type: event_count
+    rules: [REFERENCE]
+    timespan: 5m
+    condition:
+        gte: 1
+"""
+
+    @pytest.mark.parametrize(
+        "reference,chained",
+        [
+            ("correlation", CHAINED),
+            ("0e95725d-7320-415d-80f7-004da920fc11", CHAINED),
+            (
+                "correlation",
+                CHAINED.replace("event_count", "temporal")
+                .replace("gte: 1", "correlation and failed_logon")
+                .replace("    rules: [REFERENCE]\n", ""),
+            ),
+        ],
+        ids=["name", "id", "extended_condition"],
+    )
+    def test_correlation_of_correlation_is_not_supported(self, reference, chained):
+        from sigma.exceptions import SigmaFeatureNotSupportedByBackendError
+
+        rules = self.BASE + f"""---
+title: Correlation
+name: correlation
+id: 0e95725d-7320-415d-80f7-004da920fc11
+status: test
+correlation:
+    type: event_count
+    rules: [failed_logon]
+    timespan: 5m
+    condition:
+        gte: 2
+""" + chained.replace("REFERENCE", reference)
+        with pytest.raises(
+            SigmaFeatureNotSupportedByBackendError,
+            match=f"correlation rule 'chained' references the correlation rule '{reference}'",
+        ):
+            SigmaMatcher(SigmaCollection.from_yaml(rules))
+
+        matcher = SigmaMatcher(SigmaCollection.from_yaml(rules), collect_errors=True)
+        assert [(e.rule.name, e.phase) for e in matcher.errors] == [("chained", "compile")]
+        assert isinstance(matcher.errors[0].error, SigmaFeatureNotSupportedByBackendError)
+        matcher.match(self._logon(0))
+        assert [m.rule.name for m in matcher.match(self._logon(1))] == [
+            "failed_logon",
+            "correlation",
+        ]

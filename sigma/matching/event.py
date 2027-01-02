@@ -42,20 +42,23 @@ class Event:
         The result is cached, the event data shouldn't be changed after the event was matched.
         """
         if self._flat_cache is None:
-            self._flat_cache = not any(type(value) in (dict, list) for value in self.data.values())
+            self._flat_cache = not any(
+                isinstance(value, (dict, list)) for value in self.data.values()
+            )
         return self._flat_cache
 
     def get_raw(self) -> str:
         """Return raw log representation, falling back to JSON-serialized data.
 
         The fallback contains the values unescaped, e.g. ``C:\\Windows`` with one backslash, so that
-        keywords are found in it.
+        keywords are found in it. Values that JSON can't represent, like timestamps, are
+        contained as their string representation.
         """
         if self.raw is not None:
             return self.raw
         if self._raw_cache is None:
             self._raw_cache = _JSON_ESCAPE.sub(
                 lambda escape: _JSON_UNESCAPED[escape[0]],
-                json.dumps(self.data, ensure_ascii=False),
+                json.dumps(self.data, ensure_ascii=False, default=str),
             )
         return self._raw_cache

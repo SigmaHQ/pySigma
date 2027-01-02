@@ -29,6 +29,19 @@ are still loaded. A rejected filter isn't applied to any rule. A lone surrogate 
 ``repeat`` document affects every rule that the document is merged into. Loading still fails with a
 ``SigmaRuleNotFoundError`` if a correlation rule refers to a rejected rule by its name or ID.
 
+Ambiguous Rule Identifiers and Names
+------------------------------------
+
+The rules of a collection are looked up by their ``id`` or ``name``, e.g. when the references of
+a correlation rule are resolved. If different rules of a collection have the same ``id`` or
+``name``, such a lookup raises a :class:`~sigma.exceptions.SigmaAmbiguousRuleReferenceError`,
+which is a ``SigmaRuleNotFoundError``. Otherwise the rule that was loaded last would silently
+take the place of the other one. The identifiers and names that are concerned are in the
+attributes ``ambiguous_ids`` and ``ambiguous_names`` of the collection. A collection with such
+rules can still be loaded and converted as long as nothing refers to them, and a rule that is
+contained twice, e.g. because its file was loaded twice, is not ambiguous. The validators
+``identifier_uniqueness`` and ``duplicate_name`` find such rules.
+
 SigmaCollection
 ---------------
 

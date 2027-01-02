@@ -15,6 +15,7 @@ from sigma.correlations import (
     SigmaRuleReference,
 )
 from sigma.exceptions import (
+    SigmaAmbiguousRuleReferenceError,
     SigmaCollectionError,
     SigmaDetectionError,
     SigmaModifierError,
@@ -574,6 +575,102 @@ def test_index_rule_by_name_not_existing(ruleset):
         SigmaRuleNotFoundError, match="Rule 'test_rule_not_existing' not found in rule collection"
     ):
         ruleset["test_rule_not_existing"]
+
+
+DUPLICATE_RULE = """
+title: {title}
+id: 0d1c8c5c-4b6e-4d7f-9f3a-2b9e1c7a5d10
+name: base_rule
+logsource:
+    category: test
+detection:
+    selection:
+        field: {value}
+    condition: selection
+"""
+DUPLICATE_RULE_CORRELATION = """
+title: Correlation
+correlation:
+    type: event_count
+    rules: {reference}
+    group-by: user
+    timespan: 5m
+    condition:
+        gte: 10
+"""
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "base_rule",
+        "0d1c8c5c-4b6e-4d7f-9f3a-2b9e1c7a5d10",
+        UUID("0d1c8c5c-4b6e-4d7f-9f3a-2b9e1c7a5d10"),
+    ],
+)
+def test_index_rule_ambiguous(reference):
+    # The rule that was loaded last silently replaced the other one.
+    collection = SigmaCollection.from_yaml(
+        DUPLICATE_RULE.format(title="Legit", value="malicious")
+        + "---"
+        + DUPLICATE_RULE.format(title="Shadow", value="harmless")
+    )
+    assert collection.ambiguous_ids == {UUID("0d1c8c5c-4b6e-4d7f-9f3a-2b9e1c7a5d10")}
+    assert collection.ambiguous_names == {"base_rule"}
+    with pytest.raises(SigmaAmbiguousRuleReferenceError, match="is ambiguous: different rules"):
+        collection[reference]
+    with pytest.raises(SigmaRuleNotFoundError):  # the error is a SigmaRuleNotFoundError as well
+        collection[reference]
+    assert [rule.title for rule in collection] == ["Legit", "Shadow"]
+    assert collection[0].title == "Legit"
+
+
+def test_index_rule_contained_twice_is_not_ambiguous():
+    # The same rule twice, e.g. because its file was loaded twice, still identifies one rule.
+    rule = DUPLICATE_RULE.format(title="Legit", value="malicious")
+    collection = SigmaCollection.from_yaml(rule + "---" + rule)
+    assert collection.ambiguous_ids == set()
+    assert collection.ambiguous_names == set()
+    assert collection["base_rule"] is collection.rules[1]
+
+    collection = SigmaCollection([collection.rules[0], collection.rules[0]])
+    assert collection["0d1c8c5c-4b6e-4d7f-9f3a-2b9e1c7a5d10"] is collection.rules[0]
+
+
+@pytest.mark.parametrize("reference", ["base_rule", "0d1c8c5c-4b6e-4d7f-9f3a-2b9e1c7a5d10"])
+def test_correlation_with_ambiguous_rule_reference(reference):
+    # A rule with the name of another rule must not take its place in a correlation rule.
+    rules = (
+        DUPLICATE_RULE.format(title="Legit", value="malicious")
+        + "---"
+        + DUPLICATE_RULE_CORRELATION.format(reference=reference)
+        + "---"
+        + DUPLICATE_RULE.format(title="Shadow", value="harmless")
+    )
+    with pytest.raises(SigmaAmbiguousRuleReferenceError, match=f"Rule '{reference}' is ambiguous"):
+        SigmaCollection.from_yaml(rules)
+
+    # Rules with ambiguous identifiers or names can be loaded if nothing refers to them.
+    collection = SigmaCollection.from_yaml(
+        rules.replace(f"rules: {reference}", "rules: other_rule")
+        + "---"
+        + DUPLICATE_RULE.format(title="Other", value="other")
+        .replace("base_rule", "other_rule")
+        .replace("0d1c8c5c", "0d1c8c5d")
+    )
+    correlation = next(rule for rule in collection if isinstance(rule, SigmaCorrelationRule))
+    assert correlation.rules[0].rule.title == "Other"
+
+
+def test_merge_ambiguous_rule_reference():
+    legit = SigmaCollection.from_yaml(
+        DUPLICATE_RULE.format(title="Legit", value="malicious")
+        + "---"
+        + DUPLICATE_RULE_CORRELATION.format(reference="base_rule")
+    )
+    shadow = SigmaCollection.from_yaml(DUPLICATE_RULE.format(title="Shadow", value="harmless"))
+    with pytest.raises(SigmaAmbiguousRuleReferenceError, match="Rule 'base_rule' is ambiguous"):
+        SigmaCollection.merge([legit, shadow])
 
 
 @pytest.fixture

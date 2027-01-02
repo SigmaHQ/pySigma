@@ -273,6 +273,15 @@ class SigmaRuleNotFoundError(SigmaCorrelationRuleError):
     pass
 
 
+class SigmaAmbiguousRuleReferenceError(SigmaRuleNotFoundError):
+    """
+    Several different Sigma rules of a collection have the identifier or name that was looked up
+    or referenced, so that it doesn't identify one rule.
+    """
+
+    pass
+
+
 # Meta Filter Error
 
 

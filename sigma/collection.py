@@ -13,6 +13,7 @@ from typing import Self
 
 from sigma.correlations import SigmaCorrelationRule
 from sigma.exceptions import (
+    SigmaAmbiguousRuleReferenceError,
     SigmaCollectionError,
     SigmaError,
     SigmaRuleLocation,
@@ -50,6 +51,9 @@ class SigmaCollection:
     names_to_rules: dict[str, SigmaRule | SigmaCorrelationRule] = field(
         init=False, repr=False, hash=False, compare=False
     )
+    # Identifiers and names that different rules of the collection have.
+    ambiguous_ids: set[UUID] = field(init=False, repr=False, hash=False, compare=False)
+    ambiguous_names: set[str] = field(init=False, repr=False, hash=False, compare=False)
 
     def __post_init__(
         self: Self,
@@ -62,12 +66,18 @@ class SigmaCollection:
         """
         self.ids_to_rules = {}
         self.names_to_rules = {}
+        self.ambiguous_ids = set()
+        self.ambiguous_names = set()
         for rule in init_rules:
             if isinstance(rule, (SigmaRule, SigmaCorrelationRule)):
                 self.rules.append(rule)
                 if rule.id is not None:
+                    if self._is_other_rule(self.ids_to_rules.get(rule.id), rule):
+                        self.ambiguous_ids.add(rule.id)
                     self.ids_to_rules[rule.id] = rule
                 if rule.name is not None:
+                    if self._is_other_rule(self.names_to_rules.get(rule.name), rule):
+                        self.ambiguous_names.add(rule.name)
                     self.names_to_rules[rule.name] = rule
             elif isinstance(rule, SigmaFilter):
                 self.filters.append(rule)
@@ -79,6 +89,16 @@ class SigmaCollection:
         # by passing resolve_references=False as an init-only parameter.
         if resolve_references:
             self.resolve_rule_references()
+
+    @staticmethod
+    def _is_other_rule(
+        known: SigmaRule | SigmaCorrelationRule | None, rule: SigmaRule | SigmaCorrelationRule
+    ) -> bool:
+        """
+        Check if a rule differs from the rule that is already known by the same identifier or
+        name. A rule that is contained twice, e.g. because its file was loaded twice, doesn't.
+        """
+        return known is not None and known is not rule and known != rule
 
     def apply_filters(self: Self, filters: list[SigmaFilter]) -> None:
         """
@@ -527,20 +547,42 @@ class SigmaCollection:
         return len(self.rules)
 
     def __getitem__(self: Self, i: int | str | UUID) -> SigmaRule | SigmaCorrelationRule:
+        """
+        Return a rule by its position, its identifier (as UUID or string) or its name.
+
+        :raises SigmaRuleNotFoundError: if there is no such rule.
+        :raises SigmaAmbiguousRuleReferenceError: if different rules of the collection have the
+            identifier or name. This is a SigmaRuleNotFoundError, too.
+        """
         try:
             if isinstance(i, int):  # Index by position
                 return self.rules[i]
             elif isinstance(i, UUID):  # Index by UUID
-                return self.ids_to_rules[i]
+                return self._unambiguous(self.ids_to_rules[i], i in self.ambiguous_ids, i)
             elif isinstance(i, str):  # Index by UUID or name
                 try:  # Try UUID first
-                    return self.ids_to_rules[UUID(i)]
+                    rule_id = UUID(i)
                 except ValueError:  # Try name if UUID fails
-                    return self.names_to_rules[i]
+                    return self._unambiguous(self.names_to_rules[i], i in self.ambiguous_names, i)
+                return self._unambiguous(
+                    self.ids_to_rules[rule_id], rule_id in self.ambiguous_ids, i
+                )
         except IndexError:
             raise SigmaRuleNotFoundError(f"Rule at position { i } not found in rule collection")
         except KeyError:
             raise SigmaRuleNotFoundError(f"Rule '{ i }' not found in rule collection")
+
+    @staticmethod
+    def _unambiguous(
+        rule: SigmaRule | SigmaCorrelationRule, ambiguous: bool, reference: str | UUID
+    ) -> SigmaRule | SigmaCorrelationRule:
+        """Return the rule that was looked up unless other rules could be meant as well."""
+        if ambiguous:
+            raise SigmaAmbiguousRuleReferenceError(
+                f"Rule '{ reference }' is ambiguous: different rules of the rule collection have "
+                "this identifier or name"
+            )
+        return rule
 
 
 def deep_dict_update(dest: dict[Any, Any], src: dict[Any, Any]) -> dict[Any, Any]:

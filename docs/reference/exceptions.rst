@@ -81,6 +81,9 @@ Collection Exceptions
 .. autoclass:: sigma.exceptions.SigmaRuleNotFoundError
    :show-inheritance:
 
+.. autoclass:: sigma.exceptions.SigmaAmbiguousRuleReferenceError
+   :show-inheritance:
+
 Placeholder Exceptions
 ----------------------
 

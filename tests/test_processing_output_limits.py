@@ -89,7 +89,9 @@ def test_replace_stops_before_building_oversized_output(rule_collection):
             "  - type: embed\n    prefix: '" + "B" * 1_000_000 + "'\n"
             "  - type: replace\n    pattern: 'B{1000}'\n    replacement: '" + "A" * 20_000 + "'\n"
         ),
-        policy=SigmaPolicy(max_query_size=2_000_000),
+        # The pattern of 1,000 characters on a query of 1 MB would exceed the default of the
+        # regular expression budget, which is not what this test is about.
+        policy=SigmaPolicy(max_query_size=2_000_000, max_regex_work=None),
     )
     tracemalloc.start()
     try:

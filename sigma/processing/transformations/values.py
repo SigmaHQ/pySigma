@@ -250,6 +250,10 @@ class ReplaceStringTransformation(StringValueTransformation):
     skip_special: bool = False
     interpret_special: bool = False
 
+    # Smallest pattern size charged to the regular expression budget for each character of a
+    # value. Besides matching, each character of the value is handled while it is replaced.
+    replace_work_per_character: ClassVar[int] = 250
+
     def __post_init__(self) -> None:
         super().__post_init__()
         engine = self.resolve_regex_engine()
@@ -314,21 +318,27 @@ class ReplaceStringTransformation(StringValueTransformation):
         replaced text is parsed from the plain representation, while all text not matched by the
         regular expression is taken over from the original parts of val.
         """
-        # Plain representation of val and the plain text span of each original part.
-        plain = ""
+        # Plain representation of val and the plain text span of each original part. The text
+        # is collected and joined once: appending it to a string for each character would take
+        # quadratic time for a long value.
+        plain_texts: list[str] = []
+        plain_length = 0
         spans: list[tuple[int, int, SigmaStringPartType]] = []
         for part in val.s:
             if isinstance(part, str):
                 for c in part:
                     text = "\\" + c if c in ("*", "?") else c
-                    spans.append((len(plain), len(plain) + len(text), c))
-                    plain += text
+                    spans.append((plain_length, plain_length + len(text), c))
+                    plain_texts.append(text)
+                    plain_length += len(text)
             else:
                 part_string = SigmaString()
                 part_string.s = [part]
                 text = part_string.to_plain()
-                spans.append((len(plain), len(plain) + len(text), part))
-                plain += text
+                spans.append((plain_length, plain_length + len(text), part))
+                plain_texts.append(text)
+                plain_length += len(text)
+        plain = "".join(plain_texts)
 
         placeholders = val.contains_placeholder()
         result: list[SigmaStringPartType] = []
@@ -361,7 +371,7 @@ class ReplaceStringTransformation(StringValueTransformation):
 
         pos = 0
         grown = 0
-        for match in self.regex_finditer(self.regex, plain):
+        for match in self.regex_finditer(self.regex, plain, self.replace_work_per_character):
             keep_original(pos, match.start())
             replacement = match.expand(self.replacement)
             grown += len(replacement) - (match.end() - match.start())

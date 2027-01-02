@@ -183,6 +183,17 @@ Settings
    positive integer or ``None``. The parameters ``max_body_size`` and ``max_stdout`` of the
    transformations replace this limit if they are set.
 
+``max_regex_work``
+   Maximum work that the regular expressions of a processing pipeline may spend on one rule and
+   the queries generated from it. The work of one search is the number of searched characters
+   multiplied by the size of the compiled pattern (at least 250 for ``replace_string``). This covers the patterns of
+   ``replace_string``, ``extract_fields``, the ``match_string`` and ``include_fields`` conditions
+   and the ``replace`` query postprocessing, also in nested pipelines. RE2 searches in time linear
+   in the length of the text, but a large pattern applied many times to a long value still adds
+   up. Defaults to 500,000,000, which bounds this work to some seconds per rule in the worst case
+   and is far above what the rules of the SigmaHQ repository need. ``None`` disables the limit.
+   The value must be a positive integer or ``None``. Applies to the policy of the pipeline.
+
 ``max_correlation_query_length``
    Maximum total length in characters of the converted queries of the rules that a correlation
    rule references. Defaults to 10,000,000. ``None`` disables the limit. The value must be a

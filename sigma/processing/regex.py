@@ -8,6 +8,21 @@ if TYPE_CHECKING:
     from sigma.processing.pipeline import ProcessingPipeline
 
 
+def regex_work(pattern: Any, string: str, min_size: int = 1) -> int:
+    """
+    Return the work of searching *string* with the compiled *pattern*: the length of the string
+    multiplied by the size of the compiled pattern, which bounds the time of a search with RE2. The
+    length of the pattern is used if the regex engine doesn't tell the size of the compiled pattern.
+    *min_size* is the smallest pattern size that is charged. It accounts for work that the caller
+    does per character besides matching.
+    """
+    size = getattr(pattern, "programsize", None)
+    if not isinstance(size, int):
+        source = getattr(pattern, "pattern", "")
+        size = len(source) if isinstance(source, (str, bytes)) else 0
+    return len(string) * max(size, min_size)
+
+
 @dataclass
 class ProcessingRegularExpressionMixin:
     """Mixin providing shared regex engine resolution and operation helpers.
@@ -49,14 +64,32 @@ class ProcessingRegularExpressionMixin:
         assert compiled is not None
         return compiled
 
+    def charge_regex_work(self, compiled: Any, string: str, min_size: int = 1) -> None:
+        """
+        Charge the search of *string* with the *compiled* pattern to the regular expression budget
+        of the processing pipeline (max_regex_work of the policy), see :func:`regex_work`. Raises
+        a SigmaTransformationError if the budget for the current rule is exceeded. Nothing is
+        charged outside of a processing pipeline.
+        """
+        pipeline = getattr(self, "_pipeline", None)
+        if pipeline is not None and isinstance(string, str):
+            pipeline.charge_regex_work(regex_work(compiled, string, min_size))
+
     def regex_match(self, pattern: str, string: str) -> Any:
         """Return the match object (or None) for *pattern* against *string*."""
-        return self.compile_regex(pattern).match(string)
+        compiled = self.compile_regex(pattern)
+        self.charge_regex_work(compiled, string)
+        return compiled.match(string)
 
-    def regex_sub(self, pattern: str, replacement: str, string: str) -> str:
+    def regex_sub(self, pattern: str, replacement: Any, string: str) -> str:
         """Return *string* with all *pattern* matches replaced by *replacement*."""
-        return self.compile_regex(pattern).sub(replacement, string)
+        compiled = self.compile_regex(pattern)
+        self.charge_regex_work(compiled, string)
+        return compiled.sub(replacement, string)
 
-    def regex_finditer(self, pattern: str, string: str) -> Any:
-        """Return an iterator over all non-overlapping matches of *pattern* in *string*."""
-        return self.compile_regex(pattern).finditer(string)
+    def regex_finditer(self, pattern: str, string: str, min_size: int = 1) -> Any:
+        """Return an iterator over all non-overlapping matches of *pattern* in *string*. The
+        search is charged with a pattern size of at least *min_size*."""
+        compiled = self.compile_regex(pattern)
+        self.charge_regex_work(compiled, string, min_size)
+        return compiled.finditer(string)

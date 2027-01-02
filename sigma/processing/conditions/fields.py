@@ -65,6 +65,8 @@ class IncludeFieldCondition(FieldNameProcessingCondition):
             return field in self.fields
         else:  # regular expression matching
             patterns = self._effective_patterns()
+            for pattern in patterns:
+                self.charge_regex_work(pattern, field)
             try:
                 return any((pattern.match(field) for pattern in patterns))
             except Exception as e:

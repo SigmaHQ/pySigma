@@ -217,7 +217,7 @@ class ReplaceQueryTransformation(QueryPostprocessingTransformation):
                 )
             return replacement
 
-        return self.compile_regex(self.pattern).sub(replace, query)
+        return self.regex_sub(self.pattern, replace, query)
 
 
 @dataclass
@@ -251,6 +251,7 @@ class NestedQueryPostprocessingTransformation(QueryPostprocessingTransformation)
         super().apply(rule, query)
         if self._pipeline is not None:  # nested items are subject to the policy of the pipeline
             self._nested_pipeline.policy = self._pipeline.policy
+            self._nested_pipeline._regex_work_parent = self._pipeline
         query = self._nested_pipeline.postprocess_query(rule, query)
         if self._pipeline is not None:
             self._pipeline.applied_ids.update(self._nested_pipeline.applied_ids)

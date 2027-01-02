@@ -50,6 +50,7 @@ from sigma.exceptions import (
     SigmaPolicyError,
     SigmaProcessingItemError,
     SigmaPipelineConditionError,
+    SigmaTransformationError,
     SigmaTypeError,
     SigmaPipelineParsingError,
 )
@@ -818,6 +819,15 @@ class ProcessingPipeline:
     state: dict[str, Any] = field(
         init=False, compare=False, default_factory=dict
     )  # pipeline state: allows to set variables that can be used in conversion (e.g. indices, data model names etc.)
+    # Work spent by the regular expressions of the pipeline on the current rule, see
+    # charge_regex_work(). A nested pipeline charges the work to its enclosing pipeline.
+    _regex_work: int = field(init=False, compare=False, repr=False, default=0)
+    _regex_work_rule: SigmaRule | SigmaCorrelationRule | None = field(
+        init=False, compare=False, repr=False, default=None
+    )
+    _regex_work_parent: "ProcessingPipeline | None" = field(
+        init=False, compare=False, repr=False, default=None
+    )
 
     def __post_init__(self) -> None:
         if self.items and not all((isinstance(item, ProcessingItem) for item in self.items)):
@@ -1064,6 +1074,8 @@ class ProcessingPipeline:
         self.field_name_applied_ids = defaultdict(set)
         self.field_mappings = FieldMappingTracking()
         self.state = dict()
+        self._regex_work = 0
+        self._regex_work_rule = rule
         for item in self.items:
             applied = item.apply(rule)
             self.applied.append(applied)
@@ -1071,10 +1083,30 @@ class ProcessingPipeline:
                 self.applied_ids.add(itid)
         return rule
 
+    def charge_regex_work(self, work: int) -> None:
+        """
+        Add *work* to the work that the regular expressions of this pipeline spent on the current
+        rule and its queries. Raises a SigmaTransformationError if it exceeds max_regex_work of the
+        policy. The work is reset when the pipeline is applied to the next rule.
+        """
+        if self._regex_work_parent is not None:
+            self._regex_work_parent.charge_regex_work(work)
+            return
+        self._regex_work += work
+        limit = self.resolve_policy().max_regex_work
+        if limit is not None and self._regex_work > limit:
+            raise SigmaTransformationError(
+                "Regular expressions of the processing pipeline exceed the work limit of "
+                f"{limit} per rule (max_regex_work)."
+            )
+
     def postprocess_query(self, rule: SigmaRule | SigmaCorrelationRule, query: Any) -> Any:
         """Post-process queries with postprocessing_items. The query resulting from each item is
         limited to the max_query_size of the pipeline's policy."""
         max_query_size = self.resolve_policy().max_query_size
+        if rule is not self._regex_work_rule:  # the pipeline wasn't applied to this rule before
+            self._regex_work = 0
+            self._regex_work_rule = rule
         for item in self.postprocessing_items:
             query, applied = item.apply(rule, query)
             check_output_size(query, max_query_size, "Postprocessed query")

@@ -1162,3 +1162,166 @@ filter:
     assert [type(e) for e in collection.errors] == [SigmaLogsourceError]
     assert len(collection.rules) == 1
     assert list(collection.rules[0].detection.detections) == ["sel"]
+
+
+FILTERED_RULE = """
+title: Rule
+id: 6f3e2987-db24-4c78-a860-b4f4095a7095
+name: rule_name
+logsource:
+    category: test
+detection:
+    sel:
+        Image: evil.exe
+    other:
+        Host: x
+    condition: {condition}
+"""
+ADMIN_FILTER = """
+title: Filter
+logsource:
+    category: test
+filter:
+    rules: {rules}
+    excluded:
+        User: admin
+    other:
+        Host: y
+    condition: {condition}
+"""
+
+
+def test_rule_condition_with_unbalanced_parentheses_doesnt_evade_filter(test_backend):
+    # "(sel) or (sel) and (not excluded)" would match the events that the filter excludes.
+    rule = FILTERED_RULE.format(condition="sel) or (sel")
+    filter = ADMIN_FILTER.format(rules="any", condition="not excluded")
+    collection = SigmaCollection.from_yaml(rule + "---" + filter)
+    assert collection.rules[0].detection.condition == ["sel) or (sel"]
+    assert list(collection.rules[0].detection.detections) == ["sel", "other"]
+    # The rule fails like it does without the filter.
+    with pytest.raises(SigmaConditionError, match="Expected end of text"):
+        test_backend.convert(collection)
+    with pytest.raises(SigmaConditionError, match="Expected end of text"):
+        test_backend.convert(SigmaCollection.from_yaml(rule))
+
+
+@pytest.mark.parametrize("condition", ["(sel", "sel)", ")sel(", "sel) and (other) or (sel"])
+def test_rule_condition_with_unbalanced_parentheses_is_left_unchanged(condition, test_backend):
+    collection = SigmaCollection.from_yaml(
+        FILTERED_RULE.format(condition=condition)
+        + "---"
+        + ADMIN_FILTER.format(rules="any", condition="not excluded")
+    )
+    assert collection.rules[0].detection.condition == [condition]
+    with pytest.raises(SigmaConditionError):
+        test_backend.convert(collection)
+
+
+def test_rule_with_several_conditions_one_unbalanced_is_left_unchanged():
+    rule = FILTERED_RULE.format(condition="[sel, 'sel) or (sel']")
+    collection = SigmaCollection.from_yaml(
+        rule + "---" + ADMIN_FILTER.format(rules="any", condition="not excluded")
+    )
+    assert collection.rules[0].detection.condition == ["sel", "sel) or (sel"]
+
+
+@pytest.mark.parametrize(
+    "condition, message",
+    [
+        ("not excluded) or (other", "Expected end of text"),
+        ("(not excluded", "Unbalanced parentheses or expression syntax error"),
+        ("not excluded and", "found end of text"),
+        ("not", "found end of text"),
+        ("not excluded other", "Expected end of text"),
+        ("not excluded | count() > 5", "the pipe syntax is not supported"),
+    ],
+)
+def test_filter_with_invalid_condition_rejected(condition, message):
+    # "(sel) and (not excluded) or (other)" would make the rule match all events of other.
+    filter = ADMIN_FILTER.format(rules="any", condition=condition)
+    with pytest.raises(SigmaFilterConditionError, match="filter condition is invalid.*" + message):
+        SigmaFilter.from_yaml(filter)
+    with pytest.raises(SigmaFilterConditionError, match="filter condition is invalid"):
+        SigmaCollection.from_yaml(FILTERED_RULE.format(condition="sel") + "---" + filter)
+
+    # A rejected filter isn't applied to any rule.
+    collection = SigmaCollection.from_yaml(
+        FILTERED_RULE.format(condition="sel") + "---" + filter, collect_errors=True
+    )
+    assert [type(e) for e in collection.errors] == [SigmaFilterConditionError]
+    assert collection.rules[0].detection.condition == ["sel"]
+
+
+def test_filter_created_in_code_with_unbalanced_parentheses_rejected(sigma_filter, rule_collection):
+    sigma_filter.filter.condition = ["not selection) or (selection"]
+    with pytest.raises(SigmaFilterConditionError, match="unbalanced parentheses"):
+        sigma_filter.apply_on_rule(rule_collection.rules[0])
+    assert rule_collection.rules[0].detection.condition == ["selection"]
+    assert list(rule_collection.rules[0].detection.detections) == ["selection"]
+
+
+@pytest.mark.parametrize(
+    "references, applied",
+    [
+        ("[6f3e2987-db24-4c78-a860-b4f4095a7095]", True),
+        ("[6F3E2987-DB24-4C78-A860-B4F4095A7095]", True),
+        ("[6f3e2987db244c78a860b4f4095a7095]", True),
+        ("[rule_name]", True),
+        ("[other_name, rule_name]", True),
+        ("[df0841c0-9846-4e9f-ad8a-7df91571771b, rule_name]", True),
+        ("[df0841c0-9846-4e9f-ad8a-7df91571771b]", False),
+        ("[other_name]", False),
+        ("[Rule]", False),  # the title is no reference
+    ],
+)
+def test_filter_rule_references(references, applied):
+    collection = SigmaCollection.from_yaml(
+        FILTERED_RULE.format(condition="sel")
+        + "---"
+        + ADMIN_FILTER.format(rules=references, condition="not excluded")
+    )
+    assert (collection.rules[0].detection.condition != ["sel"]) == applied
+
+
+def test_filter_reference_that_is_an_identifier_doesnt_match_rule_name():
+    # A reference that is a UUID refers to the rule with this identifier only.
+    rule = FILTERED_RULE.format(condition="sel").replace(
+        "name: rule_name", "name: df0841c0-9846-4e9f-ad8a-7df91571771b"
+    )
+    collection = SigmaCollection.from_yaml(
+        rule
+        + "---"
+        + ADMIN_FILTER.format(
+            rules="[df0841c0-9846-4e9f-ad8a-7df91571771b]", condition="not excluded"
+        )
+    )
+    assert collection.rules[0].detection.condition == ["sel"]
+
+
+def test_filter_rule_references_changed_after_application(sigma_filter, rule_collection):
+    rule = rule_collection.rules[0]
+    sigma_filter.filter.rules = [SigmaRuleReference("other_rule")]
+    assert sigma_filter.apply_on_rule(rule).detection.condition == ["selection"]
+    sigma_filter.filter.rules.append(SigmaRuleReference("failed_login"))
+    assert sigma_filter.apply_on_rule(rule).detection.condition != ["selection"]
+
+    other_rule = copy.deepcopy(rule_collection.rules[0])
+    other_rule.detection.condition = ["selection"]
+    sigma_filter.filter.rules[1].reference = "another_rule"
+    assert sigma_filter.apply_on_rule(other_rule).detection.condition == ["selection"]
+
+
+def test_filter_with_many_rule_references_is_applied_fast():
+    # Each reference was looked up in a new collection for each rule: this took 15 seconds.
+    rules = "---".join(
+        FILTERED_RULE.format(condition="sel")
+        .replace("name: rule_name", f"name: rule_{i}")
+        .replace("id: 6f3e2987-db24-4c78-a860-b4f4095a7095\n", "")
+        for i in range(500)
+    )
+    references = "[" + ", ".join(f"unknown_{i}" for i in range(4000)) + ", rule_499]"
+    collection = SigmaCollection.from_yaml(
+        rules + "---" + ADMIN_FILTER.format(rules=references, condition="not excluded")
+    )
+    filtered = [rule.name for rule in collection.rules if rule.detection.condition != ["sel"]]
+    assert filtered == ["rule_499"]

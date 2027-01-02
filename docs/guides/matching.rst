@@ -90,7 +90,14 @@ does not contain a ``users.tags`` field.
 Field values do not have to be typed. Events parsed from XML or text, like Windows event logs,
 usually carry every value as a string, so numeric values in rules (``EventID: 4688``) and the
 ``|lt``, ``|lte``, ``|gt`` and ``|gte`` modifiers also match numeric strings like ``"4688"``, and
-boolean values match the strings ``"true"`` and ``"false"``.
+boolean values match the strings ``"true"`` and ``"false"``. A numeric string is a decimal number
+in ASCII digits with an optional sign, fraction and exponent, and it can be surrounded by
+whitespace: ``" 4688"``, ``"4688.0"`` and ``"4.688e3"`` are numbers, while ``"4_688"``, ``"nan"``
+and ``"inf"`` are not. A value that can't be compared with a number, like ``"many"`` or an object,
+doesn't match the ``|lt``, ``|lte``, ``|gt`` and ``|gte`` modifiers.
+
+Subclasses of ``dict`` and ``list`` are handled like nested objects and lists. Other containers,
+like tuples, are matched as a single value.
 
 An optional ``raw`` string can be supplied when keyword (field-less) detection items need to
 search the raw log text:
@@ -118,7 +125,9 @@ a matching pair.
 
 If ``raw`` is omitted, the matcher falls back to a JSON serialisation of ``data`` for keyword
 searches. The values in it are not escaped, so keywords with backslashes, quotes or non-ASCII
-characters are found.
+characters are found. Values that JSON can't represent, like ``datetime`` objects, are contained
+as their string representation. The serialisation is only created if a rule with keywords is
+evaluated for the event.
 
 Keyword searches are case-insensitive by default. Use a field-less ``|cased`` item to search
 case-sensitively, including when the value contains wildcards:
@@ -224,13 +233,52 @@ catastrophic backtracking caused by untrusted rules.
 The RE2 engine also limits the length of a pattern and the memory used to compile it (see the
 ``regex_engine`` setting in :doc:`sigma_policy`). These limits apply to the patterns built from
 wildcard strings as well as to ``|re`` values, so a very long wildcard string is rejected as an
-invalid regular expression. A pattern with many counted repetitions that stays within the memory
-budget can match more slowly, because RE2 falls back to a slower matching method when the memory
-for its faster one runs out.
+invalid regular expression.
+
+RE2 matches in time linear in the length of the text, but the time also grows with the size of
+the pattern. A pattern with counted repetitions (``[ab]{500}``) or many wildcards can force RE2
+to use a slower matching method, which needs roughly 5 nanoseconds for each character of an event
+value and each instruction of the compiled pattern. A rule of a few hundred bytes can contain
+patterns with tens of thousands of instructions. The matcher therefore limits the total size of
+the regular expressions of each rule with ``max_regex_size_per_rule`` (default ``10000``
+instructions). A rule over the limit raises a
+:class:`~sigma.exceptions.SigmaRegularExpressionError` when the matcher is constructed, or is
+skipped with ``collect_errors=True``.
+
+* Counted are ``|re`` values and strings with wildcards. A pattern that a rule uses multiple
+  times counts once.
+* Strings whose only wildcards are a ``*`` at the start and the end (like the values of
+  ``contains``, ``startswith`` and ``endswith``) search a fixed text and are not counted, so
+  rules with long value lists are not affected.
+* The largest rule of the SigmaHQ rule repository has about 8,000 instructions (a ``|re`` value
+  with ``.{1000,}``), all but 9 of about 3,800 rules stay below 1,000. Use a lower limit like
+  ``max_regex_size_per_rule=1000`` for rules from sources that are not trustworthy, and ``None``
+  for no limit.
+* The limit bounds the worst case, it doesn't remove it: with the default, one rule can need
+  about 50 milliseconds per kilobyte of an event value that was built for its pattern. Only RE2
+  reports the size of a compiled pattern, patterns of the Python ``re`` engine are not limited.
+
+To find the rules that take the most time, create the matcher with ``rule_timing=True``.
+:attr:`~sigma.matching.SigmaMatcher.rule_timings` then returns a
+:class:`~sigma.matching.SigmaRuleTiming` for each evaluated rule and correlation rule with the
+number of evaluations, their total time and the time of the slowest one, ordered by total time:
+
+.. code-block:: python
+
+    matcher = SigmaMatcher(collection, rule_timing=True)
+    for event in event_stream:
+        matcher.match(event)
+    for timing in matcher.rule_timings[:10]:
+        print(f"{timing.rule.title}: {timing.total_seconds:.3f} s, "
+              f"slowest evaluation {timing.max_seconds * 1000:.1f} ms")
 
 RE2 does not support backreferences or lookaround assertions. Rules using these constructs
 raise an error when the matcher is constructed under ``SafePolicy``. Only for trusted rule sets,
-the Python ``re`` engine can be selected explicitly:
+the Python ``re`` engine can be selected explicitly. The patterns for wildcard strings are built
+in a way that doesn't backtrack with this engine, so the time to match them doesn't depend on
+the content of an event. This does not apply to ``|re`` values: with the Python ``re`` engine, a
+long event value can take very long to match against a regular expression that is prone to
+backtracking, even if the rule is trustworthy.
 
 .. code-block:: python
 
@@ -249,6 +297,9 @@ keyword. Instead of compiling them to expressions that never match, which would 
 false negatives, :class:`~sigma.matching.SigmaMatcher` (and
 :class:`~sigma.matching.compiler.MatchCompiler`) raise a
 :class:`~sigma.exceptions.SigmaFeatureNotSupportedByBackendError` with the location of the rule.
+
+The same error is raised for a correlation rule that references another correlation rule.
+Correlation rules only receive the matches of detection rules, so such a rule would never fire.
 
 Bulk Matching
 -------------
@@ -300,7 +351,7 @@ Error Handling
 
 By default, errors are raised: a rule that can't be processed by the pipeline or compiled
 aborts the creation of the :class:`~sigma.matching.SigmaMatcher`, and an error raised while
-evaluating a rule (e.g. comparing a non-numeric string with a number) aborts the matching of the
+evaluating a rule aborts the matching of the
 event. With ``collect_errors=True``, errors are isolated per rule: rules that can't be compiled
 are skipped, and an error while evaluating a rule doesn't affect the other rules. The errors are
 collected as :class:`~sigma.matching.SigmaMatchError` objects in
@@ -347,7 +398,9 @@ The fields in ``group-by`` and ``condition.field`` are resolved like the fields 
 a list, the event belongs to the group of each distinct element. If ``condition.field`` contains a
 list, ``value_count`` counts its distinct elements, while the numeric aggregations (``value_sum``,
 ``value_avg``, ``value_median`` and ``value_percentile``) use every element, including duplicates.
-Objects and lists within lists are treated like a missing value.
+Objects and lists within lists are treated like a missing value. The numeric aggregations skip
+values that aren't finite numbers, like ``"nan"`` or ``"inf"``, so that a single event can't
+decide the result for the whole time window.
 
 For extended ``temporal_ordered`` conditions, positive operands of ``and`` must match in
 timestamp order, including operands within parentheses. Repeated events can provide a later
@@ -403,7 +456,7 @@ For ``value_percentile`` correlations, ``condition.percentile`` defaults to ``95
 when omitted. An explicit ``0`` selects the smallest numeric value in the current group
 and time window; ``100`` selects the largest.
 
-Three constructor parameters control memory use for correlation state:
+Five constructor parameters control memory use for correlation state:
 
 * ``max_events_per_match`` (default ``100``) — caps the number of events stored per
   correlation match to avoid unbounded memory growth on high-cardinality rules. It only limits
@@ -419,7 +472,20 @@ Three constructor parameters control memory use for correlation state:
   entries are all outside of the time window is removed, or, if there is none, the least recently
   updated group. Set it to ``None`` for no limit.
 
-Both limits must be positive integers or ``None``, otherwise the constructor raises a
+* ``max_correlation_groups_per_event`` (default ``1000``) — limits the number of groups of a
+  correlation rule that one event is added to. An event belongs to one group for each
+  combination of the values of its ``group-by`` fields, so a few lists in one event can result in
+  millions of groups. Further groups are dropped with a warning and the event is counted as
+  ``truncated_matches`` in the statistics. Set it to ``None`` for no limit.
+* ``max_correlation_entries`` (default ``1000000``) — limits the number of entries of all groups
+  and all correlation rules together. The limits above apply to each group and each correlation
+  rule on their own and allow far more entries than memory can hold. When a new entry exceeds
+  this limit, whole groups are removed until the state is 1 % below it: groups of the
+  correlation rule with the most entries, chosen like for ``max_correlation_groups``. The group
+  of the new entry is kept. A group can't hold more entries than this limit, even if
+  ``max_correlation_state`` is higher. Set it to ``None`` for no limit.
+
+The last four limits must be positive integers or ``None``, otherwise the constructor raises a
 :class:`~sigma.exceptions.SigmaConfigurationError`.
 
 A limit can make a rule unusable: ``gte: 1500`` can never fire if only 1000 entries are kept per
@@ -427,7 +493,8 @@ group, and a condition like ``lte: 1500`` or ``eq: 1500`` can't be told apart fr
 The constructor therefore rejects correlation rules with ``event_count`` and ``value_count``
 conditions that need more entries than ``max_correlation_state`` (``gte: N`` and ``lt: N`` need
 ``N`` entries, ``gt``, ``lte``, ``eq`` and ``neq`` need ``N + 1``) and ``temporal`` and
-``temporal_ordered`` rules that reference more rules than entries can be kept. With
+``temporal_ordered`` rules that reference more rules than entries can be kept. The same applies
+to ``max_correlation_entries``. With
 ``collect_errors=True`` the rule is skipped and the error is collected. Increase the limit or set
 it to ``None`` for such rules. Value aggregations (``value_sum``, ``value_avg``,
 ``value_median``, ``value_percentile``) and extended temporal conditions are not bound to a
@@ -435,16 +502,48 @@ number of entries and are not checked: they are evaluated on the entries that we
 
 Entries of a group that are outside of the time window are removed when the group receives a new
 match. A match never removes the state of another group, so groups that don't receive further
-matches are only removed by the ``max_correlation_groups`` limit. Entries with a timestamp after
+matches keep their entries until a limit removes them. Call
+:meth:`~sigma.matching.SigmaMatcher.expire_correlation_state` from time to time in a long-running
+process to remove them earlier. It removes all entries that are before the time window of their
+correlation rule at the current time and returns their number. Entries with a timestamp after
 the end of the time window of a match are not part of its window. Timestamps without time zone
 are treated as UTC, naive and aware timestamps can be mixed.
 
+The timestamp of an event is set by its source and is not trustworthy: an event with a timestamp
+in the future would remove all entries of its group, and the matches that were counted so far
+would be lost. The matcher therefore compares the timestamps with the current time:
+
+* An event only removes the entries that are also before the time window of the current time.
+  An event with a timestamp in the future is still evaluated in the time window of its own
+  timestamp, and its entry is kept for later events.
+* Events with a timestamp that is more than ``max_timestamp_ahead`` (default 5 minutes) after the
+  current time are counted as ``future_matches`` in the statistics, and the first one of each
+  correlation rule causes a ``RuntimeWarning``. This tolerance for clocks that are not
+  synchronized only decides what is reported.
+* The current time is the system time. Events that are matched long after they occurred, like
+  recorded events, have timestamps before it and are handled as before: their timestamps alone
+  decide. To protect the correlation state for such events as well, pass the time up to which
+  events were read as ``clock``. The same applies to ``expire_correlation_state``, which must not
+  be called with the system time for recorded events.
+* ``max_timestamp_ahead=None`` trusts the timestamps of events and doesn't use the clock.
+
+.. code-block:: python
+
+    position = [first_timestamp]  # time of the recording
+    matcher = SigmaMatcher(collection, clock=lambda: position[0])
+    for event in recorded_events:
+        position[0] = received_at(event)  # a trustworthy time, not the timestamp of the event
+        matcher.match(event)
+
 The size of the state and the removals caused by the limits are available as
 ``matcher.correlation_state_statistics`` (a :class:`~sigma.matching.CorrelationStateStatistics`
-with ``groups``, ``entries``, ``evicted_entries``, ``evicted_groups`` and ``evicted_live_groups``,
-the latter counting groups removed although they had entries within the time window). A
-``RuntimeWarning`` is emitted when the entry limit is first reached and when groups with entries
-in the time window are removed.
+with ``groups``, ``entries``, ``evicted_entries``, ``evicted_groups``, ``evicted_live_groups``,
+counting groups removed although they had entries within the time window,
+``truncated_matches``, counting events that belonged to more groups than
+``max_correlation_groups_per_event``, and ``future_matches``). A ``RuntimeWarning`` is emitted
+when the entry limit of a group is first reached, when groups with entries in the time window
+are removed, when an event first exceeds the number of groups per event and when a correlation
+rule first receives an event with a timestamp too far in the future.
 
 .. warning::
 
@@ -454,12 +553,22 @@ in the time window are removed.
      create many distinct group keys can evict the state of a group that is waiting for further
      matches (e.g. a victim with 9 of 10 failed logons). With ``max_correlation_groups=100000``
      and a timespan of 5 minutes about 333 events per second are enough to evict every group
-     with entries in the time window. Watch ``evicted_live_groups`` and the warning, size the
+     with entries in the time window. ``max_correlation_groups_per_event`` keeps a single event
+     with lists in its group-by fields from doing the same, but an event that exceeds it is not
+     counted in the groups that were dropped. Watch ``evicted_live_groups``,
+     ``truncated_matches`` and the warnings, size the
      limits for the expected cardinality of the group-by fields, and choose group-by fields the
-     attacker can't choose freely where possible. The same applies to timestamps: an event with
-     a timestamp far in the future expires the entries of its group before its window, with or
-     without limits.
-   * **The memory bound is soft.** The state can hold ``max_correlation_groups`` ×
-     ``max_correlation_state`` entries per correlation rule, and each entry references the
-     matched event. The size of events isn't limited by the matcher, and
-     ``max_events_per_match`` only limits the output of a match.
+     attacker can't choose freely where possible. ``max_correlation_entries`` removes groups in
+     the same way when many events fill the state.
+   * **Timestamps are only checked against the clock.** An event with a timestamp far in the
+     future removes the entries of its group if ``max_timestamp_ahead`` is ``None``, or if the
+     events are matched long after they occurred and no ``clock`` with their time is passed.
+     Entries with a timestamp in the future stay in their group until a limit removes them.
+   * **The memory bound counts entries, not bytes.** The state holds at most
+     ``max_correlation_entries`` entries, and each entry references the matched event. An event
+     that belongs to multiple groups is referenced by each of them. The size of events isn't
+     limited by the matcher, and ``max_events_per_match`` only limits the output of a match.
+   * **The time per event grows with the size of a group.** Each match evaluates the entries of
+     its group in the time window again, which takes up to a few milliseconds for a group with
+     10,000 entries. A lower ``max_correlation_state`` bounds this time, and ``rule_timing``
+     shows the correlation rules that need it.

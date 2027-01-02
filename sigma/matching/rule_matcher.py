@@ -19,10 +19,14 @@ class SigmaRuleMatcher:
         self._flat_matcher: CompiledMatcher
         self._matcher: CompiledMatcher
         self._flat_matcher, self._matcher = compiler.compile_rule_variants(rule)
+        # Only rules with keywords search the raw log.
+        self._uses_raw: bool = getattr(self._matcher, "uses_raw", True)
 
     def matches(self, event: Event) -> SigmaMatch | None:
         """Return a SigmaMatch if the event matches this rule, else None."""
-        raw = event.get_raw()
+        # The raw log is built from the event data if the event has none. This is expensive and
+        # fails for event data that can't be serialized, so it is only done if it is needed.
+        raw = event.get_raw() if self._uses_raw else None
         flat = event._flat_cache  # avoid the method call for each rule
         if flat is None:
             flat = event.is_flat()

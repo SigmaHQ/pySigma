@@ -37,6 +37,10 @@ SigmaMatcher
    :members:
    :undoc-members:
 
+.. autoclass:: sigma.matching.SigmaRuleTiming
+   :members:
+   :undoc-members:
+
 SigmaMatch
 ----------
 

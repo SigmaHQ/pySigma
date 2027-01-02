@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import operator
 import re
 from ipaddress import ip_address, ip_network
 from typing import TYPE_CHECKING, Any, Callable
@@ -18,6 +19,7 @@ from sigma.exceptions import (
     SigmaPlaceholderError,
     SigmaRegularExpressionError,
 )
+from sigma.policy.regex_engine import PythonRegexEngine
 from sigma.rule.rule import SigmaRule
 from sigma.types import (
     CompareOperators,
@@ -58,10 +60,20 @@ class MatchCompiler:
     evaluated correctly don't silently cause false negatives.
     """
 
-    def __init__(self, policy: "SigmaPolicy | None" = None) -> None:
+    def __init__(
+        self, policy: "SigmaPolicy | None" = None, max_regex_size_per_rule: int | None = None
+    ) -> None:
+        """
+        Args:
+            policy: Sigma policy with the regular expression engine.
+            max_regex_size_per_rule: maximum total size of the regular expressions of a rule
+                in instructions of their compiled programs, see :meth:`_count_regex`. None
+                (the default) means no limit.
+        """
         import sigma.policy as _policy
 
         self.policy: "SigmaPolicy" = policy or _policy.default_policy
+        self.max_regex_size_per_rule = max_regex_size_per_rule
         # Compiled patterns. Rules can use the same pattern many times, e.g. with YAML aliases.
         self._patterns: dict[tuple[str, int], RegexPattern] = {}
 
@@ -87,6 +99,34 @@ class MatchCompiler:
                 f"Regular expression '{pattern}' is invalid: {error}"
             ) from error
 
+    def _count_regex(self, closures: dict[str, Any], pattern: "RegexPattern") -> None:
+        """Count the size of a compiled pattern against ``max_regex_size_per_rule``.
+
+        A regex engine that doesn't backtrack still needs time in proportion to the length of
+        the searched text multiplied by the size of the compiled pattern in the worst case,
+        which counted repetitions and many wildcards make large with a short rule. The size is
+        the number of instructions of the compiled program (``programsize`` of RE2 patterns).
+        Patterns of engines that don't report it aren't counted. A pattern that a rule uses
+        multiple times counts once.
+
+        Raises:
+            SigmaRegularExpressionError: if the patterns of the rule exceed the limit.
+        """
+        size = getattr(pattern, "programsize", None)
+        counted: set[int] = closures["_regex_counted"]
+        if not isinstance(size, int) or id(pattern) in counted:
+            return
+        counted.add(id(pattern))
+        closures["_regex_size"][0] += size
+        total: int = closures["_regex_size"][0]
+        limit = self.max_regex_size_per_rule
+        if limit is not None and total > limit:
+            raise SigmaRegularExpressionError(
+                "The regular expressions and wildcard strings of the rule have a total size of "
+                f"{total} instructions, more than the limit of {limit} "
+                "(max_regex_size_per_rule). Matching them can take very long."
+            )
+
     def compile_rule(self, rule: SigmaRule) -> CompiledMatcher:
         """Compile a SigmaRule's conditions into a single callable matcher.
 
@@ -111,6 +151,9 @@ class MatchCompiler:
         The flat matcher is faster, but it only matches correctly if the event data doesn't
         contain nested objects and lists (see :meth:`sigma.matching.Event.is_flat`). The nested
         matcher (also returned by :meth:`compile_rule`) supports nested fields and lists.
+
+        Both matchers have the attribute ``uses_raw``. It is False if the rule has no keywords:
+        the matchers ignore the raw log then and can be called with None instead of it.
         """
         try:
             return self._compile_rule(rule)
@@ -123,7 +166,15 @@ class MatchCompiler:
         # A rule can have multiple conditions (one per condition string).
         # They are OR-linked by default in pySigma.
         conditions = rule.detection.parsed_condition
-        closures: dict[str, Any] = {"_wrapped": []}
+        # Entries with a list, set or bool as value collect information while the rule is compiled
+        # and are removed before the closures become the namespace of the generated code.
+        closures: dict[str, Any] = {
+            "_wrapped": [],
+            "_predicates": [],
+            "_uses_raw": False,
+            "_regex_counted": set(),
+            "_regex_size": [0],
+        }
         parts: list[str] = []
 
         for cond in conditions:
@@ -145,15 +196,27 @@ class MatchCompiler:
         flat_expr = _MARKER_RE.sub(lambda m: variants[int(m[1])][1], expr)
         expr = _MARKER_RE.sub(lambda m: variants[int(m[1])][0], expr)
 
-        func_code = (
+        # The predicates are defined in the same code and share its namespace. A namespace for
+        # each predicate would need memory that grows with the square of the number of values.
+        predicates = closures.pop("_predicates")
+        uses_raw = closures.pop("_uses_raw")
+        del closures["_regex_counted"], closures["_regex_size"]
+        func_code = "".join(
+            f"def {name}(data):\n    return {expression}\n" for name, expression in predicates
+        ) + (
             f"def _match_flat(data, raw):\n    return {flat_expr}\n"
             f"def _match(data, raw):\n    return {expr}\n"
         )
-        namespace: dict[str, Any] = {"__builtins__": {"str": str, "type": type, "list": list}}
+        namespace: dict[str, Any] = {
+            "__builtins__": {"str": str, "isinstance": isinstance, "list": list}
+        }
         namespace.update(closures)
         code_obj = compile(func_code, "<sigma_matcher>", "exec")
         exec(code_obj, namespace)  # noqa: S102
-        return namespace["_match_flat"], namespace["_match"]
+        matchers = namespace["_match_flat"], namespace["_match"]
+        for matcher in matchers:
+            matcher.uses_raw = uses_raw
+        return matchers
 
     def _compile_node(self, node: Any, closures: dict[str, Any]) -> str:
         if isinstance(node, ConditionAND):
@@ -191,13 +254,12 @@ class MatchCompiler:
             lookup = f"_field_exists(data, {field_name!r})"
             wrapped = f"({lookup})" if value.exists else f"(not {lookup})"
             return _add_variants(closures, wrapped, expression)
-        predicate = f"_field_{len(closures)}"
-        closures[predicate] = _compile_predicate(expression, closures)
+        predicate = _add_predicate(closures, "_field", expression)
         closures["_match_values"] = _match_values
         if "." in field_name:
-            fast_path = f"{field_name!r} in data and type(data[{field_name!r}]) is not list"
+            fast_path = f"{field_name!r} in data and not isinstance(data[{field_name!r}], list)"
         else:
-            fast_path = f"type(data.get({field_name!r})) is not list"
+            fast_path = f"not isinstance(data.get({field_name!r}), list)"
         wrapped = (
             f"({expression} if {fast_path} else _match_values(data, {field_name!r}, {predicate}))"
         )
@@ -241,24 +303,17 @@ class MatchCompiler:
                 f"(data.get({field_name!r}) is not None"
                 f" and data.get({ref_field!r}) is not None and {comparison})"
             )
-            predicate = f"_reference_{len(closures)}"
-            closures[predicate] = _compile_predicate(expression, closures)
+            predicate = _add_predicate(closures, "_reference", expression)
             closures["_match_field_reference"] = _match_field_reference
             wrapped = f"_match_field_reference(data, {field_name!r}, {ref_field!r}, {predicate})"
             return _add_variants(closures, wrapped, expression)
 
         elif isinstance(value, SigmaCompareExpression):
             num_val = value.number.number
-            op_map = {
-                CompareOperators.LT: "<",
-                CompareOperators.LTE: "<=",
-                CompareOperators.GT: ">",
-                CompareOperators.GTE: ">=",
-                CompareOperators.NEQ: "!=",
-            }
-            op_str = op_map[value.op]
-            closures["_to_number"] = _to_number
-            return _present(field_name, f"_to_number(data[{field_name!r}]) {op_str} {num_val!r}")
+            op_name = f"_op_{value.op.name.lower()}"
+            closures[op_name] = _COMPARE_OPERATORS[value.op]
+            closures["_compare"] = _compare
+            return _present(field_name, f"_compare({op_name}, data[{field_name!r}], {num_val!r})")
 
         elif isinstance(value, SigmaCIDRExpression):
             var_name = f"_cidr_{len(closures)}"
@@ -279,6 +334,7 @@ class MatchCompiler:
             for flag in value.flags:
                 flags |= value.sigma_to_python_flags[flag]
             closures[var_name] = self._compile_regex(str(value.regexp), flags)
+            self._count_regex(closures, closures[var_name])
             closures["_search"] = _search
             return _present(field_name, f"_search({var_name}, data[{field_name!r}])")
 
@@ -331,6 +387,8 @@ class MatchCompiler:
             flags = re.DOTALL if case_sensitive else re.DOTALL | re.IGNORECASE
             var_name = f"_pat_{len(closures)}"
             closures[var_name] = self._compile_regex(regex_str, flags)
+            if not _is_literal(value):
+                self._count_regex(closures, closures[var_name])
             # fullmatch, because "$" also matches before a trailing newline in Python's re
             closures["_search"] = _search
             return _present(field_name, f"_search({var_name}, data[{field_name!r}], True)")
@@ -351,7 +409,13 @@ class MatchCompiler:
             )
 
     def _sigma_string_to_regex(self, value: SigmaString, anchored: bool = True) -> str:
-        """Convert a SigmaString with wildcards to a regex pattern (anchored by default)."""
+        """Convert a SigmaString with wildcards to a regex pattern (anchored by default).
+
+        The pattern for a backtracking engine (Python's re module) is built in another way, see
+        :meth:`_sigma_string_to_atomic_regex`.
+        """
+        if isinstance(self._engine, PythonRegexEngine):
+            return self._sigma_string_to_atomic_regex(value, anchored)
         parts: list[str] = []
         for item in value.s:
             if isinstance(item, str):
@@ -370,8 +434,43 @@ class MatchCompiler:
             pattern = pattern + "$"
         return pattern
 
+    @staticmethod
+    def _sigma_string_to_atomic_regex(value: SigmaString, anchored: bool) -> str:
+        """Convert a SigmaString with wildcards to a regex pattern that doesn't backtrack.
+
+        A backtracking engine tries all ways to distribute the text among the ``.*`` of a pattern
+        like ``a.*b.*c`` before it gives up. The time for this grows with a power of the length
+        of the text, where the text is an event value that is not trustworthy. The text between
+        two ``*`` wildcards has a fixed length, so it is sufficient to try its first occurrence:
+        if the rest of the pattern doesn't match after it, it doesn't match after a later one
+        either. Each ``.*?`` and the text after it are therefore enclosed in an atomic group,
+        which is never entered again after it matched.
+
+        A pattern that isn't anchored is found anywhere in the text, like a value with a leading
+        and a trailing ``*``. It is anchored at the start, so that the engine doesn't try it
+        again from each position of the text.
+        """
+        segments = [""]  # patterns of the texts between the multi-character wildcards
+        for item in value.s:
+            if isinstance(item, str):
+                segments[-1] += re.escape(item)
+            elif item == SpecialChars.WILDCARD_MULTI:
+                segments.append("")
+            elif item == SpecialChars.WILDCARD_SINGLE:
+                segments[-1] += "."
+        if not anchored:
+            segments = ["", *segments, ""]
+        if len(segments) == 1:
+            return f"^{segments[0]}$"
+        first, *middle, last = segments
+        pattern = "^" + first + "".join(f"(?>.*?{segment})" for segment in middle if segment)
+        if last:
+            return f"{pattern}.*{last}$"
+        return pattern + ".*" if anchored else pattern
+
     def _compile_keyword(self, value: Any, closures: dict[str, Any]) -> str:
         """Compile a keyword (value-only) expression that searches in raw log."""
+        closures["_uses_raw"] = True
         if isinstance(value, SigmaString):
             self._check_placeholders(value)
             case_sensitive = isinstance(value, SigmaCasedString)
@@ -388,6 +487,8 @@ class MatchCompiler:
                 var_name = f"_kw_{len(closures)}"
                 flags: int = re.DOTALL if case_sensitive else re.IGNORECASE | re.DOTALL
                 closures[var_name] = self._compile_regex(regex_str, flags)
+                if not _is_literal(value):
+                    self._count_regex(closures, closures[var_name])
                 closures["_search"] = _search
                 return f"_search({var_name}, raw or '')"
         elif isinstance(value, SigmaRegularExpression):
@@ -396,6 +497,7 @@ class MatchCompiler:
             for flag in value.flags:
                 flags |= value.sigma_to_python_flags[flag]
             closures[var_name] = self._compile_regex(str(value.regexp), flags)
+            self._count_regex(closures, closures[var_name])
             closures["_search"] = _search
             return f"_search({var_name}, raw or '')"
         elif isinstance(value, SigmaExpansion):
@@ -412,6 +514,27 @@ class MatchCompiler:
 
 
 _MARKER_RE = re.compile("\x00([0-9]+)\x00")
+
+_COMPARE_OPERATORS: dict[CompareOperators, Callable[[Any, Any], bool]] = {
+    CompareOperators.LT: operator.lt,
+    CompareOperators.LTE: operator.le,
+    CompareOperators.GT: operator.gt,
+    CompareOperators.GTE: operator.ge,
+    CompareOperators.NEQ: operator.ne,
+}
+
+
+def _is_literal(value: SigmaString) -> bool:
+    """Return if a string has no wildcards except a ``*`` at its start and at its end.
+
+    The pattern of such a string searches a fixed text. A regex engine that doesn't backtrack
+    matches it fast, whatever the searched text is.
+    """
+    last = len(value.s) - 1
+    return all(
+        isinstance(part, str) or (part == SpecialChars.WILDCARD_MULTI and index in (0, last))
+        for index, part in enumerate(value.s)
+    )
 
 
 def _add_variants(closures: dict[str, Any], nested: str, flat: str) -> str:
@@ -433,17 +556,16 @@ def _present(field_name: str, expression: str) -> str:
 _MISSING = object()
 
 
-def _compile_predicate(
-    expression: str, closures: dict[str, Any]
-) -> Callable[[dict[str, Any]], bool]:
-    """Compile an expression on the event data into a function of the event data."""
-    namespace: dict[str, Any] = {"__builtins__": {"str": str}}
-    namespace.update(closures)
-    code_obj = compile(
-        f"def _predicate(data):\n    return {expression}\n", "<sigma_matcher>", "exec"
-    )
-    exec(code_obj, namespace)  # noqa: S102
-    return namespace["_predicate"]  # type: ignore[no-any-return]
+def _add_predicate(closures: dict[str, Any], prefix: str, expression: str) -> str:
+    """Register an expression on the event data as function of the event data, return its name.
+
+    The expression only uses the fields of its detection item, so the predicate can be called with
+    a dict that only contains these fields.
+    """
+    predicates = closures["_predicates"]
+    name = f"{prefix}_{len(predicates)}"
+    predicates.append((name, expression))
+    return name
 
 
 def _nested_values(value: Any, parts: list[str], flatten_lists: bool = True) -> list[Any]:
@@ -481,8 +603,9 @@ def _match_field_reference(
             if value is _MISSING
             else _nested_values(value, [])
         )
+    # The predicate only uses these two fields, the event must not be copied for each pair.
     return any(
-        predicate({**data, field_name: source, ref_field: target})
+        predicate({field_name: source, ref_field: target})
         for source in values[0]
         for target in values[1]
     )
@@ -524,7 +647,8 @@ def _match_values(
             return predicate(data)
     else:
         return predicate(data)
-    return any(predicate({**data, field_name: item}) for item in values)
+    # The predicate only uses this field, the event must not be copied for each value.
+    return any(predicate({field_name: item}) for item in values)
 
 
 def _search(pattern: Any, value: Any, full: bool = False) -> bool:
@@ -544,12 +668,34 @@ def _search(pattern: Any, value: Any, full: bool = False) -> bool:
         return (pattern.fullmatch(text) if full else pattern.search(text)) is not None
 
 
+def _compare(compare: Callable[[Any, Any], bool], value: Any, number: int | float) -> bool:
+    """Compare an event value with a number.
+
+    A value that can't be compared with a number, like a string that is not numeric or an object,
+    doesn't match. It must not raise an error: the values of an event are not trustworthy, and
+    an error would end the evaluation of the rule for the event.
+    """
+    try:
+        return bool(compare(_to_number(value), number))
+    except TypeError:
+        return False
+
+
+# Decimal numbers as written by log sources. int() and float() accept more than that, e.g.
+# "4_688", "nan", "infinity" and digits of other scripts.
+_NUMBER_RE = re.compile(r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", re.ASCII)
+
+
 def _to_number(value: Any) -> Any:
     """Convert a numeric string to a number and return any other value unchanged.
 
-    Events parsed from XML or text, like Windows event logs, carry numbers as strings.
+    Events parsed from XML or text, like Windows event logs, carry numbers as strings. Only
+    decimal numbers in ASCII digits are converted, with an optional sign, fraction and exponent
+    and surrounding whitespace.
     """
     if not isinstance(value, str):
+        return value
+    if _NUMBER_RE.fullmatch(value.strip()) is None:
         return value
     # Parse whole numbers as int, also if written like "42.0": float() rounds large ones.
     whole, _, fraction = value.strip().partition(".")

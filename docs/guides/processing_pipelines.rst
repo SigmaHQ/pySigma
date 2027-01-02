@@ -690,6 +690,21 @@ Finalizers operate on the complete list of generated queries.
 Templates
 ^^^^^^^^^
 
+Jinja2 templates (``template``) in pipelines that are loaded from YAML or dictionaries must be
+enabled with ``allow_jinja_templates=True`` in the policy that is passed to the loader or to the
+``ProcessingPipelineResolver``, see :doc:`sigma_policy`. Without it, loading such a pipeline fails
+with a ``SigmaSecurityError``. ``simple_template`` and template objects that are created by Python
+code don't need it:
+
+.. code-block:: python
+
+   from sigma.policy import SigmaPolicy
+   from sigma.processing.pipeline import ProcessingPipeline
+
+   pipeline = ProcessingPipeline.from_yaml(
+       yaml_text, policy=SigmaPolicy(allow_jinja_templates=True)
+   )
+
 Templates only get plain data: strings, numbers, dates, UUIDs, lists, sets and dictionaries. They
 have no access to the Python objects of pySigma, so methods like ``rule.to_dict()`` are not
 available. Changes that a template makes to the data don't affect the rule or the pipeline. The
@@ -756,8 +771,9 @@ block the conversion or exhaust the memory:
 
 A template that exceeds a limit fails with a ``SigmaTransformationError`` or
 ``SigmaConfigurationError``. These limits make it much harder to misuse a template, but they are
-not a complete protection against a template that is written to waste resources. Don't use
-pipelines with templates from sources that you don't trust at all.
+not a complete protection against a template that is written to waste resources. This is one of
+the reasons why templates must be enabled in the policy. Don't enable them for pipelines from
+sources that you don't trust at all.
 
 Complete YAML Example
 ---------------------

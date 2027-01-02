@@ -34,7 +34,16 @@ from sigma.processing.transformations import (
     FieldFunctionTransformation,
 )
 from sigma.rule import SigmaRule, SigmaDetectionItem
-from sigma.exceptions import SigmaConfigurationError, SigmaPipelineConditionError, SigmaTypeError
+from sigma.exceptions import (
+    SigmaConfigurationError,
+    SigmaError,
+    SigmaPipelineConditionError,
+    SigmaSecurityError,
+    SigmaTypeError,
+)
+from sigma.processing.finalization import TemplateFinalizer
+from sigma.processing.postprocessing import QueryTemplateTransformation
+from sigma.policy import SigmaPolicy
 from sigma.types import SigmaString, SigmaFieldReference
 
 
@@ -936,6 +945,7 @@ def test_processingpipeline_nested_postprocessing_options(depth, allow_template_
         regex_engine=RE2RegexEngine(),
         vars_allowed_paths=("trusted",),
         allow_template_vars=allow_template_vars,
+        allow_jinja_templates=True,
     )
     pipeline = ProcessingPipeline.from_dict({"postprocessing": [item]}, policy=policy)
     transformation = pipeline.postprocessing_items[0].transformation
@@ -1685,7 +1695,9 @@ def test_processingpipeline_fromdict_preserves_finalizer_configuration(finalizer
     original = deepcopy(config)
 
     for _ in range(2):
-        pipeline = ProcessingPipeline.from_dict(config)
+        pipeline = ProcessingPipeline.from_dict(
+            config, policy=SigmaPolicy(allow_jinja_templates=True)
+        )
         assert pipeline.finalize(["first query", "second query"]) == "first query|second query"
 
     assert config == original
@@ -1773,7 +1785,113 @@ detection:
 def test_processingpipeline_invalid_definition_is_sigma_error(pipeline):
     """Invalid definitions are reported as configuration errors when the pipeline is loaded."""
     with pytest.raises(SigmaConfigurationError):
-        ProcessingPipeline.from_yaml(pipeline)
+        ProcessingPipeline.from_yaml(pipeline, policy=SigmaPolicy(allow_jinja_templates=True))
+
+
+JINJA_TEMPLATE = {"type": "template", "template": "[{{ query or queries }}]"}
+JINJA_TEMPLATE_DEFINITIONS = {
+    "postprocessing": {"postprocessing": [JINJA_TEMPLATE]},
+    "nested postprocessing": {
+        "postprocessing": [{"type": "nest", "items": [{"type": "nest", "items": [JINJA_TEMPLATE]}]}]
+    },
+    "finalizer": {"finalizers": [JINJA_TEMPLATE]},
+    "nested finalizer": {
+        "finalizers": [
+            {"type": "nested", "finalizers": [{"type": "nested", "finalizers": [JINJA_TEMPLATE]}]}
+        ]
+    },
+}
+
+
+@pytest.mark.parametrize(
+    "definition", JINJA_TEMPLATE_DEFINITIONS.values(), ids=JINJA_TEMPLATE_DEFINITIONS.keys()
+)
+@pytest.mark.parametrize(
+    "policy",
+    [None, SigmaPolicy(), SigmaPolicy(allow_external_sources=True, allow_template_vars=True)],
+    ids=["default", "policy", "other opt-ins"],
+)
+def test_processingpipeline_jinja_templates_disabled_by_default(definition, policy):
+    with pytest.raises(SigmaSecurityError, match="allow_jinja_templates=True"):
+        ProcessingPipeline.from_dict(definition, policy=policy)
+    with pytest.raises(SigmaSecurityError, match="allow_jinja_templates=True"):
+        ProcessingPipeline.from_yaml(yaml.safe_dump(definition), policy=policy)
+
+
+@pytest.mark.parametrize(
+    "definition", JINJA_TEMPLATE_DEFINITIONS.values(), ids=JINJA_TEMPLATE_DEFINITIONS.keys()
+)
+def test_processingpipeline_jinja_templates_enabled_by_policy(definition):
+    pipeline = ProcessingPipeline.from_yaml(
+        yaml.safe_dump(definition), policy=SigmaPolicy(allow_jinja_templates=True)
+    )
+    rule = SigmaRule.from_yaml(SIMPLE_RULE)
+    pipeline.apply(rule)
+    if "postprocessing" in definition:
+        assert pipeline.postprocess_query(rule, "query") == "[query]"
+    else:
+        assert pipeline.finalize(["query"]) == "[['query']]"
+
+
+@pytest.mark.parametrize("value", [True, "yes", 1])
+def test_processingpipeline_jinja_templates_not_enabled_by_definition(value):
+    # A pipeline definition can't enable templates for itself.
+    item = {**JINJA_TEMPLATE, "allow_jinja_templates": value}
+    for definition in (
+        {"postprocessing": [item]},
+        {"finalizers": [item]},
+        {"postprocessing": [JINJA_TEMPLATE], "allow_jinja_templates": value},
+        {"postprocessing": [JINJA_TEMPLATE], "policy": {"allow_jinja_templates": value}},
+    ):
+        with pytest.raises(SigmaError):
+            ProcessingPipeline.from_dict(definition)
+
+
+def test_processingpipeline_jinja_templates_policy_must_be_true():
+    with pytest.raises(SigmaSecurityError, match="allow_jinja_templates=True"):
+        ProcessingPipeline.from_dict(
+            {"postprocessing": [JINJA_TEMPLATE]}, policy=SigmaPolicy(allow_jinja_templates="no")
+        )
+
+
+def test_processingpipeline_jinja_templates_items_from_dict():
+    with pytest.raises(SigmaSecurityError, match="allow_jinja_templates=True"):
+        QueryPostprocessingItem.from_dict(JINJA_TEMPLATE)
+    item = QueryPostprocessingItem.from_dict(
+        JINJA_TEMPLATE, policy=SigmaPolicy(allow_jinja_templates=True)
+    )
+    assert isinstance(item.transformation, QueryTemplateTransformation)
+
+
+def test_processingpipeline_jinja_templates_from_code_not_restricted():
+    # The opt-in applies to pipeline definitions. Pipelines built by code, e.g. of a backend, can
+    # use templates without it.
+    pipeline = ProcessingPipeline(
+        postprocessing_items=[
+            QueryPostprocessingItem(QueryTemplateTransformation("[{{ query }}]"))
+        ],
+        finalizers=[TemplateFinalizer("{{ queries|join(',') }}")],
+    )
+    rule = SigmaRule.from_yaml(SIMPLE_RULE)
+    pipeline.apply(rule)
+    assert pipeline.postprocess_query(rule, "query") == "[query]"
+    assert pipeline.finalize(["a", "b"]) == "a,b"
+
+
+def test_processingpipeline_jinja_templates_other_templates_not_restricted():
+    pipeline = ProcessingPipeline.from_dict(
+        {"postprocessing": [{"type": "simple_template", "template": "[{query}]"}]}
+    )
+    assert pipeline.postprocess_query(SigmaRule.from_yaml(SIMPLE_RULE), "query") == "[query]"
+
+
+def test_processingpipeline_jinja_templates_policies_not_merged():
+    from sigma.exceptions import SigmaPolicyError
+
+    with pytest.raises(SigmaPolicyError):
+        _ = ProcessingPipeline(policy=SigmaPolicy(allow_jinja_templates=True)) + (
+            ProcessingPipeline(policy=SigmaPolicy())
+        )
 
 
 def test_processingpipeline_simple_template_invalid_format():

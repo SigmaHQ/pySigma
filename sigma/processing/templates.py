@@ -149,6 +149,24 @@ class _ConfinedFileSystemLoader(FileSystemLoader):
         return source, filename, uptodate
 
 
+def check_jinja_templates_allowed(policy: "SigmaPolicy | None") -> None:
+    """
+    Raise a SigmaSecurityError if *policy* (default: the global default policy) doesn't allow
+    Jinja2 templates in processing pipeline definitions. Called when a ``template`` query
+    postprocessing item or finalizer is loaded from YAML or a dictionary. Template objects that
+    are created by Python code are not restricted.
+    """
+    import sigma.policy
+
+    if (policy or sigma.policy.default_policy).allow_jinja_templates is not True:
+        raise SigmaSecurityError(
+            "Jinja2 templates in processing pipeline definitions are disabled by default for "
+            "security reasons: a template can read the data of rules and the pipeline, render "
+            "files from the template path and consume considerable resources. To enable them, "
+            "set allow_jinja_templates=True in the SigmaPolicy used for the pipeline."
+        )
+
+
 class _SigmaSimpleTemplateFormatter(SandboxedFormatter):
     """str.format()-compatible formatter used for simple templates. Field lookups are routed
     through the Jinja2 sandbox (no underscore-prefixed attributes) and format specifications with
@@ -225,6 +243,10 @@ class TemplateBase:
     ``SigmaPolicy.vars_allowed_paths``. The file must reside under (or in a subdirectory
     of) one of the listed base directories. If ``vars_allowed_paths`` is ``None`` no path
     restriction is applied.
+
+    Templates in pipelines that are loaded from YAML or dictionaries must be enabled with
+    ``SigmaPolicy.allow_jinja_templates``, otherwise loading such a pipeline fails with a
+    ``SigmaSecurityError``. Template objects created by Python code don't need this.
 
     Templates are rendered by :meth:`render_template`, which passes only plain data to the
     template, see :func:`sigma.processing.template_data.to_template_data`. Live pySigma objects

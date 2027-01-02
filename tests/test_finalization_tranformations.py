@@ -11,7 +11,9 @@ from sigma.processing.finalization import (
 )
 from .test_processing_transformations import dummy_pipeline, sigma_rule
 
-_ALLOW_VARS_POLICY = SigmaPolicy(regex_engine=RE2RegexEngine(), allow_template_vars=True)
+_ALLOW_VARS_POLICY = SigmaPolicy(
+    regex_engine=RE2RegexEngine(), allow_template_vars=True, allow_jinja_templates=True
+)
 
 
 def test_finalization_multiple_pipeline_set(dummy_pipeline):
@@ -108,7 +110,8 @@ def test_nested_finalizer_from_dict(nested_finalizer):
                     "template": "allOf({{ queries }})",
                 },
             ]
-        }
+        },
+        policy=SigmaPolicy(allow_jinja_templates=True),
     ) == nested_finalizer
 
 
@@ -427,6 +430,7 @@ def test_template_finalizer_vars_explicit_allowed_paths_not_overridden(dummy_pip
     policy = SigmaPolicy(
         regex_engine=RE2RegexEngine(),
         allow_template_vars=True,
+        allow_jinja_templates=True,
         vars_allowed_paths=(os.path.realpath("tests/files"),),
     )
     pipeline = ProcessingPipeline.from_yaml(

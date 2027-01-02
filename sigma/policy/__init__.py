@@ -52,6 +52,9 @@ class SigmaPolicy:
     filters, operators) that one rendering of a Jinja2 template may execute. ``None`` disables a
     limit.
 
+    *allow_jinja_templates* enables Jinja2 templates (``template`` query postprocessing and
+    finalizer) in processing pipelines that are loaded from YAML or dictionaries.
+
     *allow_external_sources* enables all placeholder transformations that load data from
     external sources and lifts the restriction of template paths. *allow_file_sources*,
     *allow_http_sources* and *allow_command_sources* enable only the transformations that read
@@ -86,6 +89,7 @@ class SigmaPolicy:
     allow_file_sources: bool = False
     allow_http_sources: bool = False
     allow_command_sources: bool = False
+    allow_jinja_templates: bool = False
 
     #: Names of the numeric limit fields. If two policies are combined, the stricter (smaller)
     #: value of each of these fields is used, see with_stricter_limits. Add new limit fields here.

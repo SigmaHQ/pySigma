@@ -22,6 +22,7 @@ remain disabled by default.
 The effective policy is used by:
 
 * pipeline regex resolution
+* Jinja templates in pipelines loaded from YAML or dictionaries
 * Jinja template vars loading
 * template path restrictions for YAML or dictionary-defined templates
 * external source placeholder transformations
@@ -83,6 +84,16 @@ Settings
       )
 
    ``PythonRegexEngine`` has neither limit.
+
+``allow_jinja_templates``
+   Enables Jinja2 templates (the ``template`` query postprocessing and finalizer) in pipelines that
+   are loaded from YAML or dictionaries. They are disabled by default: loading a pipeline that
+   contains one fails with a ``SigmaSecurityError``. A template can read all data of the rules and
+   the pipeline, render files below the template path into the output and consume considerable
+   resources within its limits, so enable this only for pipelines you trust. Template objects that
+   are created by Python code, e.g. in the pipeline of a backend, don't need this setting, and
+   ``simple_template`` is always available. To load pipeline files with a
+   ``ProcessingPipelineResolver``, pass the policy to the resolver.
 
 ``allow_template_vars``
    Enables the ``vars`` feature of template-based postprocessing and finalizers. That feature
@@ -314,6 +325,7 @@ Pass a policy when loading pipelines from YAML or dictionaries:
 
    policy = SigmaPolicy(
        regex_engine=RE2RegexEngine(),
+       allow_jinja_templates=True,
        allow_template_vars=True,
        vars_allowed_paths=("/srv/sigma/pipelines",),
    )
@@ -369,3 +381,8 @@ Migration Note
 The settings ``allow_template_vars``, ``vars_allowed_paths``, and
 ``allow_external_sources`` are no longer public per-method loader parameters. They are carried
 through ``SigmaPolicy`` instead.
+
+Jinja2 templates (``template`` query postprocessing and finalizer) in pipelines that are loaded
+from YAML or dictionaries were available without any setting before. They now require
+``allow_jinja_templates=True`` in the policy that is passed to ``ProcessingPipeline.from_yaml()``,
+``ProcessingPipeline.from_dict()`` or ``ProcessingPipelineResolver``.

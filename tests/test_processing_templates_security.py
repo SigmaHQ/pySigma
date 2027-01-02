@@ -1,5 +1,6 @@
 """Regression tests for template sandbox escapes from untrusted processing pipelines."""
 
+import dataclasses
 import os
 import platform
 
@@ -18,6 +19,22 @@ from sigma.processing.finalization import TemplateFinalizer
 from sigma.processing.pipeline import ProcessingPipeline
 from sigma.processing.postprocessing import QueryTemplateTransformation
 from sigma.rule import SigmaRule
+
+
+@pytest.fixture(autouse=True)
+def jinja_templates_allowed(monkeypatch):
+    """
+    Jinja2 templates in pipeline definitions are an opt-in of the policy. The tests of this module
+    are about the restrictions that apply to templates once they are allowed, therefore the
+    default policy allows them here. Policies that a test creates itself must allow them as well.
+    """
+    import sigma.policy
+
+    monkeypatch.setattr(
+        sigma.policy,
+        "default_policy",
+        dataclasses.replace(sigma.policy.default_policy, allow_jinja_templates=True),
+    )
 
 
 @pytest.fixture
@@ -374,7 +391,7 @@ def test_template_hidden_file_allowed_with_external_sources_opt_in(pipeline_dir,
     pipeline = ProcessingPipeline.from_yaml(
         "postprocessing:\n  - type: template\n"
         f"    path: {pipeline_dir / 'templates'}\n    template: .tpl.j2\n",
-        policy=SigmaPolicy(allow_external_sources=True),
+        policy=SigmaPolicy(allow_jinja_templates=True, allow_external_sources=True),
     )
     assert convert(pipeline, rule_collection) == ['hidden:mappedA="value"']
 
@@ -383,7 +400,9 @@ def test_template_path_allowed_with_external_sources_opt_in(secret_dir, rule_col
     from sigma.policy import SigmaPolicy
     from sigma.policy.regex_engine import RE2RegexEngine
 
-    policy = SigmaPolicy(regex_engine=RE2RegexEngine(), allow_external_sources=True)
+    policy = SigmaPolicy(
+        allow_jinja_templates=True, regex_engine=RE2RegexEngine(), allow_external_sources=True
+    )
     pipeline = ProcessingPipeline.from_yaml(
         f"postprocessing:\n  - type: template\n    path: {secret_dir}\n    template: creds\n",
         policy=policy,
@@ -450,7 +469,11 @@ def vars_pipeline(tmp_path):
                     {"type": "template", "template": template, "vars": str(vars_file), **kwargs}
                 ]
             },
-            policy=SigmaPolicy(allow_template_vars=True, vars_allowed_paths=(str(tmp_path),)),
+            policy=SigmaPolicy(
+                allow_jinja_templates=True,
+                allow_template_vars=True,
+                vars_allowed_paths=(str(tmp_path),),
+            ),
         )
 
     return create
@@ -704,8 +727,10 @@ def test_template_vars_context_keeps_autoescape(vars_pipeline, rule_collection):
 
 # Resource limits of templates
 
-LIMITED_POLICY = SigmaPolicy(max_query_size=1000, max_template_operations=10_000)
-OPERATION_LIMITED_POLICY = SigmaPolicy(max_template_operations=10_000)
+LIMITED_POLICY = SigmaPolicy(
+    allow_jinja_templates=True, max_query_size=1000, max_template_operations=10_000
+)
+OPERATION_LIMITED_POLICY = SigmaPolicy(allow_jinja_templates=True, max_template_operations=10_000)
 NESTED_LISTS = (
     "{% set a = [1,1,1,1,1,1,1,1,1,1] %}{% set b = [a,a,a,a,a,a,a,a,a,a] %}"
     "{% set c = [b,b,b,b,b,b,b,b,b,b] %}{% set d = [c,c,c,c,c,c,c,c,c,c] %}"
@@ -1007,9 +1032,10 @@ def test_template_not_evaluated_when_loaded(template, error):
 )
 def test_template_limits_keep_template_features(template, expected):
     assert render(template) == expected
-    assert render(template, SigmaPolicy(max_template_operations=None, max_query_size=None)) == (
-        expected
-    )
+    assert render(
+        template,
+        SigmaPolicy(allow_jinja_templates=True, max_template_operations=None, max_query_size=None),
+    ) == (expected)
 
 
 def test_template_limits_keep_autoescape():
@@ -1038,13 +1064,15 @@ def test_template_limits_disabled_by_policy():
     loops = "{% for a in range(300) %}{% for b in range(300) %}{% endfor %}{% endfor %}ok"
     with pytest.raises(SigmaTransformationError, match="operations"):
         render(loops, LIMITED_POLICY)
-    assert render(loops, SigmaPolicy(max_template_operations=None)) == "ok"
+    assert (
+        render(loops, SigmaPolicy(allow_jinja_templates=True, max_template_operations=None)) == "ok"
+    )
     assert render(loops) == "ok"
 
     large = "{{ ('A' * 200000)|length }}"
     with pytest.raises(SigmaTransformationError, match="size limit"):
         render(large, LIMITED_POLICY)
-    assert render(large, SigmaPolicy(max_query_size=None)) == "200000"
+    assert render(large, SigmaPolicy(allow_jinja_templates=True, max_query_size=None)) == "200000"
     assert render(large) == "200000"
 
 
@@ -1056,9 +1084,9 @@ def test_template_finalizer_size_limit_from_output_size(rule_collection):
         )
         return convert(pipeline, rule_collection)
 
-    assert finalize(SigmaPolicy(max_query_size=100)) == "20000"
+    assert finalize(SigmaPolicy(allow_jinja_templates=True, max_query_size=100)) == "20000"
     with pytest.raises(SigmaTransformationError, match="size limit"):
-        finalize(SigmaPolicy(max_output_size=1000))
+        finalize(SigmaPolicy(allow_jinja_templates=True, max_output_size=1000))
 
 
 def test_template_budget_is_per_rendering():

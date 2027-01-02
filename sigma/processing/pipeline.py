@@ -22,7 +22,7 @@ from typing import (
 from sigma.processing.condition_expressions import ConditionExpression, parse_condition_expression
 from sigma.processing.conditions.base import ProcessingCondition
 from sigma.processing.finalization import Finalizer, NestedFinalizer, finalizers
-from sigma.processing.templates import TemplateBase
+from sigma.processing.templates import TemplateBase, check_jinja_templates_allowed
 from sigma.processing.tracking import FieldMappingTracking
 from sigma.processing.transformations import transformations
 from sigma.processing.transformations.external import ExternalSourceBaseTransformation
@@ -390,6 +390,7 @@ class ProcessingItemBase:
 
         effective_policy = policy or _sigma.policy.default_policy
         if issubclass(transformation_class, TemplateBase):
+            check_jinja_templates_allowed(policy)
             params["policy"] = policy
             params["restrict_template_path"] = not effective_policy.allow_external_sources
         if issubclass(transformation_class, ExternalSourceBaseTransformation):
@@ -971,6 +972,7 @@ class ProcessingPipeline:
                 raise SigmaConfigurationError(f"Finalizer '{finalizer_type}' is unknown")
 
             if issubclass(finalizer_cls, TemplateBase):
+                check_jinja_templates_allowed(policy)
                 fd["policy"] = policy
                 fd["restrict_template_path"] = not effective_policy.allow_external_sources
                 fs.append(finalizer_cls.from_dict(fd))
@@ -1177,6 +1179,7 @@ class ProcessingPipeline:
                     and p1.allow_file_sources == p2.allow_file_sources
                     and p1.allow_http_sources == p2.allow_http_sources
                     and p1.allow_command_sources == p2.allow_command_sources
+                    and p1.allow_jinja_templates == p2.allow_jinja_templates
                 ):
                     # Merge vars_allowed_paths: union of both (None means "no restriction").
                     if p1.vars_allowed_paths is None or p2.vars_allowed_paths is None:

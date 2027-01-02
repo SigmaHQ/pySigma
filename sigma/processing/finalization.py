@@ -9,7 +9,7 @@ import yaml
 from jinja2.exceptions import TemplateError
 from sigma.exceptions import SigmaConfigurationError, SigmaError, SigmaTransformationError
 
-from sigma.processing.templates import TemplateBase
+from sigma.processing.templates import TemplateBase, check_jinja_templates_allowed
 
 if TYPE_CHECKING:
     from sigma.processing.pipeline import ProcessingPipeline
@@ -224,6 +224,7 @@ class NestedFinalizer(Finalizer):
 
             effective_policy = policy or _sigma.policy.default_policy
             if issubclass(finalizer_cls, TemplateBase):
+                check_jinja_templates_allowed(policy)
                 finalizer["policy"] = policy
                 finalizer["restrict_template_path"] = not effective_policy.allow_external_sources
                 fs.append(finalizer_cls.from_dict(finalizer))

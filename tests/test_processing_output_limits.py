@@ -207,7 +207,7 @@ def test_query_expression_legitimate_usage(rule_collection):
 def test_jinja_postprocessing_template_output_rejected_after_rendering(rule_collection):
     pipeline = ProcessingPipeline.from_dict(
         {"postprocessing": [{"type": "template", "template": "{{ query.ljust(5000000) }}"}]},
-        policy=SigmaPolicy(max_query_size=1_000_000),
+        policy=SigmaPolicy(max_query_size=1_000_000, allow_jinja_templates=True),
     )
     with pytest.raises(SigmaTransformationError, match="size limit"):
         convert(pipeline, rule_collection)
@@ -216,14 +216,15 @@ def test_jinja_postprocessing_template_output_rejected_after_rendering(rule_coll
 def test_jinja_postprocessing_template_output_within_limit(rule_collection):
     pipeline = ProcessingPipeline.from_dict(
         {"postprocessing": [{"type": "template", "template": "{{ query.ljust(100) }}|"}]},
-        policy=SigmaPolicy(max_query_size=1_000),
+        policy=SigmaPolicy(max_query_size=1_000, allow_jinja_templates=True),
     )
     assert convert(pipeline, rule_collection) == ['mappedA="value"' + " " * 85 + "|"]
 
 
 def test_jinja_finalizer_template_output_rejected_after_rendering(rule_collection):
     pipeline = ProcessingPipeline.from_dict(
-        {"finalizers": [{"type": "template", "template": "{{ queries[0].ljust(200000000) }}"}]}
+        {"finalizers": [{"type": "template", "template": "{{ queries[0].ljust(200000000) }}"}]},
+        policy=SigmaPolicy(allow_jinja_templates=True),
     )
     with pytest.raises(SigmaTransformationError, match="size limit"):
         convert(pipeline, rule_collection)
@@ -234,6 +235,7 @@ def test_jinja_template_from_file_output_rejected_after_rendering(tmp_path, rule
     pipeline = ProcessingPipeline.from_yaml(
         f"postprocessing:\n  - type: template\n    template: large.j2\n    path: '{tmp_path}'\n",
         source_path=str(tmp_path / "pipeline.yml"),
+        policy=SigmaPolicy(allow_jinja_templates=True),
     )
     with pytest.raises(SigmaTransformationError, match="size limit"):
         convert(pipeline, rule_collection)

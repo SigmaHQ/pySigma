@@ -177,6 +177,36 @@ def test_collection_aliased_long_string_rejected():
         SigmaCollection.from_yaml(yaml_str)
 
 
+def aliased_key_rule(key_length: int, aliases: int) -> str:
+    """A rule with a field name of the given length that is repeated as key through aliases."""
+    items = "".join("    - {*k : v}\n" for _ in range(aliases))
+    return (
+        "title: t\nlogsource: {product: x}\ndetection:\n  s:\n"
+        + f'    - ? &k "{"A" * key_length}|contains"\n      : v\n{items}  condition: s\n'
+    )
+
+
+def test_aliased_long_key_rejected():
+    # The key is split into field name and modifiers for each item, which copies its text.
+    yaml_str = aliased_key_rule(100_000, 200)
+    with pytest.raises(SigmaCollectionError, match="YAML aliases expand"):
+        SigmaCollection.from_yaml(yaml_str)
+    with pytest.raises(SigmaDetectionError, match="YAML aliases expand"):
+        SigmaRule.from_yaml(yaml_str)
+    key = "A" * 100_000
+    with pytest.raises(SigmaError, match="YAML aliases expand"):
+        check_alias_expansion({f"k{i}": {key: "v"} for i in range(200)})
+
+
+def test_aliased_short_key_and_long_keys_without_aliases_accepted():
+    assert len(SigmaCollection.from_yaml(aliased_key_rule(90, 2000)).rules) == 1
+    check_alias_expansion({f"k{i}": {"A" * 100_000 + str(i): "v"} for i in range(200)})
+    # Without alias_expansion_chars_per_node the length of strings doesn't count.
+    policy = SigmaPolicy(alias_expansion_chars_per_node=None)
+    key = "A" * 100_000
+    check_alias_expansion({f"k{i}": {key: "v"} for i in range(200)}, policy=policy)
+
+
 def test_repeated_short_strings_accepted():
     # CPython shares one-character strings, so repeated values are the same object without aliases.
     check_alias_expansion(yaml.safe_load("[" + ", ".join(["x"] * 50000) + "]"))

@@ -155,8 +155,8 @@ Settings
 
 ``alias_expansion_chars_per_node``
    Number of characters of a string that count as one additional node for ``max_alias_expansion``,
-   so that repeating a long string through many aliases is limited as well. A smaller value is
-   stricter. Defaults to 100. With ``None``, a string counts as one node regardless of its length.
+   so that repeating a long string through many aliases is limited as well. The key of a mapping
+   counts as one node for each of this number of characters. A smaller value is stricter. Defaults to 100. With ``None``, a string counts as one node regardless of its length.
    The value must be a positive integer or ``None``.
 
 ``max_placeholder_expansions``

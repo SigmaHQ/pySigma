@@ -296,7 +296,8 @@ def check_alias_expansion(
     shared (aliased) containers (mappings, lists, tuples and sets) and strings into a tree adds
     more than max_expansion nodes (default: max_alias_expansion of the policy). A string weighs
     one node plus one node per alias_expansion_chars_per_node characters (setting of the policy), so
-    that repeating a long anchored string through many aliases counts against the limit. Structures
+    that repeating a long anchored string through many aliases counts against the limit. The key
+    of a mapping weighs one node per alias_expansion_chars_per_node characters. Structures
     without shared references always pass this check.
 
     Raise error_class as well if the containers of obj are nested more levels deep than
@@ -335,6 +336,16 @@ def check_alias_expansion(
             size = 1
             depth = 1
             unique += 1
+            if chars_per_node is not None and isinstance(node, dict):
+                # Keys aren't nodes of their own, but a long key that is repeated through an
+                # alias weighs as much as a string value: its text is copied when it is parsed.
+                for key in node:
+                    if isinstance(key, (str, bytes)) and len(key) >= chars_per_node:
+                        weight = len(key) // chars_per_node
+                        size += weight
+                        if id(key) not in seen_strings:
+                            seen_strings.add(id(key))
+                            unique += weight
             for child in children:
                 if isinstance(child, _YAML_CONTAINER_TYPES):
                     size += expanded[id(child)]

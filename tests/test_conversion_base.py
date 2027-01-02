@@ -3423,6 +3423,43 @@ def test_convert_value_cidr_field_quoting(test_backend):
                 """)) == ["cidrmatch('field A) or (field B', \"192.168.0.0/14\")"]
 
 
+@pytest.mark.parametrize(
+    "exception,message",
+    [
+        (ValueError("Test error"), "Test error (while converting rule"),
+        (ValueError("Test error", 123), "Test error (while converting rule"),
+        (KeyError(123), None),
+        (ValueError(), None),
+    ],
+    ids=["message", "message_and_argument", "non_string_argument", "no_argument"],
+)
+def test_convert_rule_exception_context(test_backend, monkeypatch, exception, message):
+    """The rule context is added to an exception without replacing it by another one."""
+
+    def raise_exception(cond, state):
+        raise exception
+
+    monkeypatch.setattr(test_backend, "convert_condition", raise_exception)
+    with pytest.raises(type(exception)) as excinfo:
+        test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA: value
+                        condition: sel
+                """))
+
+    assert excinfo.value is exception
+    if message is not None:
+        assert str(excinfo.value.args[0]).startswith(message)
+    else:
+        assert any(note.startswith("(while converting rule") for note in exception.__notes__)
+
+
 def test_multi_field_mapping_conversion():
     test_backend = TextQueryTestBackend(
         ProcessingPipeline(

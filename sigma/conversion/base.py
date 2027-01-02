@@ -333,10 +333,10 @@ class Backend(ABC):
             Exception
         ) as e:  # enrich all other exceptions with Sigma-specific context information
             msg = f" (while {error_state} rule {str(rule.source)})"
-            if len(e.args) > 1:
+            if len(e.args) > 0 and isinstance(e.args[0], str):
                 e.args = (e.args[0] + msg,) + e.args[1:]
-            else:
-                e.args = (e.args[0] + msg,)
+            else:  # no message that can be extended, e.g. a KeyError with a non-string key
+                e.add_note(msg.strip())
             raise
 
     def _format_template(

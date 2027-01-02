@@ -1774,3 +1774,86 @@ def test_correlation_flatten_rules_without_correlations_deeply_nested():
     flattened = rules["level_3"].flatten_rules(include_correlations=False)
 
     assert [rule.name for rule in flattened] == ["base"]
+
+
+CORRELATION_RULES = """
+title: Correlation
+name: correlation
+correlation:
+    type: {type}
+    rules: base_rule
+    group-by: user
+    timespan: {timespan}
+    {extra}
+---
+title: Base rule
+name: base_rule
+logsource:
+    category: test
+detection:
+    selection:
+        field: value
+    condition: selection
+"""
+
+
+@pytest.mark.parametrize(
+    "parameters, error_class, message",
+    [
+        (  # the checks of the rule as a whole
+            {"type": "value_count", "extra": "condition: {gte: 10}"},
+            SigmaCorrelationRuleError,
+            "Value count correlation rule without field reference",
+        ),
+        (
+            {"type": "temporal", "extra": "condition: other_rule and another_rule"},
+            SigmaCorrelationConditionError,
+            "Rules defined but not referenced in extended condition: base_rule",
+        ),
+        (
+            {"type": "event_count", "extra": "condition: {gte: 10}\n    aliases: [user]"},
+            SigmaCorrelationRuleError,
+            "Sigma correlation aliases definition must be a dict",
+        ),
+        (
+            {"type": "event_count", "timespan": "1" * 5000 + "m", "extra": "condition: {gte: 1}"},
+            SigmaTimespanError,
+            "the count has too many digits",
+        ),
+    ],
+)
+def test_correlation_errors_are_collected(parameters, error_class, message):
+    rules = CORRELATION_RULES.format(**{"timespan": "5m", **parameters})
+    with pytest.raises(error_class, match=message):
+        SigmaCollection.from_yaml(rules)
+    with pytest.raises(error_class, match=message):
+        SigmaCorrelationRule.from_yaml(rules.split("---")[0])
+
+    collection = SigmaCollection.from_yaml(rules, collect_errors=True)
+    assert [type(error) for error in collection.errors] == [error_class]
+    assert message in str(collection.errors[0])
+    assert sorted(rule.title for rule in collection) == ["Base rule", "Correlation"]
+    assert [rule.title for rule in collection if rule.errors] == ["Correlation"]
+
+    rule = SigmaCorrelationRule.from_yaml(rules.split("---")[0], collect_errors=True)
+    assert [type(error) for error in rule.errors] == [error_class]
+    assert rule.name == "correlation"
+    assert isinstance(rule.aliases, SigmaCorrelationFieldAliases)
+
+
+def test_correlation_condition_invalid_items_not_strings():
+    with pytest.raises(SigmaCorrelationConditionError, match="condition contains invalid items: 1"):
+        SigmaCorrelationCondition.from_dict({"gte": 10, 1: "x"})
+
+
+@pytest.mark.parametrize("document", [["a", "b"], "text", 42, None])
+def test_correlation_from_dict_not_a_mapping(document):
+    with pytest.raises(SigmaCorrelationRuleError, match="Sigma rule must be a mapping, got"):
+        SigmaCorrelationRule.from_dict(document)
+    rule = SigmaCorrelationRule.from_dict(document, collect_errors=True)
+    assert [type(error) for error in rule.errors] == [SigmaCorrelationRuleError]
+
+
+def test_correlation_from_yaml_not_a_mapping():
+    with pytest.raises(SigmaCorrelationRuleError, match="Sigma rule must be a mapping, got list"):
+        SigmaCorrelationRule.from_yaml("- a\n- b")

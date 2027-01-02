@@ -11,6 +11,13 @@ Base Exception
    :members:
    :show-inheritance:
 
+The messages of these exceptions quote text from rules, e.g. an invalid value. Control characters
+in the message, except line breaks and tabs, are replaced with escape sequences like ``\x1b`` when
+the exception is converted into a string, so that a rule can't control the terminal or the log
+that its error is written to. The arguments of the exception (``args``) are unchanged.
+
+.. autofunction:: sigma.exceptions.escape_control_characters
+
 .. autoclass:: sigma.exceptions.SigmaRuleLocation
    :members:
    :show-inheritance:
@@ -75,7 +82,13 @@ Collection Exceptions
 .. autoclass:: sigma.exceptions.SigmaCollectionError
    :show-inheritance:
 
+.. autoclass:: sigma.exceptions.SigmaYAMLError
+   :show-inheritance:
+
 .. autoclass:: sigma.exceptions.SigmaRuleNotFoundError
+   :show-inheritance:
+
+.. autoclass:: sigma.exceptions.SigmaAmbiguousRuleReferenceError
    :show-inheritance:
 
 Placeholder Exceptions

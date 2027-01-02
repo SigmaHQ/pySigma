@@ -6,11 +6,16 @@ import re
 import string
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar
+from uuid import UUID
 
 from typing import Self
 
+from pyparsing import ParseException
+
 from sigma import exceptions as sigma_exceptions
+from sigma.conditions import _parse_tree
 from sigma.correlations import SigmaCorrelationRule, SigmaRuleReference
+from sigma.policy.modifier_growth import modifier_growth_scope
 from sigma.policy.regex_check import regex_check_scope
 from sigma.rule import SigmaDetection, SigmaDetections, SigmaLogSource, SigmaRule, SigmaRuleBase
 from sigma.rule.base import check_alias_expansion
@@ -19,6 +24,43 @@ from sigma.rule.logsource import EmptyLogSource
 if TYPE_CHECKING:
     from sigma.exceptions import SigmaRuleLocation
     from sigma.policy import SigmaPolicy
+
+
+_NOT_PARENTHESES = re.compile(r"[^()]+")
+
+
+def condition_syntax_error(condition: str) -> str | None:
+    """
+    Return why a condition isn't a syntactically valid Sigma condition, or None if it is one.
+    The detections that the condition refers to aren't checked.
+    """
+    if "|" in condition:
+        return "the pipe syntax is not supported"
+    try:
+        _parse_tree(condition)
+    except ParseException as e:
+        return str(e)
+    except sigma_exceptions.SigmaConditionError as e:  # nested too deeply for the parser
+        return str(e)
+    return None
+
+
+def has_balanced_parentheses(condition: str) -> bool:
+    """
+    Check if each closing parenthesis of a condition has an opening one before it and the other
+    way around. Only such conditions can be combined with ``(...) and (...)`` without changing
+    their meaning: the parts of ``a) or (b`` would end up in different operands. This needs
+    linear time, parsing a condition that many filters were applied to doesn't.
+    """
+    depth = 0
+    for char in _NOT_PARENTHESES.sub("", condition):
+        if char == "(":
+            depth += 1
+        else:
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0
 
 
 @dataclass
@@ -51,7 +93,8 @@ class SigmaGlobalFilter(SigmaDetections):
         :param detections: Content of the ``filter`` section.
         :param source: Location of the filter, used in error messages.
         :param policy: Policy used to parse the detections.
-        :raises SigmaFilterConditionError: if the condition is missing or isn't a single string.
+        :raises SigmaFilterConditionError: if the condition is missing, isn't a single string or
+            isn't a syntactically valid condition.
         :raises SigmaFilterRuleReferenceError: if the ``rules`` field is missing or invalid, or if a
             rule reference in it isn't a string.
         :return: Parsed filter section.
@@ -67,6 +110,11 @@ class SigmaGlobalFilter(SigmaDetections):
         except KeyError:
             raise sigma_exceptions.SigmaFilterConditionError(
                 "Sigma filter must contain exactly one condition", source=source
+            )
+        syntax_error = condition_syntax_error(condition[0])
+        if syntax_error is not None:
+            raise sigma_exceptions.SigmaFilterConditionError(
+                f"Sigma filter condition is invalid: {syntax_error}", source=source
             )
 
         try:
@@ -104,7 +152,13 @@ class SigmaGlobalFilter(SigmaDetections):
                 source=source,
             )
 
-        with regex_check_scope(policy):
+        for name in detections:
+            if not isinstance(name, str):  # the condition can only refer to names that are strings
+                raise sigma_exceptions.SigmaFilterError(
+                    f"Filter detection name '{name}' must be a string, got {type(name).__name__}",
+                    source=source,
+                )
+        with regex_check_scope(policy), modifier_growth_scope(policy):
             parsed_detections = {
                 name: SigmaDetection.from_definition(definition, source, policy)
                 for name, definition in detections.items()
@@ -174,6 +228,11 @@ class SigmaFilter(SigmaRuleBase):
     filter: SigmaGlobalFilter = field(
         default_factory=lambda: SigmaGlobalFilter({}, []),
     )
+    # Rule references of the filter as they were when the identifiers and names they refer to
+    # were collected, and these identifiers and names.
+    _rule_reference_index: tuple[tuple[str, ...], frozenset[UUID], frozenset[str]] | None = field(
+        init=False, repr=False, compare=False, default=None
+    )
 
     @classmethod
     def from_dict(  # type: ignore[override]
@@ -195,7 +254,9 @@ class SigmaFilter(SigmaRuleBase):
         :raises SigmaFilterError: if the ``filter`` section is missing or isn't a map.
         :return: Parsed filter.
         """
-        document_error = cls.document_error(
+        document_error = cls.mapping_error(
+            sigma_filter, collect_errors, source, sigma_exceptions.SigmaFilterError
+        ) or cls.document_error(
             sigma_filter, collect_errors, source, sigma_exceptions.SigmaFilterError, policy
         )
         if document_error is not None:
@@ -277,8 +338,6 @@ class SigmaFilter(SigmaRuleBase):
 
     def _should_apply_on_rule(self: Self, rule: SigmaRule | SigmaCorrelationRule) -> bool:
         """Check if the filter applies to the given rule (see class documentation)."""
-        from sigma.collection import SigmaCollection
-
         # Don't apply filters to correlation rules
         if isinstance(rule, SigmaCorrelationRule):
             return False
@@ -299,19 +358,30 @@ class SigmaFilter(SigmaRuleBase):
         # At this point, rules must be a list (not a string)
         assert isinstance(self.filter.rules, list)
 
-        # For each rule ID/title in the filter.rules, add the rule to the reference using the resolve method,
-        # then filter each reference to see if the rule is in the reference
-        matches = []
-        for reference in self.filter.rules:
-            try:
-                matches.append(SigmaCollection([rule])[reference.reference])
-            except sigma_exceptions.SigmaRuleNotFoundError:
-                pass
+        # A reference that is a UUID refers to the rule with this identifier, every other
+        # reference to the rule with this name.
+        ids, names = self._referenced_ids_and_names()
+        return rule.id in ids or rule.name in names
 
-        if not matches:
-            return False
-
-        return True
+    def _referenced_ids_and_names(self: Self) -> tuple[frozenset[UUID], frozenset[str]]:
+        """
+        Return the rule identifiers and the rule names that the filter refers to. They are
+        collected once for all rules that the filter is applied to and again if the references
+        of the filter were changed.
+        """
+        assert isinstance(self.filter.rules, list)
+        references = tuple(reference.reference for reference in self.filter.rules)
+        if self._rule_reference_index is None or self._rule_reference_index[0] != references:
+            ids: set[UUID] = set()
+            names: set[str] = set()
+            for reference in references:
+                try:
+                    ids.add(UUID(reference))
+                except (ValueError, AttributeError, TypeError):
+                    if isinstance(reference, str):
+                        names.add(reference)
+            self._rule_reference_index = (references, frozenset(ids), frozenset(names))
+        return self._rule_reference_index[1], self._rule_reference_index[2]
 
     # Keywords that must not be prefixed when rewriting filter conditions. They are compared
     # case-sensitively, like in the condition grammar in sigma.conditions, where e.g. "NOT" is
@@ -336,11 +406,25 @@ class SigmaFilter(SigmaRuleBase):
         to the prefixed names. It can therefore only refer to detections of the filter, and
         ``them`` refers to all filter detections.
 
+        The conditions are only combined if the parentheses of each of them are balanced.
+        Otherwise a condition like ``selection) or (selection`` would move the filter into one
+        branch of an ``or``. A rule with such a condition is left unchanged, it can't be
+        converted with or without the filter.
+
         :param rule: Rule the filter is applied to. It is modified in place.
+        :raises SigmaFilterConditionError: if the parentheses of the condition of the filter
+            aren't balanced. Filters that are parsed are rejected for this when they are parsed.
         :return: The given rule, with the filter applied if it applies to the rule.
         """
         if not self._should_apply_on_rule(rule) or isinstance(rule, SigmaCorrelationRule):
             return rule
+
+        if not has_balanced_parentheses(self.filter.condition[0]):
+            raise sigma_exceptions.SigmaFilterConditionError(
+                "Sigma filter condition is invalid: unbalanced parentheses", source=self.source
+            )
+        if not all(has_balanced_parentheses(condition) for condition in rule.detection.condition):
+            return rule  # the error is reported when the condition of the rule is parsed
 
         # Generate one random prefix shared by all filter identifiers in this application.
         # Using a single prefix (rather than a fresh random name per identifier) preserves

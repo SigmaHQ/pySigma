@@ -84,12 +84,47 @@ fields continue to have all control characters removed.
    :undoc-members:
    :show-inheritance:
 
-SigmaYAMLLoader
-----------------
+YAML Loading
+------------
+
+``SigmaRule.from_yaml``, ``SigmaCorrelationRule.from_yaml``, ``SigmaFilter.from_yaml`` and
+``SigmaCollection.from_yaml`` load YAML with safe loaders that are stricter than a plain YAML
+loader. The same restrictions apply to all of them, so that a rule isn't read differently
+depending on how it is loaded:
+
+* A key that appears twice in a mapping is an error. A plain YAML loader silently uses the last
+  one.
+* Mapping keys must be strings. Keys like ``1``, ``yes`` or ``null`` must be quoted (``"1"``).
+* The mappings that merge keys (``<<``) merge into other mappings may have at most
+  ``max_alias_expansion`` entries in all documents of a YAML text, where a mapping counts each
+  time it is merged. This is the setting of the :doc:`SigmaPolicy </guides/sigma_policy>` that
+  also limits YAML aliases. A mapping can have only one merge key, which merges several mappings
+  if its value is a list.
+* Numbers in base 60 like ``1:30:00`` are loaded as strings instead of numbers. This notation of
+  YAML 1.1 turned unquoted values like times or MAC addresses into numbers.
+* Numbers and dates that can't be converted, e.g. ``2020-13-45`` or an integer with more than
+  4,300 digits, are YAML errors.
+
+The ``from_yaml`` methods of the rule classes raise a ``yaml.YAMLError`` for YAML that can't be
+loaded. ``SigmaCollection.from_yaml`` and ``SigmaCollection.load_ruleset`` raise a
+:class:`~sigma.exceptions.SigmaYAMLError`, which is a ``SigmaCollectionError`` as well as a
+``yaml.YAMLError`` and carries the source of the YAML. With ``collect_errors``, they add it to the
+errors of the collection instead. None of the documents of a YAML text with such an error is
+loaded, the other files of a rule set are.
+
+.. autoclass:: sigma.rule.base.SigmaYAMLRestrictions
+   :members: max_merged_entries
+   :show-inheritance:
 
 .. autoclass:: sigma.rule.base.SigmaYAMLLoader
-   :members:
    :show-inheritance:
+
+.. autoclass:: sigma.rule.base.SigmaCollectionYAMLLoader
+   :show-inheritance:
+
+.. autofunction:: sigma.rule.base.load_yaml_document
+
+.. autofunction:: sigma.rule.base.load_yaml_documents
 
 Detection Classes
 -----------------

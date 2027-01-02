@@ -25,6 +25,15 @@ protect against rules that exhaust memory or CPU time:
   rejected early. Exceeding it raises a ``SigmaModifierError``. Set the limit in the
   :doc:`SigmaPolicy </guides/sigma_policy>` that is passed to the rule parser, ``None`` disables
   it. The largest growth of a detection item in the SigmaHQ rules is below 9,000 characters.
+* The modifiers of all detection items of the rules that are parsed together may add at most
+  ``max_total_modifier_growth`` characters to their values (default 1,000,000). Rules are parsed
+  together if they are in the same call of ``SigmaCollection.from_yaml`` or
+  ``SigmaCollection.from_dicts``, which ``SigmaCollection.load_ruleset`` calls for each file. A
+  rule, correlation rule or filter that is parsed on its own has the limit for itself. This limit
+  rejects a rule with many detection items that each stay below ``max_modifier_growth``.
+  Exceeding it raises a ``SigmaModifierError``, ``None`` disables it. Detection items that are
+  created outside of rule parsing don't count. The modifiers of all SigmaHQ rules together add
+  less than 100,000 characters.
 
 Base Classes
 ------------

@@ -149,11 +149,14 @@ Settings
    10,000. ``None`` disables the limit, which is only safe for trusted documents. The value must
    be a positive integer or ``None``. Applies to the same documents as ``max_yaml_depth`` and to
    YAML data that a pipeline loads from external sources.
+   For rules, correlation rules, filters and collections of them, this is also the maximum number
+   of entries of the mappings that YAML merge keys (``<<``) merge into other mappings, see
+   :doc:`/reference/rules`.
 
 ``alias_expansion_chars_per_node``
    Number of characters of a string that count as one additional node for ``max_alias_expansion``,
-   so that repeating a long string through many aliases is limited as well. A smaller value is
-   stricter. Defaults to 100. With ``None``, a string counts as one node regardless of its length.
+   so that repeating a long string through many aliases is limited as well. The key of a mapping
+   counts as one node for each of this number of characters. A smaller value is stricter. Defaults to 100. With ``None``, a string counts as one node regardless of its length.
    The value must be a positive integer or ``None``.
 
 ``max_placeholder_expansions``
@@ -195,6 +198,14 @@ Settings
    length of its string values. Defaults to 100,000. ``None`` disables the limit. The value must
    be a positive integer or ``None``. Applies to the policy that the rule was parsed with, see
    :doc:`/reference/modifiers`.
+
+``max_total_modifier_growth``
+   Maximum number of characters that the modifiers of all detection items may add to their string
+   values in the rules that are parsed together: the rules of one call of
+   ``SigmaCollection.from_yaml`` or ``SigmaCollection.from_dicts`` or a single rule, correlation
+   rule or filter that is parsed on its own. Defaults to 1,000,000. ``None`` disables the limit.
+   The value must be a positive integer or ``None``. Applies to the policy that the rules are
+   parsed with, see :doc:`/reference/modifiers`.
 
 ``max_query_size``
    Maximum length in characters of a query that results from a query postprocessing item.

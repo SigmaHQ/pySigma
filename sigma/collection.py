@@ -13,15 +13,18 @@ from typing import Self
 
 from sigma.correlations import SigmaCorrelationRule
 from sigma.exceptions import (
+    SigmaAmbiguousRuleReferenceError,
     SigmaCollectionError,
     SigmaError,
     SigmaRuleLocation,
     SigmaRuleNotFoundError,
+    SigmaYAMLError,
 )
 from sigma.filters import SigmaFilter
+from sigma.policy.modifier_growth import modifier_growth_scope
 from sigma.policy.regex_check import regex_check_scope
 from sigma.rule import SigmaRule, SigmaRuleBase
-from sigma.rule.base import check_alias_expansion
+from sigma.rule.base import check_alias_expansion, load_yaml_documents
 from sigma.rule.detection import EmptySigmaDetections
 from sigma.rule.logsource import EmptyLogSource
 from typing import TYPE_CHECKING
@@ -48,6 +51,9 @@ class SigmaCollection:
     names_to_rules: dict[str, SigmaRule | SigmaCorrelationRule] = field(
         init=False, repr=False, hash=False, compare=False
     )
+    # Identifiers and names that different rules of the collection have.
+    ambiguous_ids: set[UUID] = field(init=False, repr=False, hash=False, compare=False)
+    ambiguous_names: set[str] = field(init=False, repr=False, hash=False, compare=False)
 
     def __post_init__(
         self: Self,
@@ -60,12 +66,18 @@ class SigmaCollection:
         """
         self.ids_to_rules = {}
         self.names_to_rules = {}
+        self.ambiguous_ids = set()
+        self.ambiguous_names = set()
         for rule in init_rules:
             if isinstance(rule, (SigmaRule, SigmaCorrelationRule)):
                 self.rules.append(rule)
                 if rule.id is not None:
+                    if self._is_other_rule(self.ids_to_rules.get(rule.id), rule):
+                        self.ambiguous_ids.add(rule.id)
                     self.ids_to_rules[rule.id] = rule
                 if rule.name is not None:
+                    if self._is_other_rule(self.names_to_rules.get(rule.name), rule):
+                        self.ambiguous_names.add(rule.name)
                     self.names_to_rules[rule.name] = rule
             elif isinstance(rule, SigmaFilter):
                 self.filters.append(rule)
@@ -77,6 +89,21 @@ class SigmaCollection:
         # by passing resolve_references=False as an init-only parameter.
         if resolve_references:
             self.resolve_rule_references()
+
+    @staticmethod
+    def _is_other_rule(
+        known: SigmaRule | SigmaCorrelationRule | None, rule: SigmaRule | SigmaCorrelationRule
+    ) -> bool:
+        """
+        Check if a rule differs from the rule that is already known by the same identifier or
+        name. A rule that is contained twice, e.g. because its file was loaded twice, doesn't.
+        """
+        if known is None or known is rule:
+            return False
+        try:
+            return bool(known != rule)
+        except Exception:  # values of different types can refuse to be compared
+            return True
 
     def apply_filters(self: Self, filters: list[SigmaFilter]) -> None:
         """
@@ -178,7 +205,7 @@ class SigmaCollection:
 
         If collect_filters is set, filters are only collected in the collection but not yet applied to the rules.
         """
-        with regex_check_scope(policy):
+        with regex_check_scope(policy), modifier_growth_scope(policy):
             return cls._from_dicts(
                 rules, collect_errors, source, collect_filters, resolve_references, policy
             )
@@ -193,7 +220,7 @@ class SigmaCollection:
         resolve_references: bool,
         policy: "SigmaPolicy | None",
     ) -> Self:
-        """Implementation of from_dicts within a regex_check_scope."""
+        """Implementation of from_dicts within the scopes of the limits of a collection."""
         errors: list[SigmaError] = []
         parsed_rules: list[SigmaRule | SigmaCorrelationRule | SigmaFilter] = list()
         prev_rule: NestedDict = dict()
@@ -367,20 +394,33 @@ class SigmaCollection:
 
         If collect_filters is set, filters are only collected in the collection but not yet applied to the rules.
 
+        The YAML is loaded with the restrictions of
+        :class:`sigma.rule.base.SigmaYAMLRestrictions`, which are stricter than
+        a plain YAML loader: duplicate keys, keys that are not strings and merge keys that add more
+        mapping entries than max_alias_expansion of the policy allows are errors. YAML that can't
+        be loaded is rejected as a whole with a :class:`sigma.exceptions.SigmaYAMLError`, which is
+        raised or, if collect_errors is set, the only content of the collection.
+
         A document that is nested more levels deep than max_yaml_depth of the policy allows is
         rejected with a SigmaCollectionError and the other documents are loaded if collect_errors
         is set. If the nesting is too deep for the YAML parser itself, none of the documents can
         be loaded: the SigmaCollectionError is raised or the only content of the collection.
         """
+        yaml_error: SigmaCollectionError | None = None
         try:
-            documents = list(yaml.safe_load_all(yaml_str))
+            documents = load_yaml_documents(yaml_str, policy)
         except RecursionError:  # the YAML parser calls itself for each nesting level
-            nesting_error = SigmaCollectionError(
+            yaml_error = SigmaCollectionError(
                 "YAML is nested too deeply to be parsed", source=source
             )
+        except yaml.YAMLError as e:
+            yaml_error = SigmaYAMLError(f"Invalid YAML: {e}", source=source)
+        except UnicodeDecodeError as e:
+            yaml_error = SigmaYAMLError(f"Invalid encoding of YAML: {e}", source=source)
+        if yaml_error is not None:
             if not collect_errors:
-                raise nesting_error from None
-            return cls(init_rules=[], errors=[nesting_error])
+                raise yaml_error from None
+            return cls(init_rules=[], errors=[yaml_error])
         return cls.from_dicts(
             documents,
             collect_errors,
@@ -395,18 +435,48 @@ class SigmaCollection:
         cls: type[Self],
         inputs: list[str | Path],
         recursion_pattern: str = "**/*.yml",
+        follow_symlinks: bool = True,
     ) -> Iterable[Path]:
         """
         Resolve list of paths *inputs* that can contain files as well as directories into a flat list of
         files matching *resursion_pattern*.
+
+        Only regular files are returned from a directory, but no directories, pipes or devices
+        with a matching name. If *follow_symlinks* is False, files that are reached through a
+        symbolic link below the directory are left out as well. Paths that are given in *inputs*
+        themselves are always returned as they are.
         """
         paths = (  # Normalize all inputs into paths
             input if isinstance(input, Path) else Path(input) for input in inputs
         )
         paths_recurse = (  # Recurse into directories if provided
-            path.glob(recursion_pattern) if path.is_dir() else (path,) for path in paths
+            (
+                cls._files_in_directory(path, recursion_pattern, follow_symlinks)
+                if path.is_dir()
+                else (path,)
+            )
+            for path in paths
         )
         return (subpath for subpaths in paths_recurse for subpath in subpaths)  # Flatten the list
+
+    @staticmethod
+    def _files_in_directory(
+        directory: Path, recursion_pattern: str, follow_symlinks: bool
+    ) -> Iterator[Path]:
+        """Yield the regular files in a directory that match the pattern, see resolve_paths."""
+        resolved_directory = directory.resolve() if not follow_symlinks else directory
+        for path in directory.glob(recursion_pattern):
+            if not path.is_file():
+                continue
+            if not follow_symlinks:
+                # Without symbolic links the file is where its path below the directory says.
+                try:
+                    expected = resolved_directory / path.relative_to(directory)
+                    if path.resolve() != expected:
+                        continue
+                except (OSError, ValueError):
+                    continue
+            yield path
 
     @classmethod
     def load_ruleset(
@@ -418,6 +488,7 @@ class SigmaCollection:
         recursion_pattern: str = "**/*.yml",
         resolve_references: bool = True,
         policy: "SigmaPolicy | None" = None,
+        follow_symlinks: bool = True,
     ) -> Self:
         """
         Load a ruleset from a list of files or directories and construct a :class:`SigmaCollection`
@@ -437,6 +508,12 @@ class SigmaCollection:
         :param recursion_pattern: Pattern used to recurse into directories, defaults to ``**/*.yml``.
         :param policy: :class:`sigma.policy.SigmaPolicy` used for parsing the rules, defaults to
         ``sigma.policy.default_policy``.
+        :param follow_symlinks: If ``False``, files that are reached through a symbolic link below
+        a directory of *inputs* are not loaded. Set this for directories with content from
+        untrusted sources, e.g. a cloned repository: a symbolic link can point to any file that
+        the process can read, and the content of a YAML file ends up in the attributes of a rule or
+        in error messages. Files and directories that are given in *inputs* themselves are loaded
+        even if they are symbolic links. Defaults to ``True``.
 
         :return: :class:`SigmaCollection` of all sigma rules contained in given paths.
 
@@ -447,7 +524,7 @@ class SigmaCollection:
                 + str(type(inputs))
             )
 
-        paths = cls.resolve_paths(inputs, recursion_pattern)
+        paths = cls.resolve_paths(inputs, recursion_pattern, follow_symlinks)
         sigma_collections = list()
         for path in paths:
             if (
@@ -512,26 +589,54 @@ class SigmaCollection:
         return len(self.rules)
 
     def __getitem__(self: Self, i: int | str | UUID) -> SigmaRule | SigmaCorrelationRule:
+        """
+        Return a rule by its position, its identifier (as UUID or string) or its name.
+
+        :raises SigmaRuleNotFoundError: if there is no such rule.
+        :raises SigmaAmbiguousRuleReferenceError: if different rules of the collection have the
+            identifier or name. This is a SigmaRuleNotFoundError, too.
+        """
         try:
             if isinstance(i, int):  # Index by position
                 return self.rules[i]
             elif isinstance(i, UUID):  # Index by UUID
-                return self.ids_to_rules[i]
+                return self._unambiguous(self.ids_to_rules[i], i in self.ambiguous_ids, i)
             elif isinstance(i, str):  # Index by UUID or name
                 try:  # Try UUID first
-                    return self.ids_to_rules[UUID(i)]
+                    rule_id = UUID(i)
                 except ValueError:  # Try name if UUID fails
-                    return self.names_to_rules[i]
+                    return self._unambiguous(self.names_to_rules[i], i in self.ambiguous_names, i)
+                return self._unambiguous(
+                    self.ids_to_rules[rule_id], rule_id in self.ambiguous_ids, i
+                )
         except IndexError:
             raise SigmaRuleNotFoundError(f"Rule at position { i } not found in rule collection")
         except KeyError:
             raise SigmaRuleNotFoundError(f"Rule '{ i }' not found in rule collection")
 
+    @staticmethod
+    def _unambiguous(
+        rule: SigmaRule | SigmaCorrelationRule, ambiguous: bool, reference: str | UUID
+    ) -> SigmaRule | SigmaCorrelationRule:
+        """Return the rule that was looked up unless other rules could be meant as well."""
+        if ambiguous:
+            raise SigmaAmbiguousRuleReferenceError(
+                f"Rule '{ reference }' is ambiguous: different rules of the rule collection have "
+                "this identifier or name"
+            )
+        return rule
+
 
 def deep_dict_update(dest: dict[Any, Any], src: dict[Any, Any]) -> dict[Any, Any]:
+    """
+    Update the mapping dest with the items of the mapping src and return it. Mappings that both
+    contain under the same key are merged in the same way. All other values of src, and mappings
+    of src where dest has another value than a mapping, replace the value of dest.
+    """
     for k, v in src.items():
         if isinstance(v, dict):
-            dest[k] = deep_dict_update(dest.get(k, {}), v)
+            existing = dest.get(k)
+            dest[k] = deep_dict_update(existing if isinstance(existing, dict) else {}, v)
         else:
             dest[k] = v
     return dest

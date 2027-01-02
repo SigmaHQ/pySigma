@@ -35,12 +35,14 @@ class SigmaPolicy:
     *max_condition_depth* the nesting depth of the condition of a rule or correlation rule,
     *max_correlation_query_length* the total length of the queries referenced by a correlation
     rule and *max_modifier_growth* the characters that the modifiers of a detection item add to
-    its values. *max_query_size* limits the length of a query produced by a query postprocessing
+    its values, *max_total_modifier_growth* the characters they add to the values of all
+    detection items of the rules that are parsed together. *max_query_size* limits the length of a query produced by a query postprocessing
     item and *max_output_size* the length of the output produced by a finalizer.
     *max_regex_program_size* limits the total size of the large regular expressions in a
     collection of rules. *max_yaml_depth* limits the nesting depth of a YAML document and
     *max_alias_expansion* the nodes that the aliases of a YAML document add to it, where a string
-    counts as one more node for each *alias_expansion_chars_per_node* characters.
+    counts as one more node for each *alias_expansion_chars_per_node* characters, and the entries
+    of the mappings that the merge keys of the YAML of rules merge into other mappings.
     *max_placeholder_expansions* limits the values created by replacing the placeholders of one
     value, *max_windash_dashes* the dashes that the ``windash`` modifier expands in one value,
     *max_json_indent* the indentation of the ``json`` finalizer, *max_format_spec_number* the
@@ -72,6 +74,7 @@ class SigmaPolicy:
     max_json_indent: int | None = 16
     max_format_spec_number: int | None = 1000
     max_external_response_size: int | None = 10 * 1024 * 1024
+    max_total_modifier_growth: int | None = 1_000_000
 
     #: Names of the numeric limit fields. If two policies are combined, the stricter (smaller)
     #: value of each of these fields is used, see with_stricter_limits. Add new limit fields here.
@@ -94,6 +97,7 @@ class SigmaPolicy:
         "max_json_indent",
         "max_format_spec_number",
         "max_external_response_size",
+        "max_total_modifier_growth",
     )
 
     def with_stricter_limits(self, other: SigmaPolicy) -> SigmaPolicy:

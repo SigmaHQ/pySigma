@@ -39,7 +39,9 @@ from sigma.modifiers import (
     SigmaTimestampMonthModifier,
     SigmaTimestampYearModifier,
 )
-from sigma.rule import SigmaDetectionItem
+from sigma.collection import SigmaCollection
+from sigma.filters import SigmaFilter
+from sigma.rule import SigmaDetectionItem, SigmaRule
 from sigma.types import (
     CompareOperators,
     SigmaBool,
@@ -1032,6 +1034,70 @@ def test_modified_value_length_limit_long_values_accepted():
         "field|contains", ["a" * 5000, "b" * 5000], policy=policy
     )
     assert len(detection_item.value) == 2
+
+
+def total_growth_rule(items: int) -> str:
+    """A rule where the modifiers of each item add 6000 characters to its value."""
+    lines = ["title: Test", "logsource: {category: test}", "detection:", "    selection:"]
+    lines += [f"        - field|wide: {'a' * 6000}" for _ in range(items)]
+    lines.append("    condition: selection")
+    return "\n".join(lines)
+
+
+def test_total_modifier_growth_limit_rule():
+    # Each detection item stays far below max_modifier_growth, all of them together don't.
+    policy = SigmaPolicy(max_total_modifier_growth=50_000)
+    assert SigmaRule.from_yaml(total_growth_rule(8), policy=policy).errors == []
+    with pytest.raises(
+        SigmaModifierError,
+        match="grow the values of all detection items by more than 50000 characters",
+    ):
+        SigmaRule.from_yaml(total_growth_rule(9), policy=policy)
+    rule = SigmaRule.from_yaml(total_growth_rule(9), collect_errors=True, policy=policy)
+    assert [type(e) for e in rule.errors] == [SigmaModifierError]
+
+
+def test_total_modifier_growth_limit_default():
+    assert SigmaRule.from_yaml(total_growth_rule(166)).errors == []
+    with pytest.raises(SigmaModifierError, match="by more than 1000000 characters"):
+        SigmaRule.from_yaml(total_growth_rule(167))
+
+
+def test_total_modifier_growth_limit_collection():
+    # The rules of a collection share the limit, rules that are parsed separately don't.
+    policy = SigmaPolicy(max_total_modifier_growth=50_000)
+    yaml_str = "\n---\n".join([total_growth_rule(5)] * 3)
+    with pytest.raises(SigmaModifierError, match="grow the values of all detection items"):
+        SigmaCollection.from_yaml(yaml_str, policy=policy)
+    collection = SigmaCollection.from_yaml(yaml_str, collect_errors=True, policy=policy)
+    assert [bool(rule.errors) for rule in collection] == [False, True, True]
+    assert [type(e) for e in collection.errors] == [SigmaModifierError] * 2
+    for _ in range(3):
+        assert SigmaRule.from_yaml(total_growth_rule(5), policy=policy).errors == []
+
+
+def test_total_modifier_growth_limit_filter():
+    policy = SigmaPolicy(max_total_modifier_growth=50_000)
+    lines = ["title: Filter", "logsource: {category: test}", "filter:", "    rules: any"]
+    lines += ["    selection:"] + [f"        - field|wide: {'a' * 6000}" for _ in range(9)]
+    lines.append("    condition: not selection")
+    with pytest.raises(SigmaModifierError, match="grow the values of all detection items"):
+        SigmaFilter.from_yaml("\n".join(lines), policy=policy)
+
+
+def test_total_modifier_growth_limit_disabled_by_policy():
+    policy = SigmaPolicy(max_total_modifier_growth=None)
+    assert SigmaRule.from_yaml(total_growth_rule(170), policy=policy).errors == []
+    # Without both limits the lengths of the values aren't counted at all.
+    policy = SigmaPolicy(max_total_modifier_growth=None, max_modifier_growth=None)
+    assert SigmaRule.from_yaml(total_growth_rule(170), policy=policy).errors == []
+
+
+def test_total_modifier_growth_limit_not_applied_outside_of_parsing():
+    # Detection items that are created in code are only limited by max_modifier_growth.
+    policy = SigmaPolicy(max_total_modifier_growth=10)
+    for _ in range(3):
+        SigmaDetectionItem.from_mapping("field|wide", "a" * 6000, policy=policy)
 
 
 def test_modified_value_length_limit_not_hit_by_single_modifiers():

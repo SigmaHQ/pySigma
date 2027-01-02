@@ -5,7 +5,7 @@ import re
 from abc import abstractmethod
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
 import yaml
@@ -20,19 +20,230 @@ if TYPE_CHECKING:
     from sigma.policy import SigmaPolicy
 
 
-class SigmaYAMLLoader(yaml.CSafeLoader):
-    """Custom YAML loader implementing additional functionality for Sigma."""
+_YAML_MERGE_TAG = "tag:yaml.org,2002:merge"
+_YAML_INT_TAG = "tag:yaml.org,2002:int"
+_YAML_FLOAT_TAG = "tag:yaml.org,2002:float"
+_YAML_TIMESTAMP_TAG = "tag:yaml.org,2002:timestamp"
+
+# Number of entries the mappings merged with merge keys may have in a stream if a loader is used
+# without a policy. Equal to the default of max_alias_expansion of the policy.
+_DEFAULT_MAX_MERGED_ENTRIES = 10_000
+
+
+class SigmaYAMLRestrictions(yaml.constructor.SafeConstructor, yaml.resolver.Resolver):
+    """
+    Restrictions that the YAML loaders of pySigma add to the safe loaders of PyYAML. This class
+    is combined with one of them, see :class:`SigmaYAMLLoader`:
+
+    * A key that appears twice in a mapping is an error instead of the last one silently winning.
+    * Mapping keys must be strings. Sigma uses no other keys, and numbers as keys make attacks on
+      the hash tables of Python possible.
+    * The mappings that are merged into other mappings with merge keys (``<<``) may have at most
+      ``max_merged_entries`` entries in all documents of a stream, where a mapping counts each
+      time it is merged. Merging a large mapping into many mappings multiplies its entries like
+      an alias bomb, but each entry is an object of its own that :func:`check_alias_expansion`
+      can't recognize as a copy. A mapping can have only one merge key, which merges several
+      mappings if its value is a list.
+    * Numbers in base 60 (``1:30:00``) are strings. PyYAML converts them in quadratic time and
+      turns values like times or MAC addresses into numbers by accident.
+    * Numbers and timestamps that can't be converted raise a YAML error instead of a ValueError.
+    """
+
+    #: Largest number of entries of the mappings merged with merge keys in a stream, None
+    #: disables the limit. :func:`load_yaml_documents` and :func:`load_yaml_document` set it to
+    #: max_alias_expansion of the policy.
+    max_merged_entries: int | None = _DEFAULT_MAX_MERGED_ENTRIES
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.merged_entries = 0  # mapping entries added by merge keys so far
+        # Mapping node -> number of its leading entries that were added by merge keys.
+        self._merged_counts: dict[yaml.MappingNode, int] = {}
+
+    def flatten_mapping(self, node: yaml.MappingNode) -> None:
+        """
+        Resolve the merge key of a mapping node like PyYAML does: the entries of the merged
+        mappings are inserted before the own entries of the mapping. Before that, the entries of
+        the merged mappings are counted, so that a document that exceeds the limit is rejected
+        without building the merged mapping.
+        """
+        merge_values = [
+            value_node for key_node, value_node in node.value if key_node.tag == _YAML_MERGE_TAG
+        ]
+        if not merge_values:  # also the case for a mapping that was already flattened
+            super().flatten_mapping(node)
+            return
+        if len(merge_values) > 1:  # PyYAML merges them one by one, which takes quadratic time
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping",
+                node.start_mark,
+                "Duplicate key '<<'",
+                merge_values[1].start_mark,
+            )
+
+        merge_value = merge_values[0]
+        merged_nodes = (
+            merge_value.value if isinstance(merge_value, yaml.SequenceNode) else [merge_value]
+        )
+        for merged_node in merged_nodes:
+            if isinstance(merged_node, yaml.MappingNode):  # PyYAML rejects all other nodes
+                self.flatten_mapping(merged_node)
+                self.merged_entries += len(merged_node.value)
+                if (
+                    self.max_merged_entries is not None
+                    and self.merged_entries > self.max_merged_entries
+                ):
+                    raise yaml.constructor.ConstructorError(
+                        "while resolving a merge key",
+                        node.start_mark,
+                        f"merge keys add more than {self.max_merged_entries} mapping entries",
+                        merge_value.start_mark,
+                    )
+
+        own_entries = len(node.value) - 1
+        super().flatten_mapping(node)
+        self._merged_counts[node] = len(node.value) - own_entries
 
     def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
-        keys = set()
-        for k, v in node.value:
-            key = self.construct_object(k, deep=deep)
-            if key in keys:
-                raise yaml.error.YAMLError(f"Duplicate key '{key}'")
-            else:
+        if isinstance(node, yaml.MappingNode):
+            self.flatten_mapping(node)
+            keys = set()
+            # Entries added by merge keys come first. They may be overridden by each other and
+            # by the own entries of the mapping, so only the own entries are checked for
+            # duplicates. Their keys must be strings as well: the mapping they come from isn't
+            # constructed itself if it is written as the value of the merge key.
+            merged_entries = self._merged_counts.get(node, 0)
+            for position, (key_node, _) in enumerate(node.value):
+                key = self.construct_object(key_node, deep=deep)
+                if not isinstance(key, str):
+                    raise yaml.constructor.ConstructorError(
+                        "while constructing a mapping",
+                        node.start_mark,
+                        f"found a key of type {type(key).__name__}, mapping keys must be strings",
+                        key_node.start_mark,
+                    )
+                if position < merged_entries:
+                    continue
+                if key in keys:
+                    raise yaml.constructor.ConstructorError(
+                        "while constructing a mapping",
+                        node.start_mark,
+                        f"Duplicate key '{key}'",
+                        key_node.start_mark,
+                    )
                 keys.add(key)
 
         return super().construct_mapping(node, deep)
+
+    def construct_sigma_int(self, node: yaml.ScalarNode) -> int:
+        """Like the int constructor of PyYAML, but without numbers in base 60."""
+        return cast(int, self._construct_number(node, super().construct_yaml_int))
+
+    def construct_sigma_float(self, node: yaml.ScalarNode) -> float:
+        """Like the float constructor of PyYAML, but without numbers in base 60."""
+        return cast(float, self._construct_number(node, super().construct_yaml_float))
+
+    def construct_sigma_timestamp(self, node: yaml.ScalarNode) -> Any:
+        """Like the timestamp constructor of PyYAML, but invalid dates raise a YAML error."""
+        try:
+            return super().construct_yaml_timestamp(node)
+        except (ValueError, OverflowError) as e:
+            raise yaml.constructor.ConstructorError(
+                None, None, f"invalid timestamp '{node.value}': {e}", node.start_mark
+            ) from e
+
+    def _construct_number(self, node: yaml.ScalarNode, constructor: Any) -> Any:
+        """Convert a number with a constructor of PyYAML and raise YAML errors if this fails."""
+        if ":" in node.value:  # only reached with an explicit tag, see the implicit resolvers
+            raise yaml.constructor.ConstructorError(
+                None, None, "numbers in base 60 are not supported", node.start_mark
+            )
+        try:
+            return constructor(node)
+        except (ValueError, OverflowError) as e:  # e.g. more digits than Python converts
+            raise yaml.constructor.ConstructorError(
+                None, None, f"invalid number: {e}", node.start_mark
+            ) from e
+
+
+def _without_base_60(pattern: re.Pattern[str]) -> re.Pattern[str]:
+    """Remove the alternatives for numbers in base 60 from a number pattern of PyYAML."""
+    lines = [line for line in pattern.pattern.splitlines() if "(?::[0-5]?[0-9])+" not in line]
+    if not lines[-1].endswith(")$"):  # the removed alternative was the last one
+        lines[-1] += ")$"
+    return re.compile("\n".join(lines), pattern.flags)
+
+
+SigmaYAMLRestrictions.yaml_implicit_resolvers = {
+    first: [
+        (tag, _without_base_60(pattern) if tag in (_YAML_INT_TAG, _YAML_FLOAT_TAG) else pattern)
+        for tag, pattern in resolvers
+    ]
+    for first, resolvers in yaml.resolver.Resolver.yaml_implicit_resolvers.items()
+}
+SigmaYAMLRestrictions.yaml_constructors = {
+    **yaml.constructor.SafeConstructor.yaml_constructors,
+    _YAML_INT_TAG: SigmaYAMLRestrictions.construct_sigma_int,
+    _YAML_FLOAT_TAG: SigmaYAMLRestrictions.construct_sigma_float,
+    _YAML_TIMESTAMP_TAG: SigmaYAMLRestrictions.construct_sigma_timestamp,
+}
+
+
+class SigmaYAMLLoader(SigmaYAMLRestrictions, yaml.CSafeLoader):
+    """
+    YAML loader for a single Sigma rule, correlation rule or filter: the safe loader of PyYAML
+    that uses libyaml with the restrictions of :class:`SigmaYAMLRestrictions`.
+    """
+
+
+class SigmaCollectionYAMLLoader(SigmaYAMLRestrictions, yaml.SafeLoader):
+    """
+    YAML loader for collections of Sigma rules: the safe loader of PyYAML that is implemented in
+    Python with the restrictions of :class:`SigmaYAMLRestrictions`. Other than libyaml it loads
+    lone surrogates written as escape sequences, which pySigma then reports as error of the
+    single rule instead of rejecting the whole file.
+    """
+
+
+def _load_yaml(loader: Any, policy: "SigmaPolicy | None", single: bool) -> Any:
+    """Load one or all documents with a loader object and dispose it."""
+    from sigma.policy import default_policy
+
+    loader.max_merged_entries = (policy or default_policy).max_alias_expansion
+    try:
+        if single:
+            return loader.get_single_data()
+        documents = []
+        while loader.check_data():
+            documents.append(loader.get_data())
+        return documents
+    finally:
+        loader.dispose()
+
+
+def load_yaml_documents(stream: Any, policy: "SigmaPolicy | None" = None) -> list[Any]:
+    """
+    Load all documents of a YAML stream (a string, bytes or a file object) with
+    :class:`SigmaCollectionYAMLLoader`. The policy (default: the global default policy) limits
+    the mapping entries that merge keys may add with its setting max_alias_expansion.
+
+    Raises a yaml.YAMLError if the stream isn't valid YAML for Sigma and a RecursionError if it
+    is nested too deeply for the YAML parser.
+    """
+    return cast(list[Any], _load_yaml(SigmaCollectionYAMLLoader(stream), policy, False))
+
+
+def load_yaml_document(stream: Any, policy: "SigmaPolicy | None" = None) -> Any:
+    """
+    Load the only document of a YAML stream with :class:`SigmaYAMLLoader`, see
+    :func:`load_yaml_documents`. Returns None for an empty stream and raises a yaml.YAMLError if
+    the stream isn't valid YAML for Sigma, contains more than one document or is nested too
+    deeply for the YAML parser.
+    """
+    try:
+        return _load_yaml(SigmaYAMLLoader(stream), policy, True)
+    except RecursionError:  # e.g. a long chain of merge keys
+        raise yaml.YAMLError("YAML is nested too deeply to be parsed") from None
 
 
 # Strings from this length on are searched only once by check_lone_surrogates, no matter how often
@@ -90,7 +301,8 @@ def check_alias_expansion(
     shared (aliased) containers (mappings, lists, tuples and sets) and strings into a tree adds
     more than max_expansion nodes (default: max_alias_expansion of the policy). A string weighs
     one node plus one node per alias_expansion_chars_per_node characters (setting of the policy), so
-    that repeating a long anchored string through many aliases counts against the limit. Structures
+    that repeating a long anchored string through many aliases counts against the limit. The key
+    of a mapping weighs one node per alias_expansion_chars_per_node characters. Structures
     without shared references always pass this check.
 
     Raise error_class as well if the containers of obj are nested more levels deep than
@@ -129,6 +341,16 @@ def check_alias_expansion(
             size = 1
             depth = 1
             unique += 1
+            if chars_per_node is not None and isinstance(node, dict):
+                # Keys aren't nodes of their own, but a long key that is repeated through an
+                # alias weighs as much as a string value: its text is copied when it is parsed.
+                for key in node:
+                    if isinstance(key, (str, bytes)) and len(key) >= chars_per_node:
+                        weight = len(key) // chars_per_node
+                        size += weight
+                        if id(key) not in seen_strings:
+                            seen_strings.add(id(key))
+                            unique += weight
             for child in children:
                 if isinstance(child, _YAML_CONTAINER_TYPES):
                     size += expanded[id(child)]
@@ -324,6 +546,28 @@ class SigmaRuleBase:
                 raise
             return e
         return None
+
+    @classmethod
+    def mapping_error(
+        cls: type[Self],
+        rule: Any,
+        collect_errors: bool = False,
+        source: SigmaRuleLocation | None = None,
+        error_class: type[SigmaError] = sigma_exceptions.SigmaError,
+    ) -> SigmaError | None:
+        """
+        Check that the parsed document is a mapping, which a YAML document that is a list or a
+        plain value isn't. Raise the error if collect_errors is False, else return it. The
+        from_dict methods return an object that only carries this error.
+        """
+        if isinstance(rule, dict):
+            return None
+        error = error_class(
+            f"Sigma rule must be a mapping, got {type(rule).__name__}", source=source
+        )
+        if not collect_errors:
+            raise error
+        return error
 
     @classmethod
     def document_error(
@@ -705,7 +949,7 @@ class SigmaRuleBase:
         policy: "SigmaPolicy | None" = None,
     ) -> Self:
         """Convert YAML input string with single document into SigmaRule object."""
-        parsed_rule = yaml.load(rule, SigmaYAMLLoader)
+        parsed_rule = load_yaml_document(rule, policy)
         if parsed_rule is None:
             parsed_rule = {}
         return cls.from_dict(parsed_rule, collect_errors, policy=policy)

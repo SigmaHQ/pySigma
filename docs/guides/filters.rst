@@ -99,6 +99,16 @@ the same names such as ``selection``, and wildcard selectors in the filter condi
 detections of the rule. Each rule gets its own copy of the filter detections, so processing
 pipelines transform them independently for every rule.
 
+The two conditions are only combined if they can't change the meaning of each other: the filter
+condition must be a syntactically valid condition and the parentheses of the rule condition must
+be balanced. A rule condition like ``selection) or (selection`` would otherwise move the filter
+into one branch of an ``or``. Such a rule is left unchanged by the filter and raises a
+:class:`~sigma.exceptions.SigmaConditionError` when it is converted, like it does without the
+filter.
+
+A rule reference in ``rules`` that is a UUID refers to the rule with this ``id``, every other
+reference to the rule with this ``name``.
+
 Several filters can apply to the same rule. They are applied one after another, each one adding
 its own condition.
 
@@ -199,8 +209,9 @@ Invalid filters raise the following exceptions, or collect them in the
 
 * :class:`~sigma.exceptions.SigmaFilterError`: The ``filter`` section is missing or isn't a map.
 * :class:`~sigma.exceptions.SigmaLogsourceError`: The ``logsource`` is missing or invalid.
-* :class:`~sigma.exceptions.SigmaFilterConditionError`: The ``condition`` is missing or isn't a
-  single string. Lists of conditions aren't allowed in filters.
+* :class:`~sigma.exceptions.SigmaFilterConditionError`: The ``condition`` is missing, isn't a
+  single string or isn't a syntactically valid condition, e.g. because of unbalanced parentheses.
+  Lists of conditions aren't allowed in filters.
 * :class:`~sigma.exceptions.SigmaFilterRuleReferenceError`: The ``rules`` field is missing or has
   an invalid type.
 

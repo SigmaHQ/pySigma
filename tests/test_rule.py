@@ -2004,6 +2004,43 @@ def test_sigmarule_fromyaml_duplicate_key():
         """)
 
 
+@pytest.mark.parametrize(
+    "item, message",
+    [
+        ("1: value", "found a key of type int, mapping keys must be strings"),
+        ("yes: value", "found a key of type bool, mapping keys must be strings"),
+        ("? [a, b]\n        : value", "found a key of type list, mapping keys must be strings"),
+        ("field: " + "1" * 5000, "invalid number"),
+        ("field: !!int 1:30", "numbers in base 60 are not supported"),
+        ("field: 2020-13-45", "invalid timestamp '2020-13-45'"),
+    ],
+)
+def test_sigmarule_fromyaml_invalid_yaml(item, message):
+    with pytest.raises(YAMLError, match=message):
+        SigmaRule.from_yaml(f"""
+title: Test
+logsource:
+    category: test
+detection:
+    selection:
+        {item}
+    condition: selection
+""")
+
+
+def test_sigmarule_fromyaml_merge_key_chain_too_deep():
+    # The YAML parser resolves the merge keys of the chain by calling itself for each of them.
+    rule = (
+        "title: Test\nlogsource: {category: test}\n"
+        + "detection: {selection: {field: value}, condition: selection}\n"
+        + "aliases:\n  - &m0 {k: v}\n"
+        + "".join(f"  - &m{i}\n    <<: *m{i - 1}\n" for i in range(1, 3000))
+        + "<<: *m2999\n"
+    )
+    with pytest.raises(YAMLError, match="YAML is nested too deeply to be parsed"):
+        SigmaRule.from_yaml(rule)
+
+
 def test_sigmarule_fromyaml_empty():
     with pytest.raises(sigma_exceptions.SigmaError):
         SigmaRule.from_yaml("   \n# only a comment\n")
@@ -2687,3 +2724,50 @@ def test_sigma_rule_to_dict_with_modified():
         """)
     d = rule.to_dict()
     assert d["modified"] == "2024-06-01"
+
+
+@pytest.mark.parametrize("document", [["a", "b"], "text", 42])
+def test_sigmarule_from_dict_not_a_mapping(document):
+    with pytest.raises(sigma_exceptions.SigmaTypeError, match="Sigma rule must be a mapping, got"):
+        SigmaRule.from_dict(document)
+    rule = SigmaRule.from_dict(document, collect_errors=True)
+    assert [type(error) for error in rule.errors] == [sigma_exceptions.SigmaTypeError]
+
+
+@pytest.mark.parametrize("document", ["- a\n- b", "text", "42"])
+def test_sigmarule_fromyaml_not_a_mapping(document):
+    with pytest.raises(sigma_exceptions.SigmaTypeError, match="Sigma rule must be a mapping, got"):
+        SigmaRule.from_yaml(document)
+    rule = SigmaRule.from_yaml(document, collect_errors=True)
+    assert [type(error) for error in rule.errors] == [sigma_exceptions.SigmaTypeError]
+
+
+@pytest.mark.parametrize("key", [1, 1.5, True, ("a", "b")])
+def test_sigmadetectionitem_field_name_not_a_string(key):
+    with pytest.raises(sigma_exceptions.SigmaDetectionError, match="must be a string, got"):
+        SigmaDetectionItem.from_mapping(key, "value")
+
+
+@pytest.mark.parametrize("key", [1, 1.5, True, None, ("a", "b")])
+def test_sigmarule_from_dict_field_name_or_detection_name_not_a_string(key):
+    # Rules that are loaded from YAML can't have such keys, rules from other sources can.
+    def rule(detection: dict) -> dict:
+        return {
+            "title": "Test",
+            "logsource": {"category": "test"},
+            "detection": {**detection, "condition": "1 of them"},
+        }
+
+    for document, message in (
+        (rule({"selection": {key: "value"}}), "Field name .* must be a string"),
+        (rule({"selection": [{key: "value"}]}), "Field name .* must be a string"),
+        (rule({"selection": {"field": "value"}, key: {"field": "value"}}), "Detection name"),
+    ):
+        if key is None and message.startswith("Field"):
+            continue  # a field name of None is a keyword detection
+        with pytest.raises(sigma_exceptions.SigmaDetectionError, match=message):
+            SigmaRule.from_dict(document)
+        parsed = SigmaRule.from_dict(document, collect_errors=True)
+        assert [type(error) for error in parsed.errors] == [sigma_exceptions.SigmaDetectionError]
+        collection = SigmaCollection.from_dicts([document], collect_errors=True)
+        assert [type(e) for e in collection.errors] == [sigma_exceptions.SigmaDetectionError]

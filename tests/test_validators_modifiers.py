@@ -10,6 +10,7 @@ from sigma.modifiers import (
     SigmaAllModifier,
     SigmaBase64OffsetModifier,
     SigmaContainsModifier,
+    SigmaStartswithModifier,
     SigmaWideModifier,
     SigmaWindowsDashModifier,
 )
@@ -84,6 +85,49 @@ def test_validator_all_with_contains():
         condition: sel
     """)
     assert validator.validate(rule) == []
+
+
+def test_validator_all_with_re():
+    validator = InvalidModifierCombinationsValidator()
+    rule = SigmaRule.from_yaml("""
+    title: Test
+    status: test
+    logsource:
+        category: test
+    detection:
+        sel:
+            field|re|all:
+                - foo[0-9]+
+                - bar[0-9]+
+        condition: sel
+    """)
+    assert validator.validate(rule) == []
+
+
+def test_validator_all_with_startswith():
+    validator = InvalidModifierCombinationsValidator()
+    rule = SigmaRule.from_yaml("""
+    title: Test
+    status: test
+    logsource:
+        category: test
+    detection:
+        sel:
+            field|startswith|all:
+                - value1
+                - value2
+        condition: sel
+    """)
+    assert validator.validate(rule) == [
+        AllWithoutContainsModifierIssue(
+            [rule],
+            SigmaDetectionItem(
+                "field",
+                [SigmaStartswithModifier, SigmaAllModifier],
+                [SigmaString("value1"), SigmaString("value2")],
+            ),
+        )
+    ]
 
 
 def test_validator_base64offset_without_contains_modifier():

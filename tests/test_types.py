@@ -791,6 +791,30 @@ def test_re_escape_with_escape_escape_char_param():
     )
 
 
+@pytest.mark.parametrize(
+    "regexp,expected",
+    [
+        (r"a/b", r"a\/b"),  # not escaped: escape
+        (r"a\/b", r"a\/b"),  # already escaped: keep
+        (r"a\\/b", r"a\\\/b"),  # escaped backslash followed by plain slash: escape
+        (r"a\\\/b", r"a\\\/b"),  # escaped backslash followed by escaped slash: keep
+        (r"https?:\/\/foo/bar", r"https?:\/\/foo\/bar"),
+    ],
+)
+def test_re_escape_already_escaped_without_escape_escape_char(regexp, expected):
+    assert SigmaRegularExpression(regexp).escape(("/",), "\\", False) == expected
+
+
+def test_re_escape_already_escaped_with_escape_escape_char():
+    # The backslash is escaped itself: the target language unescapes \\\/ to \/.
+    assert SigmaRegularExpression(r"a\/b").escape(("/",), "\\", True) == r"a\\\/b"
+
+
+def test_re_escape_already_escaped_other_escape_char():
+    # Only a backslash escapes in a regular expression: a doubled quote is no escaped quote.
+    assert SigmaRegularExpression("a''b").escape(("'",), "'", False) == "a''''b"
+
+
 def test_bool():
     assert SigmaBool(True).boolean == True
 

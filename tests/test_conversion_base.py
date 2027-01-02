@@ -1275,6 +1275,22 @@ def test_convert_value_regex_not_escaped_escape(test_backend):
                 """)) == ["mappedA=/pat.*tern\\/foo\\bar/ and 'field A'=/pat.*te\\rn\\/foo\\bar/"]
 
 
+def test_convert_value_regex_not_escaped_escape_already_escaped(test_backend):
+    # An escaped delimiter must not get another backslash that would escape the backslash.
+    test_backend.re_escape_escape_char = False
+    assert test_backend.convert(SigmaCollection.from_yaml(r"""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA|re: 'https?:\/\/foo/.*'
+                        condition: sel
+                """)) == [r"mappedA=/https?:\/\/foo\/.*/"]
+
+
 def test_convert_value_regex_multi_mapping():
     test_backend = TextQueryTestBackend(
         ProcessingPipeline(

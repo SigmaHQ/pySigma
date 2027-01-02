@@ -117,6 +117,14 @@ Here are the most important categories:
 * ``group_expression``: Format string for grouping with ``{expr}`` placeholder (e.g., ``"({expr})"``).
 * ``token_separator``: Separator between tokens (default: ``" "``).
 
+Some conditions are no OR condition in the rule, but are converted into multiple expressions that
+are linked with OR: values that were expanded by modifiers like ``windash`` or ``base64offset``, and
+CIDR values if the backend defines no ``cidr_expression`` and they are expanded into wildcard
+matches. pySigma groups them like an OR condition if they appear in an AND or NOT condition. If a
+backend overrides a conversion method so that it returns expressions linked with OR (e.g.
+``convert_condition_field_eq_val_cidr``), it must also override ``converts_to_or_condition`` and
+return ``True`` for these conditions to get them grouped.
+
 **Negation with Negated Expressions:**
 
 * ``convert_not_as_not_eq``: Set to ``True`` to move negations into the expressions instead of

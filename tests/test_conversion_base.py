@@ -34,6 +34,7 @@ import pytest
 
 from sigma.processing.transformations.failure import StrictFieldMappingFailure
 from sigma.types import (
+    SigmaCIDRExpression,
     SigmaExpansion,
     SigmaNumber,
     SigmaRegularExpression,
@@ -1682,6 +1683,108 @@ def test_convert_value_cidr_wildcard_expression_not_in_expression(test_backend, 
                             fieldA|cidr: 192.168.0.0/14
                         condition: not sel
                 """)) == ['not mappedA in ("192.168.*", "192.169.*", "192.170.*", "192.171.*")']
+
+
+class OwnCIDRConversionTestBackend(TextQueryTestBackend):
+    """Backend without CIDR expression template that converts CIDR conditions on its own."""
+
+    cidr_expression = None
+
+    def convert_condition_field_eq_val_cidr(self, cond, state):
+        return f"{self.escape_and_quote_field(cond.field)} in_network {cond.value.cidr}"
+
+
+class OwnCIDRConversionToOrTestBackend(OwnCIDRConversionTestBackend):
+    """Backend that converts CIDR conditions on its own into expressions linked with OR."""
+
+    def convert_condition_field_eq_val_cidr(self, cond, state):
+        field = self.escape_and_quote_field(cond.field)
+        return f"{field} in_network {cond.value.cidr} or {field} is_network {cond.value.cidr}"
+
+    def converts_to_or_condition(self, cond):
+        return (
+            isinstance(cond, ConditionFieldEqualsValueExpression)
+            and isinstance(cond.value, SigmaCIDRExpression)
+            or super().converts_to_or_condition(cond)
+        )
+
+
+@pytest.mark.parametrize(
+    "condition,convert_not_as_not_eq,expected",
+    [
+        ("cidr and sel", False, 'fieldC in_network 192.168.0.0/14 and fieldD="value"'),
+        ("not cidr", False, "not fieldC in_network 192.168.0.0/14"),
+        ("not cidr", True, "not fieldC in_network 192.168.0.0/14"),
+    ],
+    ids=["and", "not", "not_as_not_eq"],
+)
+def test_convert_value_cidr_own_conversion_not_expanded(
+    monkeypatch, condition, convert_not_as_not_eq, expected
+):
+    """
+    A backend that converts CIDR conditions on its own gets them neither expanded nor grouped,
+    even if it defines no CIDR expression template.
+    """
+
+    def forbid_expansion(self):
+        pytest.fail("CIDR was expanded")
+
+    monkeypatch.setattr(SigmaCIDRExpression, "expand", forbid_expansion)
+    backend = OwnCIDRConversionTestBackend()
+    backend.convert_not_as_not_eq = convert_not_as_not_eq
+    assert backend.convert(SigmaCollection.from_yaml(f"""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        cidr:
+                            fieldC|cidr: 192.168.0.0/14
+                        sel:
+                            fieldD: value
+                        condition: {condition}
+                """)) == [expected]
+
+
+@pytest.mark.parametrize(
+    "condition,convert_not_as_not_eq,expected",
+    [
+        (
+            "cidr and sel",
+            False,
+            '(fieldC in_network 192.168.0.0/14 or fieldC is_network 192.168.0.0/14) and fieldD="value"',
+        ),
+        (
+            "not cidr",
+            False,
+            "not (fieldC in_network 192.168.0.0/14 or fieldC is_network 192.168.0.0/14)",
+        ),
+        (
+            "not cidr",
+            True,
+            "not (fieldC in_network 192.168.0.0/14 or fieldC is_network 192.168.0.0/14)",
+        ),
+    ],
+    ids=["and", "not", "not_as_not_eq"],
+)
+def test_convert_value_cidr_own_conversion_to_or(condition, convert_not_as_not_eq, expected):
+    """A backend can declare that its own conversion of a condition results in an OR."""
+    backend = OwnCIDRConversionToOrTestBackend()
+    backend.convert_not_as_not_eq = convert_not_as_not_eq
+    assert backend.convert(SigmaCollection.from_yaml(f"""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        cidr:
+                            fieldC|cidr: 192.168.0.0/14
+                        sel:
+                            fieldD: value
+                        condition: {condition}
+                """)) == [expected]
 
 
 def test_convert_compare(test_backend):

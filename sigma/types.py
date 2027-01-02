@@ -900,7 +900,11 @@ class SigmaRegularExpression(SigmaType):
     ) -> str:
         """Escape strings from escaped tuple as well as escape_char itself (can be disabled with
         escape_escape_char) with escape_char. Prepends a (?...) expression with set flags (i, m and
-        s) if flag_prefix is set."""
+        s) if flag_prefix is set.
+
+        If the backslash is used as escape_char and is not escaped itself, strings that are already
+        escaped in the regular expression are kept as they are. Another backslash in front of them
+        would escape the existing backslash instead of the string."""
         r = "|".join(
             [  # Generate regular expressions from sequences that should be escaped and the escape char itself
                 re.escape(e)
@@ -916,6 +920,16 @@ class SigmaRegularExpression(SigmaType):
             if r != ""
             else []
         )
+        if not escape_escape_char and escape_char == "\\":
+            # Skip matches that are preceded by an odd number of backslashes: they are already
+            # escaped by the regular expression itself.
+            def is_escaped(p: int) -> bool:
+                i = p
+                while i > 0 and regexp_str[i - 1] == escape_char:
+                    i -= 1
+                return (p - i) % 2 == 1
+
+            pos = [p for p in pos if not is_escaped(p)]
         ranges = list(
             zip([None, *pos], [*pos, None])
         )  # string chunk ranges with escapes in between

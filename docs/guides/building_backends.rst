@@ -117,6 +117,29 @@ Here are the most important categories:
 * ``group_expression``: Format string for grouping with ``{expr}`` placeholder (e.g., ``"({expr})"``).
 * ``token_separator``: Separator between tokens (default: ``" "``).
 
+Some conditions are no OR condition in the rule, but are converted into multiple expressions that
+are linked with OR: values that were expanded by modifiers like ``windash`` or ``base64offset``, and
+CIDR values if the backend defines no ``cidr_expression`` and they are expanded into wildcard
+matches. pySigma groups them like an OR condition if they appear in an AND or NOT condition. If a
+backend overrides a conversion method so that it returns expressions linked with OR (e.g.
+``convert_condition_field_eq_val_cidr``), it must also override ``converts_to_or_condition`` and
+return ``True`` for these conditions to get them grouped.
+
+**Negation with Negated Expressions:**
+
+* ``convert_not_as_not_eq``: Set to ``True`` to move negations into the expressions instead of
+  writing ``not_token`` in front of the negated condition. Negated AND and OR conditions are
+  converted according to De Morgan's laws (``not (a and b)`` becomes ``a!=1 or b!=2``) and a
+  double negation is removed.
+* ``not_eq_token``: Token used instead of ``eq_token`` in negated expressions (e.g., ``"!="``).
+* ``not_eq_expression``, ``not_startswith_expression``, ``not_endswith_expression``,
+  ``not_contains_expression``, ``not_re_expression``, ``not_cidr_expression`` and the
+  ``case_sensitive_not_*`` variants: negated counterparts of the respective expressions.
+
+Expressions without a negated counterpart (e.g. null checks or numeric comparisons) are still
+negated with ``not_token``. If the backend defines no ``not_token``, the conversion of such a
+condition raises a ``SigmaFeatureNotSupportedByBackendError``.
+
 **Operator Precedence:**
 
 * ``precedence``: Tuple of ``(ConditionNOT, ConditionAND, ConditionOR)`` defining precedence
@@ -128,13 +151,24 @@ Here are the most important categories:
 * ``field_quote``: Character to quote field names (e.g., ``"'"`` or ``'``"``.
 * ``field_quote_pattern``: Regex pattern — fields matching (or not matching, depending on
   negation) this pattern are quoted.
-* ``field_quote_pattern_negation``: If ``True``, quote fields that do NOT match the pattern.
-* ``field_escape``: Character used to escape special characters in field names.
+* ``field_quote_pattern_negation``: If ``True`` (default), quote fields that do NOT match the
+  pattern as a whole. If ``False``, quote fields that match the pattern at their beginning.
+* ``field_escape``: Character used to escape special characters in field names. The quoting
+  character (unless ``field_escape_quote`` is disabled) and the escaping character itself are
+  escaped too. A field name that contains the quoting character and can't be escaped raises a
+  ``SigmaValueError``.
 
 **String/Value Handling:**
 
 * ``str_quote``: Character used to quote string values.
-* ``escape_char``: Character used to escape special characters in values.
+* ``escape_char``: Character used to escape special characters in values. Wildcards, the string
+  quote, the characters from ``add_escaped`` and the escaping character itself are escaped. A
+  value containing the string quote can't be converted without an ``escape_char`` and raises a
+  ``SigmaValueError``.
+* ``escape_escape_char``: Set to ``False`` if the escaping character must not be escaped
+  itself (default: ``True``). Only do this if the target query language doesn't interpret an
+  escaping character in front of another one. Otherwise a value like ``foo\"`` ends the string
+  in the query.
 * ``wildcard_multi``: Representation of multi-character wildcard (``*``).
 * ``wildcard_single``: Representation of single-character wildcard (``?``).
 * ``add_escaped``: Additional characters to escape beyond wildcards and quotes.
@@ -349,16 +383,17 @@ For complex cases where class variables aren't sufficient, override the conversi
 .. code-block:: python
 
    from sigma.conditions import ConditionFieldEqualsValueExpression
+   from sigma.conversion.state import ConversionState
    from sigma.types import SigmaString, SigmaRegularExpression
 
    class MyBackend(TextQueryBackend):
-       def convert_condition_field_eq_value_str(
+       def convert_condition_field_eq_val_str(
            self,
            cond: ConditionFieldEqualsValueExpression,
            state: ConversionState,
        ) -> str:
            """Custom string value conversion."""
-           field = self.escape_and_quote_value(cond.field)
+           field = self.escape_and_quote_field(cond.field)
            value = cond.value
            if value.contains_special():
                # Handle wildcard values

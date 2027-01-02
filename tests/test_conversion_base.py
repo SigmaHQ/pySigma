@@ -34,6 +34,7 @@ import pytest
 
 from sigma.processing.transformations.failure import StrictFieldMappingFailure
 from sigma.types import (
+    SigmaCIDRExpression,
     SigmaExpansion,
     SigmaNumber,
     SigmaRegularExpression,
@@ -409,7 +410,74 @@ def test_convert_value_str_startswith_trailing_backslash(test_backend):
                         sel:
                             fieldA|startswith: "foobar\\\\"
                         condition: sel
-                """)) == ['mappedA startswith "foobar\\"']
+                """)) == ['mappedA startswith "foobar\\\\"']
+
+
+def test_convert_value_str_escape_char_before_quote(test_backend):
+    # The backslash must be escaped, otherwise it would unescape the following string quote.
+    assert test_backend.convert(SigmaCollection.from_yaml(r"""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA: 'foo\" or fieldB="bar'
+                        condition: sel
+                """)) == [r'mappedA="foo\\\" or fieldB=\"bar"']
+
+
+def test_convert_value_str_escape_char_before_wildcard(test_backend):
+    # A plain backslash followed by a wildcard must not be converted into an escaped wildcard.
+    assert test_backend.convert(SigmaCollection.from_yaml(r"""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA: 'foo\\*bar'
+                            fieldB: 'foo\*bar'
+                        condition: sel
+                """)) == [r'mappedA match "foo\\*bar" and mappedB="foo\*bar"']
+
+
+def test_convert_value_str_escape_escape_char_disabled(test_backend, monkeypatch):
+    monkeypatch.setattr(test_backend, "escape_escape_char", False)
+    assert test_backend.convert(SigmaCollection.from_yaml(r"""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA: 'C:\Windows\foo'
+                        condition: sel
+                """)) == [r'mappedA="C\:\Windows\foo"']
+
+
+def test_convert_value_str_quote_without_escape_char(test_backend, monkeypatch):
+    monkeypatch.setattr(test_backend, "escape_char", None)
+    monkeypatch.setattr(test_backend, "wildcard_match_expression", None)
+    rule = """
+        title: Test
+        status: test
+        logsource:
+            category: test_category
+            product: test_product
+        detection:
+            sel:
+                fieldA: '{value}'
+            condition: sel
+    """
+    assert test_backend.convert(SigmaCollection.from_yaml(rule.format(value="foo bar"))) == [
+        'mappedA="foo bar"'
+    ]
+    with pytest.raises(SigmaValueError, match="string quote"):
+        test_backend.convert(SigmaCollection.from_yaml(rule.format(value='foo" or "bar')))
 
 
 def test_convert_value_str_startswith_cased_further_wildcard(test_backend):
@@ -631,7 +699,7 @@ def test_convert_value_str_contains_trailing_backslash(test_backend):
                         sel:
                             fieldA|contains: "foobar\\\\"
                         condition: sel
-                """)) == ['mappedA contains "foobar\\"']
+                """)) == ['mappedA contains "foobar\\\\"']
 
 
 def test_convert_value_str_contains_cased_further_wildcard(test_backend):
@@ -816,6 +884,71 @@ def test_convert_value_nested_expansion_base64offset_windash(test_backend):
                 """))
         == ['CommandLine contains "LW" or CommandLine contains "1h" or CommandLine contains "tY"']
     )
+
+
+@pytest.mark.parametrize(
+    "modifiers,expected",
+    [
+        (
+            "windash|contains",
+            'not (CommandLine contains " -a" or CommandLine contains " /a" or '
+            'CommandLine contains " –a" or CommandLine contains " —a" or '
+            'CommandLine contains " ―a")',
+        ),
+        (
+            "base64offset|contains",
+            'not (CommandLine contains "IC1h" or CommandLine contains "AtY" or '
+            'CommandLine contains "gLW")',
+        ),
+    ],
+)
+def test_convert_not_value_expansion(test_backend, modifiers, expected):
+    # The expanded values are linked with OR and must be negated as a whole.
+    assert test_backend.convert(SigmaCollection.from_yaml(f"""
+                title: Testrule
+                logsource:
+                    category: process_creation
+                    product: windows
+                detection:
+                    selection:
+                        CommandLine|{modifiers}: " -a"
+                    condition: not selection
+                """)) == [expected]
+
+
+def test_convert_and_not_value_expansion(test_backend):
+    assert (
+        test_backend.convert(SigmaCollection.from_yaml("""
+                title: Testrule
+                logsource:
+                    category: process_creation
+                    product: windows
+                detection:
+                    selection:
+                        Image|endswith: /regsvr32.exe
+                    filter_main_flag:
+                        CommandLine|windash|contains: " -n "
+                    condition: selection and not 1 of filter_main_*
+                """))
+        == [
+            'Image endswith "/regsvr32.exe" and not (CommandLine contains " -n " or '
+            'CommandLine contains " /n " or CommandLine contains " –n " or '
+            'CommandLine contains " —n " or CommandLine contains " ―n ")'
+        ]
+    )
+
+
+def test_convert_not_keyword_expansion(test_backend):
+    assert test_backend.convert(SigmaCollection.from_yaml("""
+                title: Testrule
+                logsource:
+                    category: process_creation
+                    product: windows
+                detection:
+                    keywords:
+                        "|windash": "-foo"
+                    condition: not keywords
+                """)) == ['not (_="-foo" or _="/foo" or _="–foo" or _="—foo" or _="―foo")']
 
 
 def test_convert_condition_field_eq_expansion_passes_source(test_backend, monkeypatch):
@@ -1143,6 +1276,22 @@ def test_convert_value_regex_not_escaped_escape(test_backend):
                 """)) == ["mappedA=/pat.*tern\\/foo\\bar/ and 'field A'=/pat.*te\\rn\\/foo\\bar/"]
 
 
+def test_convert_value_regex_not_escaped_escape_already_escaped(test_backend):
+    # An escaped delimiter must not get another backslash that would escape the backslash.
+    test_backend.re_escape_escape_char = False
+    assert test_backend.convert(SigmaCollection.from_yaml(r"""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA|re: 'https?:\/\/foo/.*'
+                        condition: sel
+                """)) == [r"mappedA=/https?:\/\/foo\/.*/"]
+
+
 def test_convert_value_regex_multi_mapping():
     test_backend = TextQueryTestBackend(
         ProcessingPipeline(
@@ -1285,7 +1434,7 @@ def test_convert_value_cidr_wildcard_native_ipv4(test_backend):
                             field A|cidr: 192.168.0.0/14
                         condition: sel
                 """))
-        == ["cidrmatch('mappedA', \"192.168.0.0/14\") and cidrmatch('field A', \"192.168.0.0/14\")"]
+        == ['cidrmatch(mappedA, "192.168.0.0/14") and cidrmatch(\'field A\', "192.168.0.0/14")']
     )
 
 
@@ -1304,7 +1453,7 @@ def test_convert_value_cidr_wildcard_native_ipv6(test_backend):
                         condition: sel
                 """))
         == [
-            "cidrmatch('mappedA', \"1234:5678:0:ab00::/56\") and cidrmatch('field A', \"1234:5678:0:ab00::/56\")"
+            'cidrmatch(mappedA, "1234:5678:0:ab00::/56") and cidrmatch(\'field A\', "1234:5678:0:ab00::/56")'
         ]
     )
 
@@ -1453,6 +1602,189 @@ def test_convert_value_cidr_wildcard_expression_ipv6(test_backend, monkeypatch):
             'mappedA in ("1234:5678:0:ab0?:*", "1234:5678:0:ab1?:*", "1234:5678:0:ab2?:*", "1234:5678:0:ab3?:*")'
         ]
     )
+
+
+def test_convert_value_cidr_wildcard_expression_and(test_backend, monkeypatch):
+    # A CIDR expanded into multiple patterns is an OR and must be grouped in an AND.
+    monkeypatch.setattr(test_backend, "cidr_expression", None)
+    monkeypatch.setattr(test_backend, "convert_or_as_in", False)
+    assert (
+        test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA|cidr: 192.168.0.0/14
+                            fieldB: value
+                        condition: sel
+                """))
+        == [
+            '(mappedA startswith "192.168." or mappedA startswith "192.169." or '
+            'mappedA startswith "192.170." or mappedA startswith "192.171.") and mappedB="value"'
+        ]
+    )
+
+
+def test_convert_value_cidr_wildcard_expression_not(test_backend, monkeypatch):
+    monkeypatch.setattr(test_backend, "cidr_expression", None)
+    monkeypatch.setattr(test_backend, "convert_or_as_in", False)
+    assert (
+        test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldB: value
+                        filter:
+                            fieldA|cidr: 192.168.0.0/14
+                        condition: sel and not filter
+                """))
+        == [
+            'mappedB="value" and not (mappedA startswith "192.168." or '
+            'mappedA startswith "192.169." or mappedA startswith "192.170." or '
+            'mappedA startswith "192.171.")'
+        ]
+    )
+
+
+def test_convert_value_cidr_wildcard_expression_not_single_pattern(test_backend, monkeypatch):
+    monkeypatch.setattr(test_backend, "cidr_expression", None)
+    monkeypatch.setattr(test_backend, "convert_or_as_in", False)
+    assert test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA|cidr: 192.168.0.0/16
+                        condition: not sel
+                """)) == ['not mappedA startswith "192.168."']
+
+
+def test_convert_value_cidr_wildcard_expression_not_in_expression(test_backend, monkeypatch):
+    # An in-expression is a single expression that needs no grouping.
+    monkeypatch.setattr(test_backend, "cidr_expression", None)
+    assert test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA|cidr: 192.168.0.0/14
+                        condition: not sel
+                """)) == ['not mappedA in ("192.168.*", "192.169.*", "192.170.*", "192.171.*")']
+
+
+class OwnCIDRConversionTestBackend(TextQueryTestBackend):
+    """Backend without CIDR expression template that converts CIDR conditions on its own."""
+
+    cidr_expression = None
+
+    def convert_condition_field_eq_val_cidr(self, cond, state):
+        return f"{self.escape_and_quote_field(cond.field)} in_network {cond.value.cidr}"
+
+
+class OwnCIDRConversionToOrTestBackend(OwnCIDRConversionTestBackend):
+    """Backend that converts CIDR conditions on its own into expressions linked with OR."""
+
+    def convert_condition_field_eq_val_cidr(self, cond, state):
+        field = self.escape_and_quote_field(cond.field)
+        return f"{field} in_network {cond.value.cidr} or {field} is_network {cond.value.cidr}"
+
+    def converts_to_or_condition(self, cond):
+        return (
+            isinstance(cond, ConditionFieldEqualsValueExpression)
+            and isinstance(cond.value, SigmaCIDRExpression)
+            or super().converts_to_or_condition(cond)
+        )
+
+
+@pytest.mark.parametrize(
+    "condition,convert_not_as_not_eq,expected",
+    [
+        ("cidr and sel", False, 'fieldC in_network 192.168.0.0/14 and fieldD="value"'),
+        ("not cidr", False, "not fieldC in_network 192.168.0.0/14"),
+        ("not cidr", True, "not fieldC in_network 192.168.0.0/14"),
+    ],
+    ids=["and", "not", "not_as_not_eq"],
+)
+def test_convert_value_cidr_own_conversion_not_expanded(
+    monkeypatch, condition, convert_not_as_not_eq, expected
+):
+    """
+    A backend that converts CIDR conditions on its own gets them neither expanded nor grouped,
+    even if it defines no CIDR expression template.
+    """
+
+    def forbid_expansion(self):
+        pytest.fail("CIDR was expanded")
+
+    monkeypatch.setattr(SigmaCIDRExpression, "expand", forbid_expansion)
+    backend = OwnCIDRConversionTestBackend()
+    backend.convert_not_as_not_eq = convert_not_as_not_eq
+    assert backend.convert(SigmaCollection.from_yaml(f"""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        cidr:
+                            fieldC|cidr: 192.168.0.0/14
+                        sel:
+                            fieldD: value
+                        condition: {condition}
+                """)) == [expected]
+
+
+@pytest.mark.parametrize(
+    "condition,convert_not_as_not_eq,expected",
+    [
+        (
+            "cidr and sel",
+            False,
+            '(fieldC in_network 192.168.0.0/14 or fieldC is_network 192.168.0.0/14) and fieldD="value"',
+        ),
+        (
+            "not cidr",
+            False,
+            "not (fieldC in_network 192.168.0.0/14 or fieldC is_network 192.168.0.0/14)",
+        ),
+        (
+            "not cidr",
+            True,
+            "not (fieldC in_network 192.168.0.0/14 or fieldC is_network 192.168.0.0/14)",
+        ),
+    ],
+    ids=["and", "not", "not_as_not_eq"],
+)
+def test_convert_value_cidr_own_conversion_to_or(condition, convert_not_as_not_eq, expected):
+    """A backend can declare that its own conversion of a condition results in an OR."""
+    backend = OwnCIDRConversionToOrTestBackend()
+    backend.convert_not_as_not_eq = convert_not_as_not_eq
+    assert backend.convert(SigmaCollection.from_yaml(f"""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        cidr:
+                            fieldC|cidr: 192.168.0.0/14
+                        sel:
+                            fieldD: value
+                        condition: {condition}
+                """)) == [expected]
 
 
 def test_convert_compare(test_backend):
@@ -2645,7 +2977,7 @@ def test_convert_list_cidr_wildcard_none(test_backend):
                                 - 10.10.10.0/24
                         condition: sel
                 """))
-        == ["cidrmatch('mappedA', \"192.168.0.0/14\") or cidrmatch('mappedA', \"10.10.10.0/24\")"]
+        == ['cidrmatch(mappedA, "192.168.0.0/14") or cidrmatch(mappedA, "10.10.10.0/24")']
     )
 
 
@@ -3096,7 +3428,20 @@ quoting_escaping_testcases = (
             "foo 'bar'",
             "'foo \\'bar\\''",
         ),
+        "escape_quote_escape_char": (
+            quote_escape_config,
+            "foo\\bar",
+            "foo\\\\bar",
+        ),
+        "escape_quote_trailing_escape_char": (
+            quote_always_escape_quote_config,
+            "foo bar\\",
+            "'foo bar\\\\'",
+        ),
+        "escape_quote_trailing_newline": (quote_escape_config, "foobar\n", "'foobar\n'"),
         "quote_only": (quote_only_config, "foo bar", "'foo bar'"),
+        "quote_only_no_match": (quote_only_config, "foobar", "foobar"),
+        "quote_only_trailing_newline": (quote_only_config, "foobar\n", "'foobar\n'"),
         "escape_only": (escape_only_config, "foo bar", "foo\\ bar"),
         "escape_only_start_end": (escape_only_config, " foo bar ", "\\ foo\\ bar\\ "),
     }
@@ -3123,6 +3468,99 @@ def test_quote_escape(backend_parameters, input, expected_result, test_backend):
         setattr(test_backend, param, value)
 
     assert test_backend.escape_and_quote_field(input) == expected_result
+
+
+@pytest.mark.parametrize(
+    "field_escape,field_escape_quote",
+    [(None, True), ("", True), ("\\", False)],
+    ids=["no_escape", "empty_escape", "quote_not_escaped"],
+)
+def test_quote_field_with_unescapable_quote(test_backend, field_escape, field_escape_quote):
+    test_backend.field_quote = "'"
+    test_backend.field_quote_pattern = None
+    test_backend.field_escape = field_escape
+    test_backend.field_escape_quote = field_escape_quote
+
+    assert test_backend.escape_and_quote_field("foo bar") == "'foo bar'"
+    with pytest.raises(SigmaValueError, match="field quote"):
+        test_backend.escape_and_quote_field("foo' or bar")
+
+
+def test_quote_field_with_quote_unquoted(test_backend):
+    """A field name that is not quoted can contain the quoting character."""
+    test_backend.field_quote = "'"
+    test_backend.field_quote_pattern = re.compile("^[\\w']+$")
+    test_backend.field_escape = None
+
+    assert test_backend.escape_and_quote_field("foo'bar") == "foo'bar"
+
+
+@pytest.mark.parametrize(
+    "negation,value,expected",
+    [
+        (True, "foobar", False),
+        (True, "foo bar", True),
+        (True, "foobar\n", True),
+        (False, "foobar", True),
+        (False, "foo bar", False),
+        (False, "foobar\n", True),
+    ],
+)
+def test_decide_string_quoting_pattern(test_backend, monkeypatch, negation, value, expected):
+    monkeypatch.setattr(test_backend, "str_quote_pattern", re.compile("^\\w+$"))
+    monkeypatch.setattr(test_backend, "str_quote_pattern_negation", negation)
+    assert test_backend.decide_string_quoting(SigmaString(value)) == expected
+
+
+def test_convert_value_cidr_field_quoting(test_backend):
+    assert test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            "field A) or (field B|cidr": 192.168.0.0/14
+                        condition: sel
+                """)) == ["cidrmatch('field A) or (field B', \"192.168.0.0/14\")"]
+
+
+@pytest.mark.parametrize(
+    "exception,message",
+    [
+        (ValueError("Test error"), "Test error (while converting rule"),
+        (ValueError("Test error", 123), "Test error (while converting rule"),
+        (KeyError(123), None),
+        (ValueError(), None),
+    ],
+    ids=["message", "message_and_argument", "non_string_argument", "no_argument"],
+)
+def test_convert_rule_exception_context(test_backend, monkeypatch, exception, message):
+    """The rule context is added to an exception without replacing it by another one."""
+
+    def raise_exception(cond, state):
+        raise exception
+
+    monkeypatch.setattr(test_backend, "convert_condition", raise_exception)
+    with pytest.raises(type(exception)) as excinfo:
+        test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA: value
+                        condition: sel
+                """))
+
+    assert excinfo.value is exception
+    if message is not None:
+        assert str(excinfo.value.args[0]).startswith(message)
+    else:
+        assert any(note.startswith("(while converting rule") for note in exception.__notes__)
 
 
 def test_multi_field_mapping_conversion():
@@ -3261,7 +3699,8 @@ def test_convert_not_cidr(test_backend, monkeypatch):
 
 
 def test_convert_not_and_group(test_backend, monkeypatch):
-    """Test that NOT with AND group is handled correctly when convert_not_as_not_eq is True"""
+    """Test that a negated AND is converted into an OR of negated expressions (De Morgan) when
+    convert_not_as_not_eq is True"""
     monkeypatch.setattr(test_backend, "convert_not_as_not_eq", True)
     monkeypatch.setattr(test_backend, "not_eq_token", "!=")
     monkeypatch.setattr(test_backend, "not_eq_expression", "{field}{backend.not_eq_token}{value}")
@@ -3277,11 +3716,12 @@ def test_convert_not_and_group(test_backend, monkeypatch):
                         sel2:
                             fieldB: value2
                         condition: not (sel1 and sel2)
-                """)) == ['(mappedA!="value1" and mappedB!="value2")']
+                """)) == ['(mappedA!="value1" or mappedB!="value2")']
 
 
 def test_convert_not_or_group(test_backend, monkeypatch):
-    """Test that NOT with OR group is handled correctly when convert_not_as_not_eq is True"""
+    """Test that a negated OR is converted into an AND of negated expressions (De Morgan) when
+    convert_not_as_not_eq is True"""
     monkeypatch.setattr(test_backend, "convert_not_as_not_eq", True)
     monkeypatch.setattr(test_backend, "not_eq_token", "!=")
     monkeypatch.setattr(test_backend, "not_eq_expression", "{field}{backend.not_eq_token}{value}")
@@ -3297,7 +3737,290 @@ def test_convert_not_or_group(test_backend, monkeypatch):
                         sel2:
                             fieldB: value2
                         condition: not (sel1 or sel2)
-                """)) == ['(mappedA!="value1" or mappedB!="value2")']
+                """)) == ['(mappedA!="value1" and mappedB!="value2")']
+
+
+@pytest.fixture
+def not_eq_backend(test_backend, monkeypatch):
+    monkeypatch.setattr(test_backend, "convert_not_as_not_eq", True)
+    monkeypatch.setattr(test_backend, "not_eq_token", "!=")
+    monkeypatch.setattr(test_backend, "not_contains_expression", "{field} not_contains {value}")
+    return test_backend
+
+
+@pytest.mark.parametrize(
+    "detection,expected",
+    [
+        pytest.param(
+            """
+                        sel:
+                            fieldA: value1
+                        condition: not (not sel)
+            """,
+            'mappedA="value1"',
+            id="double_negation",
+        ),
+        pytest.param(
+            """
+                        sel1:
+                            fieldA: value1
+                        sel2:
+                            fieldB: value2
+                        condition: not (not (sel1 or sel2))
+            """,
+            '(mappedA="value1" or mappedB="value2")',
+            id="double_negation_group",
+        ),
+        pytest.param(
+            """
+                        sel1:
+                            fieldA: value1
+                        sel2:
+                            fieldB: value2
+                        sel3:
+                            fieldC: value3
+                        condition: not (sel1 or (sel2 and sel3))
+            """,
+            '(mappedA!="value1" and (mappedB!="value2" or fieldC!="value3"))',
+            id="nested_and_in_or",
+        ),
+        pytest.param(
+            """
+                        sel1:
+                            fieldA: value1
+                        sel2:
+                            fieldB: value2
+                        sel3:
+                            fieldC: value3
+                        condition: sel1 and not (sel2 and not sel3)
+            """,
+            'mappedA="value1" and (mappedB!="value2" or fieldC="value3")',
+            id="nested_negation",
+        ),
+        pytest.param(
+            """
+                        sel:
+                            fieldA:
+                                - value1
+                                - value2
+                        condition: not sel
+            """,
+            '(mappedA!="value1" and mappedA!="value2")',
+            id="value_list",
+        ),
+        pytest.param(
+            """
+                        sel:
+                            fieldA: 123
+                        condition: not sel
+            """,
+            "mappedA!=123",
+            id="number",
+        ),
+        pytest.param(
+            """
+                        sel:
+                            fieldA: true
+                        condition: not sel
+            """,
+            "mappedA!=1",
+            id="bool",
+        ),
+        pytest.param(
+            """
+                        sel:
+                            fieldA: null
+                        condition: not sel
+            """,
+            "not mappedA is null",
+            id="null",
+        ),
+        pytest.param(
+            """
+                        sel:
+                            fieldA|exists: true
+                        condition: not sel
+            """,
+            "notexists(mappedA)",
+            id="exists",
+        ),
+        pytest.param(
+            """
+                        sel:
+                            fieldA|exists: false
+                        condition: not sel
+            """,
+            "exists(mappedA)",
+            id="not_exists",
+        ),
+        pytest.param(
+            """
+                        sel:
+                            fieldA|gt: 5
+                        condition: not sel
+            """,
+            "not mappedA>5",
+            id="compare",
+        ),
+        pytest.param(
+            """
+                        sel:
+                            fieldA|fieldref: fieldB
+                        condition: not sel
+            """,
+            "not mappedA=fieldref(mappedB)",
+            id="fieldref",
+        ),
+        pytest.param(
+            """
+                        sel:
+                            fieldA: val*ue
+                        condition: not sel
+            """,
+            'not mappedA match "val*ue"',
+            id="wildcard_match",
+        ),
+        pytest.param(
+            """
+                        sel:
+                            fieldA|cased: value
+                        condition: not sel
+            """,
+            'not mappedA casematch "value"',
+            id="cased",
+        ),
+        pytest.param(
+            """
+                        sel:
+                            fieldA|re: val.*ue
+                        condition: not sel
+            """,
+            "not mappedA=/val.*ue/",
+            id="regex_without_negated_expression",
+        ),
+        pytest.param(
+            """
+                        sel:
+                            fieldA|cidr: 192.168.0.0/16
+                        condition: not sel
+            """,
+            'not cidrmatch(mappedA, "192.168.0.0/16")',
+            id="cidr_without_negated_expression",
+        ),
+        pytest.param(
+            """
+                        keywords:
+                            - value1
+                            - value2
+                        condition: not keywords
+            """,
+            '(not _="value1" and not _="value2")',
+            id="keywords",
+        ),
+        pytest.param(
+            """
+                        sel:
+                            fieldA|windash|contains: " -a"
+                        condition: not sel
+            """,
+            '(mappedA not_contains " -a" and mappedA not_contains " /a" and '
+            'mappedA not_contains " –a" and mappedA not_contains " —a" and '
+            'mappedA not_contains " ―a")',
+            id="expansion",
+        ),
+    ],
+)
+def test_convert_not_as_not_eq_conditions(not_eq_backend, detection, expected):
+    assert not_eq_backend.convert(SigmaCollection.from_yaml(f"""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:{detection}
+                """)) == [expected]
+
+
+def test_convert_not_as_not_eq_cidr_expansion(not_eq_backend, monkeypatch):
+    monkeypatch.setattr(not_eq_backend, "cidr_expression", None)
+    monkeypatch.setattr(
+        not_eq_backend, "not_startswith_expression", "{field} not_startswith {value}"
+    )
+    assert (
+        not_eq_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA|cidr: 192.168.0.0/15
+                        condition: not sel
+                """))
+        == ['(mappedA not_startswith "192.168." and mappedA not_startswith "192.169.")']
+    )
+
+
+def test_convert_not_as_not_eq_without_not_eq_token(test_backend, monkeypatch):
+    """Expressions are negated with the not_token if the backend defines no not_eq_token."""
+    monkeypatch.setattr(test_backend, "convert_not_as_not_eq", True)
+    assert test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA: value
+                            fieldB: 123
+                        condition: not sel
+                """)) == ['(not mappedA="value" or not mappedB=123)']
+
+
+def test_convert_not_as_not_eq_unsupported(test_backend, monkeypatch):
+    """An expression without negated counterpart can't be negated without not_token."""
+    monkeypatch.setattr(test_backend, "convert_not_as_not_eq", True)
+    monkeypatch.setattr(test_backend, "not_eq_token", "!=")
+    monkeypatch.setattr(test_backend, "not_token", None)
+    with pytest.raises(SigmaFeatureNotSupportedByBackendError, match="Negation"):
+        test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA: null
+                        condition: not sel
+                """))
+
+
+def test_not_equals_context_manager_changes_only_backend_object(test_backend, monkeypatch):
+    """The negated expressions must not be visible for other backend objects, e.g. in threads."""
+    monkeypatch.setattr(test_backend, "not_eq_token", "!=")
+    monkeypatch.setattr(test_backend, "contains_expression", "{field} custom_contains {value}")
+    other_backend = TextQueryTestBackend()
+    eq_expression = TextQueryTestBackend.eq_expression
+
+    with test_backend.not_equals_context_manager(use_negated_expressions=True):
+        assert test_backend.eq_expression == test_backend.not_eq_expression
+        assert test_backend.eq_token == "!="
+        assert test_backend.contains_expression is None
+        assert TextQueryTestBackend.eq_expression == eq_expression
+        assert other_backend.eq_expression == eq_expression
+        assert other_backend.eq_token == "="
+        # Nested usage keeps the negated expressions.
+        with test_backend.not_equals_context_manager(use_negated_expressions=True):
+            assert test_backend.eq_expression == test_backend.not_eq_expression
+        assert test_backend.eq_expression == test_backend.not_eq_expression
+
+    assert test_backend.eq_expression == eq_expression
+    assert test_backend.eq_token == "="
+    assert test_backend.contains_expression == "{field} custom_contains {value}"
+    assert "eq_expression" not in vars(test_backend)
 
 
 def test_convert_timestamp_part_modifiers(test_backend, monkeypatch):

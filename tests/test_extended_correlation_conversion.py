@@ -422,3 +422,43 @@ correlation:
 | temporal extended=true window=5min
 
 | where not (not matched_rules="rule_a")"""]
+
+
+def test_extended_correlation_condition_rule_reference_escaped(test_backend):
+    """A rule name that is no plain identifier is escaped like in the other correlation phases."""
+    from sigma.correlations import SigmaRuleReference
+    from sigma.rule import SigmaRule
+
+    rule = SigmaRule.from_yaml("""
+title: Test
+name: 'test" or "1"="1'
+status: test
+logsource:
+    category: test
+detection:
+    selection:
+        field: value
+    condition: selection
+""")
+    reference = SigmaRuleReference("test")
+    reference.rule = rule
+    assert (
+        test_backend.convert_extended_correlation_condition_rule_reference(reference, "test")
+        == r'matched_rules="test\" or \"1\"=\"1"'
+    )
+
+    reference.rule = SigmaRule.from_yaml("""
+title: Test
+name: test_rule-1.0
+status: test
+logsource:
+    category: test
+detection:
+    selection:
+        field: value
+    condition: selection
+""")
+    assert (
+        test_backend.convert_extended_correlation_condition_rule_reference(reference, "test")
+        == 'matched_rules="test_rule-1.0"'
+    )

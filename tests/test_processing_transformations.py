@@ -3238,9 +3238,10 @@ def test_convert_type_transformation_str_to_num_float():
     assert detection_item.value[0] == SigmaNumber(1.5)
 
 
-def test_convert_type_transformation_str_to_num_large_whole_number():
+@pytest.mark.parametrize("value", ["9007199254740993.0", "9.007199254740993e15"])
+def test_convert_type_transformation_str_to_num_large_whole_number(value):
     transformation = ConvertTypeTransformation("num")
-    detection_item = SigmaDetectionItem("field", [], [SigmaString("9007199254740993.0")])
+    detection_item = SigmaDetectionItem("field", [], [SigmaString(value)])
     transformation.apply_detection_item(detection_item)
     assert detection_item.value[0] == SigmaNumber(9007199254740993)
 

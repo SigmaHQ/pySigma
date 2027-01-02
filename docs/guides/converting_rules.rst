@@ -92,6 +92,10 @@ Loading from Dicts
    rules_data = [yaml.safe_load(open(f)) for f in rule_files]
    collection = SigmaCollection.from_dicts(rules_data)
 
+``from_dicts`` expands ``action: global`` and ``action: repeat`` without modifying the input
+dictionaries. You can reuse the same documents to build a fresh collection for each backend.
+The expanded rules export as standalone rules without the collection actions.
+
 Merging Collections
 ^^^^^^^^^^^^^^^^^^^
 

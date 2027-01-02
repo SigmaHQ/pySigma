@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
+from copy import deepcopy
 from dataclasses import InitVar, dataclass, field
 from functools import reduce
 from pathlib import Path
@@ -195,7 +196,7 @@ class SigmaCollection:
         """Implementation of from_dicts within a regex_check_scope."""
         errors: list[SigmaError] = []
         parsed_rules: list[SigmaRule | SigmaCorrelationRule | SigmaFilter] = list()
-        prev_rule = dict()
+        prev_rule: NestedDict = dict()
         global_rule: NestedDict = dict()
         from sigma.policy import default_policy
 
@@ -290,7 +291,11 @@ class SigmaCollection:
                     else:  # merge with global rule and parse as simple rule
                         if global_rule and expansion_exceeded(global_size):
                             continue
-                        merged_rule = deep_dict_update(rule, global_rule)
+                        # deep_dict_update writes into nested mappings. Leave the input documents
+                        # intact so they can be parsed again for another backend.
+                        merged_rule = (
+                            deep_dict_update(deepcopy(rule), global_rule) if global_rule else rule
+                        )
                         parsed_merged_rule = SigmaRule.from_dict(
                             merged_rule,
                             collect_errors,
@@ -299,11 +304,11 @@ class SigmaCollection:
                         )
                         parsed_rules.append(parsed_merged_rule)
                         errors.extend(parsed_merged_rule.errors)  # Propagate errors from rule
-                        prev_rule = rule
+                        prev_rule = merged_rule
                         prev_size = rule_size + global_size
                 elif action == "global":  # set global rule template
-                    del rule["action"]
-                    global_rule = rule
+                    global_rule = rule.copy()
+                    del global_rule["action"]
                     global_size = rule_size
                     prev_rule = global_rule
                     prev_size = global_size
@@ -315,9 +320,12 @@ class SigmaCollection:
                 ):  # add content of current rule to previous rule and parse it
                     if expansion_exceeded(prev_size):
                         continue
+                    repeated_rule = deep_dict_update(deepcopy(prev_rule), rule)
+                    del repeated_rule["action"]
                     if prev_rule is global_rule:  # repeat directly after global modifies global
+                        global_rule = repeated_rule
                         global_size += rule_size
-                    prev_rule = deep_dict_update(prev_rule, rule)
+                    prev_rule = repeated_rule
                     prev_size += rule_size
                     parsed_rule = SigmaRule.from_dict(
                         prev_rule, collect_errors, source, policy=policy

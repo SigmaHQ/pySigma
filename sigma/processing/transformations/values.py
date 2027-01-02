@@ -409,7 +409,8 @@ class RegexTransformation(StringValueTransformation):
       both case variants.
 
     This transformation is intended to be used to emulate case insensitive matching in backends that
-    don't support it natively.
+    don't support it natively. Values with the cased modifier are always converted with the plain
+    method, because they must match case-sensitively.
     """
 
     method: Literal["plain", "ignore_case_flag", "ignore_case_brackets"] = "ignore_case_brackets"
@@ -428,11 +429,12 @@ class RegexTransformation(StringValueTransformation):
         if val == "":
             return val
 
+        # values with the cased modifier must stay case-sensitive
+        method = "plain" if isinstance(val, SigmaCasedString) else self.method
+
         for sc in val.s:  # iterate over all SigmaString components (strings and special chars)
             if isinstance(sc, str):  # if component is a string
-                if (
-                    self.method == "ignore_case_brackets"
-                ):  # wrap each character in a bracket expression
+                if method == "ignore_case_brackets":  # wrap each character in a bracket expression
                     regex += "".join(
                         f"[{c.lower()}{c.upper()}]" if c.isalpha() else re.escape(c) for c in sc
                     )
@@ -450,7 +452,7 @@ class RegexTransformation(StringValueTransformation):
                 raise SigmaConfigurationError(
                     f"Placeholder '{sc.name}' can't be converted to a regular expression. Please use a placeholder resolution transformation before."
                 )
-        if self.method == "ignore_case_flag":
+        if method == "ignore_case_flag":
             return SigmaRegularExpression(regex, {SigmaRegularExpressionFlag.IGNORECASE})
         else:
             return SigmaRegularExpression(regex)

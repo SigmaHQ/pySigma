@@ -2915,6 +2915,35 @@ def test_regex_transformation_case_insensitive_flags_method(dummy_pipeline):
     )
 
 
+@pytest.mark.parametrize("method", ["plain", "ignore_case_flag", "ignore_case_brackets"])
+@pytest.mark.parametrize(
+    ("modifiers", "query"),
+    [
+        ("cased", "field=/Value/"),
+        ("contains|cased", "field=/.*Value.*/"),
+    ],
+)
+def test_regex_transformation_cased(method, modifiers, query):
+    rule = SigmaRule.from_dict(
+        {
+            "title": "Test",
+            "logsource": {"category": "test"},
+            "detection": {"sel": {f"field|{modifiers}": "Value"}, "condition": "sel"},
+        }
+    )
+    pipeline = ProcessingPipeline([ProcessingItem(RegexTransformation(method=method))])
+    assert TextQueryTestBackend(pipeline).convert(SigmaCollection([rule])) == [query]
+
+
+@pytest.mark.parametrize("method", ["plain", "ignore_case_flag", "ignore_case_brackets"])
+def test_regex_transformation_cased_expansion(method):
+    detection_item = SigmaDetectionItem.from_mapping("field|windash|cased", "-Enc")
+    RegexTransformation(method=method).apply_detection_item(detection_item)
+    values = detection_item.value[0].values
+    assert SigmaRegularExpression("/Enc") in values
+    assert all(str(value.regexp).endswith("Enc") and not value.flags for value in values)
+
+
 def test_regex_transformation_invalid_method():
     with pytest.raises(SigmaConfigurationError, match="Invalid method"):
         RegexTransformation(method="invalid")

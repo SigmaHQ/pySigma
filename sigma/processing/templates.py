@@ -10,6 +10,8 @@ from typing import Any, Callable, TYPE_CHECKING
 from jinja2.sandbox import SandboxedEnvironment, SandboxedFormatter
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, TemplateNotFound
 from jinja2.exceptions import SecurityError, UndefinedError
+from jinja2.nodes import EvalContext
+from jinja2.runtime import Context, Undefined
 
 from sigma.exceptions import (
     SigmaConfigurationError,
@@ -27,17 +29,57 @@ PYSIGMA_ALLOW_VARS_EXECUTION_ENV = "PYSIGMA_ALLOW_VARS_EXECUTION"
 _JINJA_FUNCTION_MARKERS = ("jinja_pass_arg", "unsafe_callable", "alters_data")
 
 
+def _to_data(value: Any) -> Any:
+    """Convert *value* into plain data. Lazy iterables become lists."""
+    from sigma.processing.template_data import to_template_data
+
+    if isinstance(value, (Iterator, KeysView, ValuesView, ItemsView, range)):
+        value = list(value)
+    return to_template_data(value)
+
+
+def _argument_from_template(value: Any) -> Any:
+    """
+    Convert an argument that a template passes to an exported function, so that the function can't
+    give objects to the template by means of this argument:
+
+    * Callables, e.g. macros, are wrapped and get only plain data as their arguments.
+    * Containers are copied. Objects that the function stores in them don't get into the template.
+    * The same applies to the content of a context that Jinja2 passes to the function.
+    """
+    if isinstance(value, (Undefined, EvalContext, Environment)):
+        return value
+    if isinstance(value, Context):
+        context = type(value)(
+            value.environment,
+            {k: _argument_from_template(v) for k, v in value.get_all().items()},
+            value.name,
+            {},
+        )
+        context.eval_ctx = value.eval_ctx
+        return context
+    if callable(value):
+
+        def callback(*args: Any, **kwargs: Any) -> Any:
+            # The result can be a container of the template as well.
+            return _argument_from_template(
+                value(*map(_to_data, args), **{k: _to_data(v) for k, v in kwargs.items()})
+            )
+
+        return callback
+    return _to_data(value)
+
+
 def _export_to_template(name: str, value: Any) -> Any:
     """
     Convert the export *name* of a template vars file into an object that can be used by untrusted
     templates without giving access to anything else than the export itself.
 
-    Functions are wrapped, so that a template gets only plain data as their result and can't use
-    the methods and attributes of a returned object. Values are converted into plain data. Modules
-    and classes are refused, because a template could reach arbitrary code from them.
+    Functions are wrapped, so that a template gets only plain data from them, as their result as
+    well as by means of callables and containers passed as arguments. Values are converted into
+    plain data. Modules and classes are refused, because a template could reach arbitrary code from
+    them.
     """
-    from sigma.processing.template_data import to_template_data
-
     if isinstance(value, (ModuleType, type)):
         kind = "module" if isinstance(value, ModuleType) else "class"
         raise SigmaSecurityError(
@@ -45,13 +87,15 @@ def _export_to_template(name: str, value: Any) -> Any:
             "exported to templates, export a function that returns the required data instead."
         )
     if not callable(value):
-        return to_template_data(value)
+        return _to_data(value)
 
     def call(*args: Any, **kwargs: Any) -> Any:
-        result = value(*args, **kwargs)
-        if isinstance(result, (Iterator, KeysView, ValuesView, ItemsView, range)):
-            result = list(result)
-        return to_template_data(result)
+        return _to_data(
+            value(
+                *map(_argument_from_template, args),
+                **{k: _argument_from_template(v) for k, v in kwargs.items()},
+            )
+        )
 
     for marker in _JINJA_FUNCTION_MARKERS:
         for source in (value, value.__call__):  # a callable object can have a marked __call__
@@ -156,8 +200,9 @@ class TemplateBase:
     sandbox, which denies the access to internal attributes of the data.
 
     The exports of an opted-in vars file are restricted in the same way: templates can call
-    exported functions, but get only plain data as their result. Exported values are converted
-    into plain data. Exported modules and classes are refused with a ``SigmaSecurityError``.
+    exported functions, but get only plain data as their result. The functions get copies of the
+    arguments, and macros passed as arguments receive only plain data. Exported values are
+    converted into plain data. Exported modules and classes are refused with a ``SigmaSecurityError``.
 
     If *restrict_template_path* is set (the default for pipelines loaded from YAML or
     dictionaries unless ``SigmaPolicy.allow_external_sources`` is enabled), the template

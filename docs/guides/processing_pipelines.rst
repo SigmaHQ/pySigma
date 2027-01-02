@@ -720,6 +720,11 @@ trusted source than the ``vars`` file:
   become lists, paths become strings with the attributes ``name``, ``stem``, ``suffix`` and
   ``parent``, and ``markupsafe.Markup`` strings are kept. Other objects are passed as their string
   representation, their methods and attributes are not available.
+* Exported functions get copies of lists and dictionaries, so changing them has no effect on the
+  template. They can call macros and other callables that a template passes as an argument, but
+  everything they pass to them is converted into plain data. Callables inside of lists and
+  dictionaries are passed as strings. The same applies to the variables in the context of functions
+  that are decorated with ``pass_context``.
 * Exported values are converted into plain data in the same way as the variables above.
 * Modules and classes can't be exported and cause a ``SigmaSecurityError``. Export a function that
   returns the required data instead.

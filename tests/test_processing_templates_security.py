@@ -497,3 +497,113 @@ def test_template_vars_markup_is_not_escaped_again(vars_pipeline, rule_collectio
     )
     pipeline = vars_pipeline(source, "{{ markup() }}{{ text() }}", autoescape=True)
     assert convert(pipeline, rule_collection) == ["<b>&lt;b&gt;"]
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "{% macro m(p) %}{{ p.write_text('x') }}{% endmacro %}{{ callback(m) }}",
+        "{% macro m(p) %}{{ p.write_text('x') }}{% endmacro %}{{ callback(fn=m) }}",
+        "{% macro m() %}{{ kwargs.path.write_text('x') }}{% endmacro %}{{ callback_kwargs(m) }}",
+        "{% macro m(p) %}{{ (p | list)[0].write_text('x') }}{% endmacro %}{{ callback_generator(m) }}",
+        "{% call(p) callback() %}{{ p.write_text('x') }}{% endcall %}",
+        "{% set l = [] %}{% set _ = callback(l.append) %}{{ l[0].write_text('x') }}",
+        "{% set l = [] %}{% set _ = store(l) %}{{ l[0].write_text('x') }}",
+        "{% set l = [] %}{% set _ = store(into=l) %}{{ l[0].write_text('x') }}",
+        "{% set l = [[]] %}{% set _ = store(l[0]) %}{{ l[0][0].write_text('x') }}",
+        "{% set d = {'l': []} %}{% set _ = store_result(d.get) %}{{ d.l[0].write_text('x') }}",
+        "{% set n = namespace(l=[]) %}{% set _ = store(n.l) %}{{ n.l[0].write_text('x') }}",
+        "{% set l = [] %}{% set _ = store_context() %}{{ l[0].write_text('x') }}",
+        "{% macro m(p) %}{{ p.write_text('x') }}{% endmacro %}{{ callback_context() }}",
+    ],
+)
+def test_template_vars_objects_not_leaked_by_arguments(
+    vars_pipeline, rule_collection, tmp_path, template
+):
+    """Functions of a vars file must not pass objects to callables or containers of a template."""
+    marker = tmp_path / "pwned"
+    source = f"""
+from pathlib import Path
+from jinja2 import pass_context
+
+PATH = Path({str(marker)!r})
+
+def callback(fn=None, caller=None):
+    return (fn or caller)(PATH)
+
+def store(into):
+    into.append(PATH)
+
+@pass_context
+def store_context(context):
+    context["l"].append(PATH)
+
+@pass_context
+def callback_context(context):
+    return context["m"](PATH)
+
+vars = {{
+    "callback": callback,
+    "callback_kwargs": lambda fn: fn(path=PATH),
+    "callback_generator": lambda fn: fn(p for p in [PATH]),
+    "store": store,
+    "store_result": lambda fn: fn("l").append(PATH),
+    "store_context": store_context,
+    "callback_context": callback_context,
+}}
+"""
+    with pytest.raises(UndefinedError):
+        convert(vars_pipeline(source, template), rule_collection)
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize(
+    "template, expected",
+    [
+        ("{% macro m(x) %}<{{ x }}>{% endmacro %}{{ each([1, 2], m) }}", "<1><2>"),
+        ("{% call(x) each([1, 2]) %}<{{ x }}>{% endcall %}", "<1><2>"),
+        ("{{ total([1, 2] | map('int')) }}|{{ total({'a': 3}.values()) }}", "3|3"),
+        ("{{ is_undefined(missing) }}", "True"),
+        ("{% set x = [1] %}{{ context_var('x') }}", "[1]"),
+        ("{{ context_var('rule').title }}", "Test Title"),
+        ("{{ level(rule) }}", "TEST"),
+        ("{% set l = [1] %}{% set _ = extend(l) %}{{ l }}{{ extend(l) }}", "[1][1, 2]"),
+    ],
+)
+def test_template_vars_argument_usage(vars_pipeline, rule_collection, template, expected):
+    source = """
+from jinja2 import Undefined, pass_context
+
+def each(items, fn=None, caller=None):
+    return "".join((fn or caller)(item) for item in items)
+
+def extend(items):
+    items.append(2)
+    return items
+
+@pass_context
+def context_var(context, name):
+    return context[name]
+
+vars = {
+    "each": each,
+    "extend": extend,
+    "total": lambda items: sum(items),
+    "is_undefined": lambda value: isinstance(value, Undefined),
+    "context_var": context_var,
+    "level": lambda rule: rule["status"].name,
+}
+"""
+    assert convert(vars_pipeline(source, template), rule_collection) == [expected]
+
+
+def test_template_vars_context_keeps_autoescape(vars_pipeline, rule_collection):
+    source = (
+        "from jinja2 import pass_context\n"
+        "@pass_context\n"
+        "def autoescape(context):\n"
+        "    return context.eval_ctx.autoescape\n"
+        "vars = {'autoescape': autoescape}\n"
+    )
+    pipeline = vars_pipeline(source, "{{ autoescape() }}", autoescape=True)
+    assert convert(pipeline, rule_collection) == ["True"]

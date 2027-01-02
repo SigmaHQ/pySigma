@@ -766,14 +766,17 @@ class SigmaNumber(SigmaType):
 
     def __post_init__(self, init_number: Any) -> None:
         try:  # Only use float number if it can't be represented as int.
-            f = float(init_number)
-            if not isfinite(f):
+            if isinstance(init_number, str):
+                # Parse whole numbers as int, also if written like "42.0": float() rounds large ones.
+                whole, _, fraction = init_number.strip().partition(".")
+                try:
+                    init_number = int(init_number if fraction.strip("0") else whole)
+                except ValueError:
+                    init_number = float(init_number)
+            if not isfinite(init_number):
                 raise ValueError("Invalid number")
             i = int(init_number)
-            if i == f:
-                self.number = i
-            else:
-                self.number = f
+            self.number = i if i == init_number else float(init_number)
         except (ValueError, OverflowError) as e:
             raise SigmaValueError("Invalid number") from e
 

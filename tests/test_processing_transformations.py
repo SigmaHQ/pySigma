@@ -3195,6 +3195,20 @@ def test_convert_type_transformation_str_to_num():
     assert detection_item.value[0] == SigmaNumber(123)
 
 
+def test_convert_type_transformation_str_to_num_float():
+    transformation = ConvertTypeTransformation("num")
+    detection_item = SigmaDetectionItem("field", [], [SigmaString("1.5")])
+    transformation.apply_detection_item(detection_item)
+    assert detection_item.value[0] == SigmaNumber(1.5)
+
+
+def test_convert_type_transformation_str_to_num_large_whole_number():
+    transformation = ConvertTypeTransformation("num")
+    detection_item = SigmaDetectionItem("field", [], [SigmaString("9007199254740993.0")])
+    transformation.apply_detection_item(detection_item)
+    assert detection_item.value[0] == SigmaNumber(9007199254740993)
+
+
 def test_convert_type_transformation_num_to_num():
     transformation = ConvertTypeTransformation("num")
     detection_item = SigmaDetectionItem("field", [], [SigmaNumber(123)])

@@ -682,6 +682,21 @@ def test_number_float():
     assert SigmaNumber(12.34).number == 12.34
 
 
+@pytest.mark.parametrize("value", [2**53 + 1, -(2**53) - 1, 2**64 - 1])
+def test_number_large_int(value):
+    # These integers are not representable as float and must not be rounded.
+    for number in (SigmaNumber(value), SigmaNumber(str(value)), SigmaNumber(f"{value}.0")):
+        assert number.number == value
+        assert str(number) == str(value)
+
+
+@pytest.mark.parametrize(
+    "value, expected", [("123", "123"), ("1.5", "1.5"), ("-0.25", "-0.25"), ("2.0", "2")]
+)
+def test_number_from_string(value, expected):
+    assert str(SigmaNumber(value)) == expected
+
+
 def test_number_to_plain():
     assert SigmaNumber(123).to_plain() == 123
 
@@ -713,7 +728,7 @@ def test_number_invalid():
 
 
 def test_number_invalid_non_finite():
-    for value in [float("inf"), float("-inf"), float("nan")]:
+    for value in [float("inf"), float("-inf"), float("nan"), "inf", "nan"]:
         with pytest.raises(SigmaValueError, match="Invalid number"):
             SigmaNumber(value)
 

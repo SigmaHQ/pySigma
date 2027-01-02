@@ -840,6 +840,23 @@ detection:
         assert len(self._match(yaml_str.format(modifier="|lte"), {"Bytes": value})) == 0
         assert len(self._match(yaml_str.format(modifier=""), {"Bytes": value})) == 0
 
+    def test_large_whole_number_rule_value(self):
+        yaml_str = """
+title: Test
+name: test
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        Bytes: 9007199254740993
+    condition: selection
+"""
+        assert len(self._match(yaml_str, {"Bytes": 9007199254740993})) == 1
+        assert len(self._match(yaml_str, {"Bytes": "9007199254740993"})) == 1
+        assert len(self._match(yaml_str, {"Bytes": 9007199254740992})) == 0
+
     def test_compare_missing_field(self):
         yaml_str = """
 title: Test

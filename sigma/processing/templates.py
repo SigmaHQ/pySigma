@@ -106,19 +106,41 @@ def _export_to_template(name: str, value: Any) -> Any:
     return call
 
 
+def _hidden_path_component(path: str, base: str) -> str | None:
+    """Return the first component of *path* below the directory *base* that is hidden, i.e. its
+    name begins with a dot, or None if there is none."""
+    for component in os.path.relpath(path, base).split(os.sep):
+        if component.startswith(".") and component not in (".", ".."):
+            return component
+    return None
+
+
 class _ConfinedFileSystemLoader(FileSystemLoader):
     """File system loader that refuses templates that resolve (e.g. via symbolic links) to a
-    location outside of the search path."""
+    location outside of the search path, and hidden files and files in hidden directories below
+    the search path (e.g. ``.env`` or ``.git/config``). A template file is rendered into the
+    output, so a pipeline must not be able to choose such files as its template."""
 
     def get_source(
         self, environment: Environment, template: str
     ) -> tuple[str, str, Callable[[], bool]]:
         source, filename, uptodate = super().get_source(environment, template)
         real_filename = os.path.realpath(filename)
-        if not any(
-            real_filename.startswith(os.path.realpath(base) + os.sep) for base in self.searchpath
-        ):
-            raise TemplateNotFound(template)
+        bases = [
+            base
+            for base in map(os.path.realpath, self.searchpath)
+            if real_filename.startswith(base + os.sep)
+        ]
+        if not bases:
+            raise TemplateNotFound(
+                template, f"Template '{template}' is outside of the template directory."
+            )
+        if all(_hidden_path_component(real_filename, base) for base in bases):
+            raise TemplateNotFound(
+                template,
+                f"Template '{template}' is a hidden file or in a hidden directory, which is "
+                "not allowed.",
+            )
         return source, filename, uptodate
 
 
@@ -213,7 +235,10 @@ class TemplateBase:
     dictionaries unless ``SigmaPolicy.allow_external_sources`` is enabled), the template
     directory *path* must resolve to a location below one of ``vars_allowed_paths`` (by
     default the directory of the pipeline file), and template files resolving outside of it
-    (e.g. via symbolic links) are refused.
+    (e.g. via symbolic links) are refused. Hidden files and directories (names that begin with a
+    dot, e.g. ``.env`` or ``.git``) are refused as template directory and as template file.
+    Apart from that, a pipeline can render each file below the allowed directories as a template
+    into its output, so these directories shouldn't contain confidential files.
 
     Example Python vars file:
         def format_price(amount, currency='€'):
@@ -276,14 +301,20 @@ class TemplateBase:
                 "known. Load the pipeline with source_path or policy.vars_allowed_paths, or pass "
                 "a policy with allow_external_sources=True to allow arbitrary template directories."
             )
-        if not any(
-            real_path == os.path.realpath(base)
-            or real_path.startswith(os.path.realpath(base) + os.sep)
-            for base in vars_allowed_paths
-        ):
+        real_bases = [os.path.realpath(base) for base in vars_allowed_paths]
+        matching_bases = [
+            base for base in real_bases if real_path == base or real_path.startswith(base + os.sep)
+        ]
+        if not matching_bases:
             raise SigmaSecurityError(
                 f"Template path '{real_path}' is outside the allowed base directories: "
-                f"{', '.join(os.path.realpath(p) for p in vars_allowed_paths)}"
+                f"{', '.join(real_bases)}"
+            )
+        hidden = [_hidden_path_component(real_path, base) for base in matching_bases]
+        if all(hidden):
+            raise SigmaSecurityError(
+                f"Template path '{real_path}' is not allowed because '{hidden[0]}' is a hidden "
+                "directory."
             )
 
     def _vars_execution_allowed(self) -> bool:

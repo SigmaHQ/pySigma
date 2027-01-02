@@ -95,6 +95,11 @@ Settings
    has ``vars_allowed_paths=None``, pySigma derives a one-entry allowlist from the directory
    containing ``source_path``.
 
+   A pipeline can render each file below these directories as a template into its output, apart
+   from hidden files and the content of hidden directories (names that begin with a dot, e.g.
+   ``.env`` or ``.git``), which are refused. Therefore don't keep confidential files in or below
+   a directory from which you load pipelines that you don't fully trust.
+
 ``allow_external_sources``
    Enables transformations that load data from local files, HTTP endpoints, or command output.
    These transformations are disabled by default. This setting enables all of them, which

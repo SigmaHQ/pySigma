@@ -4,7 +4,7 @@ import os
 import platform
 
 import pytest
-from jinja2.exceptions import SecurityError, UndefinedError
+from jinja2.exceptions import SecurityError, TemplateNotFound, UndefinedError
 
 from sigma.backends.test import TextQueryTestBackend
 from sigma.collection import SigmaCollection
@@ -284,6 +284,91 @@ def test_template_path_below_pipeline_dir_allowed(pipeline_dir, rule_collection)
         source_path=str(pipeline_dir / "pipeline.yml"),
     )
     assert convert(pipeline, rule_collection) == ['tpl:mappedA="value"']
+
+
+@pytest.mark.parametrize(
+    "path,template",
+    [
+        ("templates", ".env"),
+        (".", ".env"),
+        (".", ".git/config"),
+        ("templates", ".hidden/tpl.j2"),
+    ],
+)
+def test_template_hidden_file_blocked(pipeline_dir, path, template):
+    (pipeline_dir / ".env").write_text("SECRET=hunter2\n")
+    (pipeline_dir / "templates" / ".env").write_text("SECRET=hunter2\n")
+    (pipeline_dir / ".git").mkdir()
+    (pipeline_dir / ".git" / "config").write_text("url = https://user:hunter2@example.com\n")
+    (pipeline_dir / "templates" / ".hidden").mkdir()
+    (pipeline_dir / "templates" / ".hidden" / "tpl.j2").write_text("SECRET=hunter2\n")
+    with pytest.raises(SigmaConfigurationError, match="Template") as exc_info:
+        ProcessingPipeline.from_yaml(
+            "postprocessing:\n  - type: template\n"
+            f"    path: {pipeline_dir / path}\n    template: {template}\n",
+            source_path=str(pipeline_dir / "pipeline.yml"),
+        )
+    assert "hunter2" not in str(exc_info.value)
+
+
+def test_template_hidden_directory_blocked(pipeline_dir):
+    (pipeline_dir / ".git").mkdir()
+    (pipeline_dir / ".git" / "config").write_text("url = https://user:hunter2@example.com\n")
+    with pytest.raises(SigmaSecurityError, match="hidden directory"):
+        ProcessingPipeline.from_yaml(
+            "postprocessing:\n  - type: template\n"
+            f"    path: {pipeline_dir / '.git'}\n    template: config\n",
+            source_path=str(pipeline_dir / "pipeline.yml"),
+        )
+
+
+@pytest.mark.skipif(platform.system() == "Windows", reason="Symlink test not supported on Windows")
+def test_template_symlink_to_hidden_file_blocked(pipeline_dir):
+    (pipeline_dir / ".env").write_text("SECRET=hunter2\n")
+    os.symlink(pipeline_dir / ".env", pipeline_dir / "templates" / "link.j2")
+    with pytest.raises(SigmaConfigurationError, match="link.j2"):
+        ProcessingPipeline.from_yaml(
+            "postprocessing:\n  - type: template\n"
+            f"    path: {pipeline_dir / 'templates'}\n    template: link.j2\n",
+            source_path=str(pipeline_dir / "pipeline.yml"),
+        )
+
+
+def test_template_include_of_hidden_file_blocked(pipeline_dir, rule_collection):
+    (pipeline_dir / "templates" / ".env").write_text("SECRET=hunter2\n")
+    (pipeline_dir / "templates" / "include.j2").write_text("{% include '.env' %}")
+    pipeline = ProcessingPipeline.from_yaml(
+        "postprocessing:\n  - type: template\n"
+        f"    path: {pipeline_dir / 'templates'}\n    template: include.j2\n",
+        source_path=str(pipeline_dir / "pipeline.yml"),
+    )
+    with pytest.raises(TemplateNotFound):
+        convert(pipeline, rule_collection)
+
+
+def test_template_below_hidden_pipeline_dir_allowed(tmp_path, rule_collection):
+    # Only the part of the path below the allowed base directory is checked.
+    pipeline_dir = tmp_path / ".config" / "pipelines"
+    (pipeline_dir / "templates").mkdir(parents=True)
+    (pipeline_dir / "templates" / "tpl.j2").write_text("tpl:{{ query }}")
+    pipeline = ProcessingPipeline.from_yaml(
+        "postprocessing:\n  - type: template\n"
+        f"    path: {pipeline_dir / 'templates'}\n    template: tpl.j2\n",
+        source_path=str(pipeline_dir / "pipeline.yml"),
+    )
+    assert convert(pipeline, rule_collection) == ['tpl:mappedA="value"']
+
+
+def test_template_hidden_file_allowed_with_external_sources_opt_in(pipeline_dir, rule_collection):
+    from sigma.policy import SigmaPolicy
+
+    (pipeline_dir / "templates" / ".tpl.j2").write_text("hidden:{{ query }}")
+    pipeline = ProcessingPipeline.from_yaml(
+        "postprocessing:\n  - type: template\n"
+        f"    path: {pipeline_dir / 'templates'}\n    template: .tpl.j2\n",
+        policy=SigmaPolicy(allow_external_sources=True),
+    )
+    assert convert(pipeline, rule_collection) == ['hidden:mappedA="value"']
 
 
 def test_template_path_allowed_with_external_sources_opt_in(secret_dir, rule_collection):

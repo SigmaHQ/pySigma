@@ -1212,6 +1212,9 @@ class TextQueryBackend(Backend):
     wildcard_multi: ClassVar[str | None] = None  # Character used as multi-character wildcard
     wildcard_single: ClassVar[str | None] = None  # Character used as single-character wildcard
     add_escaped: ClassVar[str] = ""  # Characters quoted in addition to wildcards and string quote
+    escape_escape_char: ClassVar[bool] = (
+        True  # Escape the escaping character itself. If it is not escaped, an escaping character at the end of a value or in front of an escaped character changes the meaning of the following character, e.g. it unescapes a string quote. Set this to False only if the target query language doesn't interpret the escaping character in front of itself.
+    )
     filter_chars: ClassVar[str] = ""  # Characters filtered
     ### Booleans
     bool_values: ClassVar[dict[bool, str | None]] = {  # Values to which boolean values are mapped.
@@ -2152,14 +2155,29 @@ class TextQueryBackend(Backend):
         return self.str_quote + s + self.str_quote
 
     def convert_value_str(self, s: SigmaString, state: ConversionState) -> str:
-        """Convert a SigmaString into a plain string which can be used in query."""
+        """
+        Convert a SigmaString into a plain string which can be used in query.
+
+        The wildcards, the string quote, the characters from add_escaped and (unless
+        escape_escape_char is disabled) the escaping character itself are escaped. A value that
+        contains the string quote can't be converted if the backend defines no escaping
+        character, because it would end the string in the query.
+        """
+        add_escaped = self.str_quote + self.add_escaped
+        if self.escape_escape_char and self.escape_char is not None:
+            add_escaped += self.escape_char
         converted = s.convert(
             self.escape_char,
             self.wildcard_multi,
             self.wildcard_single,
-            self.str_quote + self.add_escaped,
+            add_escaped,
             self.filter_chars,
         )
+        if self.escape_char is None and self.str_quote != "" and self.str_quote in converted:
+            raise SigmaValueError(
+                f"String value contains the string quote {self.str_quote} that can't be escaped "
+                "by the backend."
+            )
         if self.decide_string_quoting(s):
             return self.quote_string(converted)
         else:

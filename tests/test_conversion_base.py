@@ -409,7 +409,74 @@ def test_convert_value_str_startswith_trailing_backslash(test_backend):
                         sel:
                             fieldA|startswith: "foobar\\\\"
                         condition: sel
-                """)) == ['mappedA startswith "foobar\\"']
+                """)) == ['mappedA startswith "foobar\\\\"']
+
+
+def test_convert_value_str_escape_char_before_quote(test_backend):
+    # The backslash must be escaped, otherwise it would unescape the following string quote.
+    assert test_backend.convert(SigmaCollection.from_yaml(r"""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA: 'foo\" or fieldB="bar'
+                        condition: sel
+                """)) == [r'mappedA="foo\\\" or fieldB=\"bar"']
+
+
+def test_convert_value_str_escape_char_before_wildcard(test_backend):
+    # A plain backslash followed by a wildcard must not be converted into an escaped wildcard.
+    assert test_backend.convert(SigmaCollection.from_yaml(r"""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA: 'foo\\*bar'
+                            fieldB: 'foo\*bar'
+                        condition: sel
+                """)) == [r'mappedA match "foo\\*bar" and mappedB="foo\*bar"']
+
+
+def test_convert_value_str_escape_escape_char_disabled(test_backend, monkeypatch):
+    monkeypatch.setattr(test_backend, "escape_escape_char", False)
+    assert test_backend.convert(SigmaCollection.from_yaml(r"""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA: 'C:\Windows\foo'
+                        condition: sel
+                """)) == [r'mappedA="C\:\Windows\foo"']
+
+
+def test_convert_value_str_quote_without_escape_char(test_backend, monkeypatch):
+    monkeypatch.setattr(test_backend, "escape_char", None)
+    monkeypatch.setattr(test_backend, "wildcard_match_expression", None)
+    rule = """
+        title: Test
+        status: test
+        logsource:
+            category: test_category
+            product: test_product
+        detection:
+            sel:
+                fieldA: '{value}'
+            condition: sel
+    """
+    assert test_backend.convert(SigmaCollection.from_yaml(rule.format(value="foo bar"))) == [
+        'mappedA="foo bar"'
+    ]
+    with pytest.raises(SigmaValueError, match="string quote"):
+        test_backend.convert(SigmaCollection.from_yaml(rule.format(value='foo" or "bar')))
 
 
 def test_convert_value_str_startswith_cased_further_wildcard(test_backend):
@@ -631,7 +698,7 @@ def test_convert_value_str_contains_trailing_backslash(test_backend):
                         sel:
                             fieldA|contains: "foobar\\\\"
                         condition: sel
-                """)) == ['mappedA contains "foobar\\"']
+                """)) == ['mappedA contains "foobar\\\\"']
 
 
 def test_convert_value_str_contains_cased_further_wildcard(test_backend):

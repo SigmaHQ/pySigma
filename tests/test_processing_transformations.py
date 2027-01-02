@@ -2859,7 +2859,7 @@ detection:
     assert (
         TextQueryTestBackend(pipeline).convert(rule)
         == TextQueryTestBackend().convert(rule)
-        == ['Image contains "\\Temp\\" and CommandLine startswith "C\\:\\Windows\\"']
+        == ['Image contains "\\\\Temp\\\\" and CommandLine startswith "C\\:\\\\Windows\\\\"']
     )
 
 
@@ -2953,7 +2953,7 @@ detection:
         [ProcessingItem(ReplaceStringTransformation(r"^C:\\Temp\\", r"D:\\Work\\"))]
     )
     assert TextQueryTestBackend(pipeline).convert(SigmaCollection.from_yaml(rule_yaml)) == [
-        'mappedA casematch "D\\:\\Work\\foo*Bar" and fieldB match "D\\:\\Work\\foo*Bar"'
+        'mappedA casematch "D\\:\\\\Work\\\\foo*Bar" and fieldB match "D\\:\\\\Work\\\\foo*Bar"'
     ]
 
     matcher = SigmaMatcher(SigmaCollection.from_yaml(rule_yaml), pipeline=pipeline)

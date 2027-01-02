@@ -149,7 +149,14 @@ condition raises a ``SigmaFeatureNotSupportedByBackendError``.
 **String/Value Handling:**
 
 * ``str_quote``: Character used to quote string values.
-* ``escape_char``: Character used to escape special characters in values.
+* ``escape_char``: Character used to escape special characters in values. Wildcards, the string
+  quote, the characters from ``add_escaped`` and the escaping character itself are escaped. A
+  value containing the string quote can't be converted without an ``escape_char`` and raises a
+  ``SigmaValueError``.
+* ``escape_escape_char``: Set to ``False`` if the escaping character must not be escaped
+  itself (default: ``True``). Only do this if the target query language doesn't interpret an
+  escaping character in front of another one. Otherwise a value like ``foo\"`` ends the string
+  in the query.
 * ``wildcard_multi``: Representation of multi-character wildcard (``*``).
 * ``wildcard_single``: Representation of single-character wildcard (``?``).
 * ``add_escaped``: Additional characters to escape beyond wildcards and quotes.

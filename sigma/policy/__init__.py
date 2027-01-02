@@ -48,7 +48,9 @@ class SigmaPolicy:
     *max_external_response_size* the bytes loaded from a file, an HTTP endpoint or a command.
     *max_regex_work* limits the work that the regular expressions of a processing pipeline spend
     on one rule and its queries, counted as searched characters multiplied by the size of the
-    compiled pattern. ``None`` disables a limit.
+    compiled pattern. *max_template_operations* limits the operations (loop iterations, calls,
+    filters, operators) that one rendering of a Jinja2 template may execute. ``None`` disables a
+    limit.
 
     *allow_external_sources* enables all placeholder transformations that load data from
     external sources and lifts the restriction of template paths. *allow_file_sources*,
@@ -80,6 +82,7 @@ class SigmaPolicy:
     max_format_spec_number: int | None = 1000
     max_external_response_size: int | None = 10 * 1024 * 1024
     max_regex_work: int | None = 500_000_000
+    max_template_operations: int | None = 10_000_000
     allow_file_sources: bool = False
     allow_http_sources: bool = False
     allow_command_sources: bool = False
@@ -106,6 +109,7 @@ class SigmaPolicy:
         "max_format_spec_number",
         "max_external_response_size",
         "max_regex_work",
+        "max_template_operations",
     )
 
     def with_stricter_limits(self, other: SigmaPolicy) -> SigmaPolicy:

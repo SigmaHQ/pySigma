@@ -8,8 +8,16 @@ from jinja2.exceptions import SecurityError, TemplateNotFound, UndefinedError
 
 from sigma.backends.test import TextQueryTestBackend
 from sigma.collection import SigmaCollection
-from sigma.exceptions import SigmaConfigurationError, SigmaSecurityError
+from sigma.exceptions import (
+    SigmaConfigurationError,
+    SigmaSecurityError,
+    SigmaTransformationError,
+)
+from sigma.policy import SigmaPolicy
+from sigma.processing.finalization import TemplateFinalizer
 from sigma.processing.pipeline import ProcessingPipeline
+from sigma.processing.postprocessing import QueryTemplateTransformation
+from sigma.rule import SigmaRule
 
 
 @pytest.fixture
@@ -692,3 +700,392 @@ def test_template_vars_context_keeps_autoescape(vars_pipeline, rule_collection):
     )
     pipeline = vars_pipeline(source, "{{ autoescape() }}", autoescape=True)
     assert convert(pipeline, rule_collection) == ["True"]
+
+
+# Resource limits of templates
+
+LIMITED_POLICY = SigmaPolicy(max_query_size=1000, max_template_operations=10_000)
+OPERATION_LIMITED_POLICY = SigmaPolicy(max_template_operations=10_000)
+NESTED_LISTS = (
+    "{% set a = [1,1,1,1,1,1,1,1,1,1] %}{% set b = [a,a,a,a,a,a,a,a,a,a] %}"
+    "{% set c = [b,b,b,b,b,b,b,b,b,b] %}{% set d = [c,c,c,c,c,c,c,c,c,c] %}"
+    "{% set e = [d,d,d,d,d,d,d,d,d,d] %}"
+)
+NESTED_TUPLES = NESTED_LISTS.replace("[", "(").replace("]", ")")
+
+
+def doubling(statement: str) -> str:
+    """Template that executes a statement 20 times, which doubles the string ns.a."""
+    return (
+        "{% set ns = namespace(a='A') %}{% for i in range(20) %}"
+        + statement
+        + "{% endfor %}{{ ns.a|length }}"
+    )
+
+
+def render(template: str, policy: SigmaPolicy | None = None, **parameters) -> str:
+    """Render a template as query postprocessing of a rule."""
+    pipeline = ProcessingPipeline.from_dict(
+        {"postprocessing": [{"type": "template", "template": template, **parameters}]},
+        policy=policy,
+    )
+    rules = SigmaCollection.from_yaml("""
+        title: Test Title
+        status: test
+        logsource:
+            category: test
+        detection:
+            sel:
+                fieldA: value
+            condition: sel
+    """)
+    return TextQueryTestBackend(pipeline).convert(rules)[0]
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "{{ 'A' * 100000 }}",
+        "{{ 100000 * 'A' }}",
+        "{{ ([1] * 100000)|length }}",
+        "{{ ((1, 2) * 100000)|length }}",
+        doubling("{% set ns.a = ns.a ~ ns.a %}"),
+        doubling("{% set ns.a = ns.a + ns.a %}"),
+        doubling("{% set ns.a = '%s%s' % (ns.a, ns.a) %}"),
+        doubling("{% set ns.a = '{}{}'.format(ns.a, ns.a) %}"),
+        doubling("{% set ns.a = [ns.a, ns.a]|join %}"),
+        "{% macro d(s) %}{{ s }}{{ s }}{% endmacro %}" + doubling("{% set ns.a = d(ns.a) %}"),
+        doubling("{% set ns.a %}{{ ns.a }}{{ ns.a }}{% endset %}"),
+        "{% for i in range(1000) %}" + "x" * 100 + "{% endfor %}",
+        "{% for i in range(1000) %}{% set x %}" + "x" * 100 + "{% endset %}{% endfor %}",
+        "{% for i in range(5000) %}{{ 12345678901234567890 }}{% endfor %}",
+        "{% for i in range(5000) %}{{ 1.5 }}{% endfor %}",
+        "{{ 'a'.center(100000) }}",
+        "{{ 'a'.ljust(100000) }}",
+        "{{ 'a'.rjust(100000) }}",
+        "{{ 'a'.zfill(100000) }}",
+        "{{ '\\t\\t'.expandtabs(100000) }}",
+        "{{ '\\t\\t'.expandtabs(tabsize=100000) }}",
+        "{{ 'aaaa'.replace('a', 'b' * 5000) }}",
+        "{{ 'aaaa'.replace('', 'b' * 5000) }}",
+        "{{ ('b' * 5000).join('aaaa') }}",
+        "{{ ('b' * 50).join(range(1000)|map('string')) }}",
+        "{{ 'x'|center(100000) }}",
+        "{{ 'x'|center(width=100000) }}",
+        "{{ 'a\\nb\\nc'|indent(100000) }}",
+        "{{ 'a\\nb\\nc'|indent('x' * 5000) }}",
+        "{{ 'aaaa'|replace('a', 'b' * 5000) }}",
+        "{{ range(1000)|join('b' * 20) }}",
+        "{{ range(1000)|map('string')|join('b' * 20) }}",
+        "{{ range(10)|batch(100000, 'x')|list|length }}",
+        "{{ ('a ' * 100)|wordwrap(1, wrapstring='b' * 500) }}",
+        "{{ ['a']|map('center', 100000)|list }}",
+        "{{ ('a'|attr('center'))(100000) }}",
+        "{{ '%1000d%1000d%1000d%1000d%1000d%1000d%1000d%1000d%1000d%1000d%1000d' % "
+        "(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1) }}",
+        "{% set l = [1] %}{% for i in range(20) %}{% set _ = l.extend(l) %}{% endfor %}",
+        "{% set l = [] %}{% for i in range(5000) %}{% set _ = l.append(i) %}{% endfor %}",
+        "{% set l = [] %}{% for i in range(500) %}"
+        "{% set _ = l.append([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]) %}{% endfor %}",
+        "{% set d = {} %}{% for i in range(5000) %}{% set _ = d.update({i: i}) %}{% endfor %}",
+        "{% set s = 'A' * 5000 %}{% for i in range(100) %}{% set x = s[1:] %}{% endfor %}",
+    ],
+)
+def test_template_size_limit(template):
+    with pytest.raises(SigmaTransformationError, match="size limit"):
+        render(template, LIMITED_POLICY)
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "{% for a in range(1000) %}{% for b in range(1000) %}{% endfor %}{% endfor %}",
+        "{% for i in range(1000) %}{{ range(1000)|sum }}{% endfor %}",
+        "{% for i in range(1000) %}{{ range(1000)|list|length }}{% endfor %}",
+        "{% for i in range(1000) %}{{ range(1000)|map('string')|list|length }}{% endfor %}",
+        "{% set l = range(1000)|list %}{% for i in range(1000) %}"
+        "{% if 5 in l %}{% endif %}{% endfor %}",
+        "{% set l = range(1000)|list %}{% for i in range(1000) %}{{ l.index(5) }}{% endfor %}",
+        "{% set l = range(1000)|list %}{% for i in range(1000) %}"
+        "{{ loop.changed(l) }}{% endfor %}",
+        "{% macro m() %}{% endmacro %}{% for i in range(100000) %}{{ m() }}{% endfor %}",
+        "{% for i in range(100000) %}{{ i is odd }}{% endfor %}",
+        "{% for i in range(100000) %}{{ i + 1 }}{% endfor %}",
+        "{{ [1]|slice(100000)|list|length }}",
+        NESTED_LISTS + "{{ e }}",
+        NESTED_LISTS + "{{ e|string|length }}",
+        NESTED_LISTS + "{{ e|tojson|length }}",
+        NESTED_LISTS + "{{ e|join(',')|length }}",
+        NESTED_LISTS + "{{ e|sort|length }}",
+        NESTED_LISTS + "{{ (e ~ '')|length }}",
+        NESTED_LISTS + "{{ ('%s' % [e])|length }}",
+        NESTED_LISTS + "{{ '{}'.format(e)|length }}",
+        NESTED_LISTS + "{{ '{x}'.format_map({'x': e})|length }}",
+        NESTED_LISTS + "{{ '%s'|format(e)|length }}",
+        NESTED_LISTS + "{% if e == [1] %}{% endif %}",
+        NESTED_LISTS + "{% if [1] in e %}{% endif %}",
+        NESTED_LISTS + "{{ e is eq([1]) }}",
+        NESTED_LISTS + "{{ e.count(1) }}",
+        NESTED_LISTS + "{{ [e].index(1) }}",
+        NESTED_TUPLES + "{{ {e: 1}|length }}",
+        NESTED_TUPLES + "{{ {1: 1}[e] }}",
+        NESTED_TUPLES + "{{ {1: 1}.get(e) }}",
+        NESTED_TUPLES + "{{ dict([(e, 1)])|length }}",
+    ],
+)
+def test_template_operation_limit(template):
+    with pytest.raises(SigmaTransformationError, match="limit of 10000 operations"):
+        render(template, OPERATION_LIMITED_POLICY)
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "{% macro m(n) %}{{ m(n + 1) }}{% endmacro %}{{ m(0) }}",
+        "{% for x in [1] recursive %}{{ loop(range(100000)) }}{% endfor %}",
+        "{% for x in [1] recursive %}{% for y in loop(range(100000)) %}{% endfor %}{% endfor %}",
+    ],
+)
+def test_template_recursion_limit(template):
+    with pytest.raises(SigmaTransformationError, match="recursion depth|operations"):
+        render(template, LIMITED_POLICY)
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "{{ 2 ** 100000 }}",
+        "{{ (2 ** 100000)|string|length }}",
+        "{{ 7 ** 7 ** 7 ** 7 ** 7 ** 7 }}",
+        "{% set x = 2 ** 10000 %}{{ (x * x) % 7 }}",
+        "{% set ns = namespace(x=3) %}{% for i in range(30) %}{% set ns.x = ns.x * ns.x %}"
+        "{% endfor %}",
+    ],
+)
+def test_template_integer_limit(template):
+    with pytest.raises(SigmaTransformationError, match="integer of more than"):
+        render(template)
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "{{ '%100000d' % 1 }}",
+        "{{ '%.100000f' % 1 }}",
+        "{{ '%(a)100000d' % {'a': 1} }}",
+        "{{ '%99999999999999999999999999999999999999d' % 1 }}",
+        "{{ '%*d' % (100000, 1) }}",
+        "{{ '%.*f' % (100000, 1) }}",
+        "{{ '%100000d'|format(1) }}",
+        "{{ '{:>100000}'.format(1) }}",
+        "{{ '{:>{}}'.format(1, 100000) }}",
+        "{{ '{a:>100000}'.format_map({'a': 1}) }}",
+        "{{ {'a': 1}|tojson(100000) }}",
+        "{{ {'a': 1}|tojson(indent=100000) }}",
+    ],
+)
+def test_template_format_specification_limit(template):
+    with pytest.raises(SigmaConfigurationError, match="Format specification|indentation"):
+        render(template)
+
+
+def test_template_lipsum_not_available():
+    with pytest.raises(UndefinedError, match="lipsum"):
+        render("{{ lipsum(5) }}")
+
+
+@pytest.mark.parametrize(
+    "template,error",
+    [
+        ("{{ 2 ** 100000 }}", "integer of more than"),
+        ("{{ 'x'|center(2000000) }}", "size limit"),
+        ("{{ ('x'|center(2000000))|length }}", "size limit"),
+        ("{{ 'x' * 2000000 }}", "size limit"),
+        ("{% set x = 'x'|center(2000000) %}", "size limit"),
+        ("{% if 'x'|center(2000000) is string %}{% endif %}", "size limit"),
+        ("{% autoescape 'x'|center(2000000) %}{% endautoescape %}", "size limit"),
+        (
+            "{% for a in range(1000) %}{% for b in range(1000) %}{% endfor %}{% endfor %}",
+            "operations",
+        ),
+    ],
+)
+def test_template_not_evaluated_when_loaded(template, error):
+    # Jinja2 evaluates constant expressions when it compiles a template by default. That would
+    # take place before any limit applies and the result would not be counted as created value.
+    pipeline = ProcessingPipeline.from_dict(
+        {
+            "postprocessing": [{"type": "template", "template": template}],
+            "finalizers": [{"type": "template", "template": template}],
+        },
+        policy=LIMITED_POLICY,
+    )
+    transformation = pipeline.postprocessing_items[0].transformation
+    assert transformation.j2template.environment.budget is None
+    rules = SigmaCollection.from_yaml("""
+        title: Test Title
+        status: test
+        logsource:
+            category: test
+        detection:
+            sel:
+                fieldA: value
+            condition: sel
+    """)
+    with pytest.raises(SigmaTransformationError, match=error):
+        TextQueryTestBackend(pipeline).convert(rules)
+    assert transformation.j2template.environment.budget is None
+
+
+@pytest.mark.parametrize(
+    "template,expected",
+    [
+        (
+            "{% for x in [1, 2, 3] %}{{ loop.index }}/{{ loop.length }}"
+            "{% if not loop.last %},{% endif %}{% endfor %}",
+            "1/3,2/3,3/3",
+        ),
+        ("{% for x in [1, 2, 3]|map('string') %}{{ loop.revindex }}{% endfor %}", "321"),
+        ("{% for x in 'abc' if x != 'b' %}{{ x }}{% else %}-{% endfor %}", "ac"),
+        ("{% for x in [] %}{{ x }}{% else %}empty{% endfor %}", "empty"),
+        ("{% for x in undefined_name %}{{ x }}{% else %}empty{% endfor %}", "empty"),
+        (
+            "{% for x in [[1, [2]], [3]] recursive %}{% if x is iterable %}({{ loop(x) }})"
+            "{% else %}{{ x }}{% endif %}{% endfor %}",
+            "(1(2))(3)",
+        ),
+        ("{% for k, v in {'a': 1, 'b': 2}.items() %}{{ k }}={{ v }};{% endfor %}", "a=1;b=2;"),
+        ("{% for x in [3, 1] %}{{ loop.cycle('a', 'b') }}{{ loop.previtem }}{% endfor %}", "ab3"),
+        (
+            "{{ '%05d' % 42 }}|{{ '{:>5}'.format('a') }}|{{ '%s-%s'|format('a', 'b') }}|"
+            "{{ '{a}'.format_map({'a': 1}) }}|{{ '100%% %d' % 5 }}|{{ '%(a)s' % {'a': 'x'} }}",
+            "00042|    a|a-b|1|100% 5|x",
+        ),
+        (
+            "{{ 2 ** 10 }}|{{ 7 // 2 }}|{{ 7 % 3 }}|{{ 'ab' * 2 }}|{{ [1] + [2] }}|{{ 1.5 * 2 }}|"
+            "{{ 'a' ~ 1 ~ none }}|{{ 7 / 2 }}|{{ 5 - 7 }}|{{ 2 ** -1 }}|{{ 0 ** 100000 }}|"
+            "{{ 2.0 ** 0.5 > 1.4 }}|{{ '' * 1000000000 }}",
+            "1024|3|1|abab|[1, 2]|3.0|a1None|3.5|-2|0.5|0|True|",
+        ),
+        (
+            "{{ 'abcdef'[1:3] }}|{{ [1, 2, 3][::-1] }}|{{ 1 < 2 <= 2 }}|{{ 'a' in 'abc' }}|"
+            "{{ (1, 2)[0] }}|{{ {'a': {'b': 2}}.a.b }}|{{ 'x' not in ['y'] }}|"
+            "{% set k = 'a' %}{{ {k: 1, (1, 2): 2}[k] }}|{{ {(1, 2): 3}[(1, 2)] }}|"
+            "{{ dict([('a', 4)], b=5) }}",
+            "bc|[3, 2, 1]|True|True|1|2|True|1|3|{'a': 4, 'b': 5}",
+        ),
+        (
+            "{% set l = [] %}{% for i in range(3) %}{% set _ = l.append(i) %}{% endfor %}"
+            "{% set _ = l.extend(range(3, 5)|map('int')) %}{{ l }}{{ ','.join(l|map('string')) }}",
+            "[0, 1, 2, 3, 4]0,1,2,3,4",
+        ),
+        (
+            "{{ 'a b'|center(7) }}|{{ 'x\\ny'|indent(2) }}|{{ [3, 1, 2]|sort|join(',') }}|"
+            "{{ {'a': 1}|tojson(2) }}|{{ 'abc'|replace('b', 'x') }}|"
+            "{{ [1, 2, 3, 4]|batch(3, 0)|list }}|{{ [1, 2, 3]|slice(2)|list }}|"
+            "{{ 'a-b'.split('-')|first }}|{{ [1, 2]|length }}|{{ 'ab'|list }}|{{ x|default('d') }}",
+            '  a b  |x\n  y|1,2,3|{\n  "a": 1\n}|axc|[[1, 2, 3], [4, 0, 0]]|[[1, 2], [3]]|'
+            "a|2|['a', 'b']|d",
+        ),
+        (
+            "{{ 1 is odd }}|{{ none is none }}|{{ 'a' is in ['a'] }}|{{ x is defined }}|"
+            "{{ 4 is divisibleby 2 }}|{{ [1, 2, 3]|select('odd')|list }}|"
+            "{{ [{'a': 1}, {'a': 2}]|selectattr('a', 'eq', 2)|map(attribute='a')|first }}",
+            "True|True|True|False|True|[1, 3]|2",
+        ),
+        (
+            "{% macro m(a, b='x') %}{{ a }}{{ b }}{{ caller() if caller else '' }}{% endmacro %}"
+            "{{ m(1) }}{% call m(2, b='y') %}!{% endcall %}"
+            "{% filter upper %}abc{% endfilter %}{% set s %}x{{ 1 }}{% endset %}{{ s }}",
+            "1x2y!ABCx1",
+        ),
+        (
+            "{{ rule.title }}|{{ query }}|{{ rule.tags }}|{{ rule.level }}",
+            'Test Title|mappedA="value"|[]|None',
+        ),
+    ],
+)
+def test_template_limits_keep_template_features(template, expected):
+    assert render(template) == expected
+    assert render(template, SigmaPolicy(max_template_operations=None, max_query_size=None)) == (
+        expected
+    )
+
+
+def test_template_limits_keep_autoescape():
+    template = "{{ '<b>' }}|{{ '<b>'|safe }}|{{ '<' ~ '>' }}|{{ ['<'] }}|{{ '{}'.format('<') }}"
+    assert render(template, autoescape=True) == ("&lt;b&gt;|<b>|&lt;&gt;|[&#39;&lt;&#39;]|&lt;")
+    assert render(template) == "<b>|<b>|<>|['<']|<"
+
+
+def test_template_limits_large_finalizer_output():
+    # A template that processes many queries in the usual way stays far below the limits.
+    finalizer = TemplateFinalizer(
+        "{% macro line(query, number) %}{{ number }}/{{ queries|length }}: "
+        "{{ query|upper|trim }}{% endmacro %}"
+        "{% for query in queries %}{{ line(query, loop.index) }}\n{% endfor %}"
+        "{{ queries|join(' OR ')|length }}"
+    )
+    finalizer.set_pipeline(ProcessingPipeline())
+    queries = [f"field{i}=value{i}" * 10 for i in range(20_000)]
+    lines = finalizer.apply(queries).splitlines()
+    assert len(lines) == 20_001
+    assert lines[0] == "1/20000: " + queries[0].upper()
+    assert lines[-1] == str(sum(map(len, queries)) + 4 * 19_999)
+
+
+def test_template_limits_disabled_by_policy():
+    loops = "{% for a in range(300) %}{% for b in range(300) %}{% endfor %}{% endfor %}ok"
+    with pytest.raises(SigmaTransformationError, match="operations"):
+        render(loops, LIMITED_POLICY)
+    assert render(loops, SigmaPolicy(max_template_operations=None)) == "ok"
+    assert render(loops) == "ok"
+
+    large = "{{ ('A' * 200000)|length }}"
+    with pytest.raises(SigmaTransformationError, match="size limit"):
+        render(large, LIMITED_POLICY)
+    assert render(large, SigmaPolicy(max_query_size=None)) == "200000"
+    assert render(large) == "200000"
+
+
+def test_template_finalizer_size_limit_from_output_size(rule_collection):
+    def finalize(policy):
+        pipeline = ProcessingPipeline.from_dict(
+            {"finalizers": [{"type": "template", "template": "{{ ('A' * 20000)|length }}"}]},
+            policy=policy,
+        )
+        return convert(pipeline, rule_collection)
+
+    assert finalize(SigmaPolicy(max_query_size=100)) == "20000"
+    with pytest.raises(SigmaTransformationError, match="size limit"):
+        finalize(SigmaPolicy(max_output_size=1000))
+
+
+def test_template_budget_is_per_rendering():
+    # Each query gets the whole budget, it isn't used up by the queries before.
+    template = "{% for i in range(6000) %}{% endfor %}{{ query }}"
+    pipeline = ProcessingPipeline.from_dict(
+        {"postprocessing": [{"type": "template", "template": template}]}, policy=LIMITED_POLICY
+    )
+    transformation = pipeline.postprocessing_items[0].transformation
+    rule = SigmaRule.from_yaml("""
+        title: Test
+        status: test
+        logsource:
+            category: test
+        detection:
+            sel:
+                field: value
+            condition: sel
+    """)
+    assert [transformation.apply(rule, f"query{i}") for i in range(3)] == [
+        "query0",
+        "query1",
+        "query2",
+    ]
+
+
+def test_template_environment_without_rendering_budget():
+    # Code that uses the template object directly is not limited.
+    transformation = QueryTemplateTransformation("{{ ('A' * 200000)|center(300000)|length }}")
+    assert transformation.j2template.render() == "300000"

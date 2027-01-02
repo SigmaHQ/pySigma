@@ -13,6 +13,7 @@ from sigma.processing.transformations import Transformation
 from sigma.rule import SigmaRule
 
 if TYPE_CHECKING:
+    from sigma.policy import SigmaPolicy
     from sigma.policy.regex_engine import RegexEngine
     from sigma.processing.pipeline import QueryPostprocessingItem, ProcessingPipeline
 
@@ -123,6 +124,9 @@ class QueryTemplateTransformation(QueryPostprocessingTransformation, TemplateBas
     if *vars* is given, it should point to a Python file containing helper functions and variables
     to be made available in the Jinja2 template context. See TemplateBase for details on the format.
     """
+
+    def _template_size_limit(self, policy: "SigmaPolicy") -> int | None:
+        return policy.max_query_size
 
     def apply(self, rule: SigmaRule | SigmaCorrelationRule, query: Any) -> Any:
         super().apply(rule, query)

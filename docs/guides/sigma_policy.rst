@@ -213,6 +213,16 @@ Settings
    worst case and is far above what the rules of the SigmaHQ repository need. ``None`` disables the
    limit. The value must be a positive integer or ``None``. Applies to the policy of the pipeline.
 
+``max_template_operations``
+   Maximum number of operations that one rendering of a Jinja2 template (``template`` query
+   postprocessing and finalizer) may execute. Loop iterations, calls of functions, macros and
+   methods, filters, tests and operators count as operation, and additionally one operation is
+   counted for each item of a list or 1,024 characters of a string they process. Defaults to
+   10,000,000, which bounds a rendering to some seconds and allows a finalizer template to process
+   the queries of very large rule sets. ``None`` disables the limit. The value must be a positive
+   integer or ``None``. Applies to the policy of the pipeline. See :doc:`processing_pipelines` for
+   the other limits of templates.
+
 ``max_correlation_query_length``
    Maximum total length in characters of the converted queries of the rules that a correlation
    rule references. Defaults to 10,000,000. ``None`` disables the limit. The value must be a

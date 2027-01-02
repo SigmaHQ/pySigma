@@ -26,3 +26,10 @@ Template Data
 .. automodule:: sigma.processing.template_data
    :members:
    :show-inheritance:
+
+Template Sandbox
+----------------
+
+.. automodule:: sigma.processing.template_sandbox
+   :members: LimitedSandboxedEnvironment, TemplateBudget
+   :show-inheritance:

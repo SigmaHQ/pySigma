@@ -19,6 +19,11 @@ from sigma.exceptions import (
     SigmaSecurityError,
     SigmaTransformationError,
 )
+from sigma.processing.template_sandbox import (
+    CHARACTER_BUDGET_FACTOR,
+    LimitedSandboxedEnvironment,
+    TemplateBudget,
+)
 
 if TYPE_CHECKING:
     from sigma.policy import SigmaPolicy
@@ -226,6 +231,14 @@ class TemplateBase:
     are never accessible from a template. In addition, templates are rendered in the Jinja2
     sandbox, which denies the access to internal attributes of the data.
 
+    The resources a template consumes are limited, see
+    :mod:`sigma.processing.template_sandbox`: one rendering may execute at most
+    ``SigmaPolicy.max_template_operations`` operations and create at most ten times the
+    characters that its result is allowed to have (``max_query_size`` or ``max_output_size`` of
+    the policy). Nothing is evaluated when the template is loaded. These limits mitigate
+    templates that consume excessive CPU time or memory, but they are not a complete protection.
+    The ``lipsum`` function of Jinja2 is not available.
+
     The exports of an opted-in vars file are restricted in the same way: templates can call
     exported functions, but get only plain data as their result. The functions get copies of the
     arguments, and macros passed as arguments receive only plain data. Exported values are
@@ -257,7 +270,7 @@ class TemplateBase:
     restrict_template_path: bool = False
 
     def __post_init__(self) -> None:
-        env = SandboxedEnvironment(autoescape=self.autoescape)
+        env = LimitedSandboxedEnvironment(autoescape=self.autoescape)
         if self.path is None:
             self.j2template = env.from_string(self.template)
         else:
@@ -282,13 +295,53 @@ class TemplateBase:
                 {name: _export_to_template(name, value) for name, value in custom_vars.items()}
             )
 
+    def _template_policy(self) -> "SigmaPolicy":
+        """Policy that limits the rendering: the one of the pipeline, else the own one or the
+        global default."""
+        from sigma.policy import default_policy
+
+        pipeline = getattr(self, "_pipeline", None)
+        if pipeline is not None:
+            policy: "SigmaPolicy" = pipeline.resolve_policy()
+            return policy
+        return self.policy or default_policy
+
+    def _template_size_limit(self, policy: "SigmaPolicy") -> int | None:
+        """Size limit of the result of the template. Overridden by the classes that know what
+        the template is used for."""
+        return policy.max_output_size
+
     def render_template(self, **variables: Any) -> str:
         """Render the template with *variables* converted into plain data."""
         from sigma.processing.template_data import to_template_data
 
-        return self.j2template.render(
-            {name: to_template_data(value) for name, value in variables.items()}
+        policy = self._template_policy()
+        size_limit = self._template_size_limit(policy)
+        template_environment = self.j2template.environment
+        environment = (
+            template_environment
+            if isinstance(template_environment, LimitedSandboxedEnvironment)
+            else None
         )
+        if environment is not None:
+            previous_budget = environment.budget
+            environment.budget = TemplateBudget(
+                max_operations=policy.max_template_operations,
+                max_characters=(
+                    None if size_limit is None else size_limit * CHARACTER_BUDGET_FACTOR
+                ),
+                max_format_spec_number=policy.max_format_spec_number,
+                max_json_indent=policy.max_json_indent,
+            )
+        try:
+            return self.j2template.render(
+                {name: to_template_data(value) for name, value in variables.items()}
+            )
+        except RecursionError as e:
+            raise SigmaTransformationError("Template exceeds the maximum recursion depth.") from e
+        finally:
+            if environment is not None:
+                environment.budget = previous_budget
 
     def _check_template_path(self, path: str) -> None:
         """Template directories from untrusted pipeline definitions must reside below one of the

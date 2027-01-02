@@ -739,6 +739,26 @@ trusted source than the ``vars`` file:
 * Modules and classes can't be exported and cause a ``SigmaSecurityError``. Export a function that
   returns the required data instead.
 
+The resources that a ``template`` consumes are limited, so that a template from a pipeline can't
+block the conversion or exhaust the memory:
+
+* Nothing is evaluated when the pipeline is loaded, also not constant expressions.
+* One rendering may execute at most ``max_template_operations`` operations of the policy (see
+  :doc:`sigma_policy`). Loop iterations, calls, filters, tests and operators are counted, the
+  processing of long lists and strings with a higher weight.
+* One rendering may create at most ten times the characters its result is allowed to have
+  (``max_query_size`` for postprocessing, ``max_output_size`` for finalizers), as output and in
+  intermediate values.
+* Integers are limited to 16,384 bits, the widths and precisions of format specifications to
+  ``max_format_spec_number`` and the indentation of the ``tojson`` filter to ``max_json_indent``.
+  A variable width like in ``'%*d'`` is not allowed.
+* The ``lipsum`` function of Jinja2 is not available.
+
+A template that exceeds a limit fails with a ``SigmaTransformationError`` or
+``SigmaConfigurationError``. These limits make it much harder to misuse a template, but they are
+not a complete protection against a template that is written to waste resources. Don't use
+pipelines with templates from sources that you don't trust at all.
+
 Complete YAML Example
 ---------------------
 

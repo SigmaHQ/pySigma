@@ -72,6 +72,9 @@ class HashesFieldsDetectionItemTransformation(DetectionItemTransformation):
     with AND if the original item has either ``all`` or ``neq``, and with OR again if it has both.
     Other modifiers, like ``contains``, are dropped because the new fields contain only the hash.
 
+    A value can contain multiple hashes, e.g. ``SHA1=...,MD5=...``. They describe the same file, so
+    all of them must match.
+
     Example:
         Input:
             Hashes:
@@ -87,6 +90,8 @@ class HashesFieldsDetectionItemTransformation(DetectionItemTransformation):
     drop_algo_prefix: bool = False
     field_to_parse: list[str] = field(default_factory=lambda: ["Hashes", "Hash"])
     hash_lengths: ClassVar[dict[int, str]] = {32: "MD5", 40: "SHA1", 64: "SHA256", 128: "SHA512"}
+    # comma or wildcard between two hashes of one value
+    hash_separator: ClassVar[re.Pattern[str]] = re.compile(r",|\*(?=\w+[=|])")
     carried_modifiers: ClassVar[tuple[type[SigmaModifier[Any, Any]], ...]] = (
         SigmaAllModifier,
         SigmaNegateModifier,
@@ -119,14 +124,22 @@ class HashesFieldsDetectionItemTransformation(DetectionItemTransformation):
             values = detection_item.value
             if not isinstance(values, list):
                 values = [values]
-            algo_dict = self._parse_hash_values(cast(list[SigmaString], values))
+            algo_dict: dict[str, list[str]] = defaultdict(list)
+            combined: list[dict[str, list[str]]] = []  # values with hashes for multiple fields
+            for value in cast(list[SigmaString], values):
+                hashes = self._parse_hash_values([value])
+                if len(hashes) > 1:
+                    combined.append(hashes)
+                else:
+                    for field_name, hash_values in hashes.items():
+                        algo_dict[field_name].extend(hash_values)
 
-            if not algo_dict:
+            if not algo_dict and not combined:
                 raise SigmaValueError(
                     f"No valid hash algorithm found in Hashes field. Please use one of the following: {', '.join(self.valid_hash_algos)}"
                 )
 
-            return self._create_new_detection_items(algo_dict, detection_item)
+            return self._create_new_detection_items(algo_dict, detection_item, combined)
         else:
             return None
 
@@ -143,10 +156,11 @@ class HashesFieldsDetectionItemTransformation(DetectionItemTransformation):
         algo_dict = defaultdict(list)
 
         for value in values:
-            hash_algo, hash_value = self._extract_hash_algo_and_value(value.to_plain())
-            if hash_algo:
-                field_name = self._get_field_name(hash_algo)
-                algo_dict[field_name].append(hash_value)
+            for part in self.hash_separator.split(value.to_plain()):
+                hash_algo, hash_value = self._extract_hash_algo_and_value(part.strip())
+                if hash_algo:
+                    field_name = self._get_field_name(hash_algo)
+                    algo_dict[field_name].append(hash_value)
 
         return algo_dict
 
@@ -196,7 +210,10 @@ class HashesFieldsDetectionItemTransformation(DetectionItemTransformation):
         return f"{self.field_prefix}{'' if self.drop_algo_prefix else hash_algo}"
 
     def _create_new_detection_items(
-        self, algo_dict: dict[str, list[str]], detection_item: SigmaDetectionItem
+        self,
+        algo_dict: dict[str, list[str]],
+        detection_item: SigmaDetectionItem,
+        combined: list[dict[str, list[str]]] | None = None,
     ) -> SigmaDetection:
         """
         Creates new detection items based on the parsed hash values.
@@ -204,6 +221,8 @@ class HashesFieldsDetectionItemTransformation(DetectionItemTransformation):
         Args:
             algo_dict (dict[str, list[str]]): A dictionary mapping field names to lists of hash values.
             detection_item (SigmaDetectionItem): The original detection item whose modifiers are carried over.
+            combined (list[dict[str, list[str]]] | None): One such dictionary for each value that contains
+                hashes for multiple fields.
 
         Returns:
             SigmaDetection: A new SigmaDetection object containing the created detection items.
@@ -217,18 +236,32 @@ class HashesFieldsDetectionItemTransformation(DetectionItemTransformation):
             if (SigmaAllModifier in modifiers) != (SigmaNegateModifier in modifiers)
             else ConditionOR
         )
-        return SigmaDetection(
-            detection_items=[
+
+        def create_items(
+            hashes: dict[str, list[str]],
+        ) -> list[SigmaDetectionItem | SigmaDetection]:
+            return [
                 SigmaDetectionItem(
                     field=k if k != "keyword" else None,
                     modifiers=list(modifiers),
                     value=[SigmaString(x) for x in v],
                 )
-                for k, v in algo_dict.items()
+                for k, v in hashes.items()
                 if k
-            ],
-            item_linking=item_linking,
+            ]
+
+        # All hashes of a combined value must match, so with neq one different hash is enough.
+        combined_linking: type[ConditionAND | ConditionOR] = (
+            ConditionOR if SigmaNegateModifier in modifiers else ConditionAND
         )
+        detection_items = create_items(algo_dict)
+        if combined:  # to_dict() doesn't support a mix of detections and detection items
+            detection_items = [SigmaDetection(detection_items=[item]) for item in detection_items]
+            detection_items += [
+                SigmaDetection(detection_items=create_items(hashes), item_linking=combined_linking)
+                for hashes in combined
+            ]
+        return SigmaDetection(detection_items=detection_items, item_linking=item_linking)
 
 
 @dataclass

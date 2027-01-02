@@ -60,9 +60,8 @@ PyPI package name, optionally with extras that are installed together with the p
 ``pySigma-backend-example[engine]``), or a URL like ``git+https://...``. For PyPI packages,
 pySigma determines the newest plugin release that is compatible with the installed pySigma version
 from the package metadata on PyPI and installs it including the extras. For plugins that are not
-installed from PyPI, compatibility is checked with the ``pysigma-version`` attribute from the
-directory. Attributes unknown to the installed pySigma version are ignored when the directory is
-parsed.
+installed from PyPI, the compatibility can't be determined and ``is_compatible()`` returns ``None``.
+Attributes unknown to the installed pySigma version are ignored when the directory is parsed.
 
 Using Pipeline Resolvers
 ^^^^^^^^^^^^^^^^^^^^^^^^

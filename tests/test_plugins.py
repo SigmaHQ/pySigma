@@ -16,7 +16,7 @@ from sigma.plugins import (
 from sigma.backends.test import TextQueryTestBackend, MandatoryPipelineTestBackend
 from sigma.pipelines.test import dummy_test_pipeline
 import importlib.metadata
-from packaging.specifiers import Specifier, SpecifierSet
+from packaging.specifiers import SpecifierSet
 import pytest
 import requests
 import json
@@ -98,7 +98,6 @@ def sigma_plugin_dict():
         "project_url": "https://github.com/SigmaHQ/pySigma-backend-splunk",
         "report_issue_url": "https://github.com/SigmaHQ/pySigma-backend-splunk/issues/new",
         "state": "testing",
-        "pysigma_version": ">=2.0.0",
         "capabilities": [
             "event_count_correlation_conversion",
             "value_count_correlation_conversion",
@@ -117,7 +116,6 @@ def sigma_plugin():
         project_url="https://github.com/SigmaHQ/pySigma-backend-splunk",
         report_issue_url="https://github.com/SigmaHQ/pySigma-backend-splunk/issues/new",
         state=SigmaPluginState.TESTING,
-        pysigma_version=Specifier(">=2.0.0"),
         capabilities={
             SigmaPluginCapability.EVENT_COUNT_CORRELATION_CONVERSION,
             SigmaPluginCapability.VALUE_COUNT_CORRELATION_CONVERSION,
@@ -129,23 +127,15 @@ def test_sigma_plugin_from_dict(sigma_plugin, sigma_plugin_dict):
     assert SigmaPlugin.from_dict(sigma_plugin_dict) == sigma_plugin
 
 
+def test_sigma_plugin_from_dict_ignores_legacy_pysigma_version(sigma_plugin, sigma_plugin_dict):
+    sigma_plugin_dict["pysigma-version"] = ">=2.0.0"
+    assert SigmaPlugin.from_dict(sigma_plugin_dict) == sigma_plugin
+
+
 def test_sigma_plugin_from_dict_without_capabilities(monkeypatch, sigma_plugin, sigma_plugin_dict):
     monkeypatch.delitem(sigma_plugin_dict, "capabilities")
     monkeypatch.setattr(sigma_plugin, "capabilities", set())
     assert SigmaPlugin.from_dict(sigma_plugin_dict) == sigma_plugin
-
-
-def test_sigma_plugin_version_compatible(sigma_plugin):
-    pysigma_version = importlib.metadata.version("pysigma")
-    sigma_plugin.pysigma_version = Specifier(
-        "~=" + (".".join(pysigma_version.split(".")[:-1] + ["0"]))
-    )
-    assert sigma_plugin.is_compatible(directory_version=True)
-
-
-def test_sigma_plugin_version_incompatible(sigma_plugin):
-    sigma_plugin.pysigma_version = Specifier("<=0.1.0")
-    assert not sigma_plugin.is_compatible(directory_version=True)
 
 
 def test_sigma_plugin_version_unknown(sigma_plugin, monkeypatch):
@@ -153,7 +143,6 @@ def test_sigma_plugin_version_unknown(sigma_plugin, monkeypatch):
         raise importlib.metadata.PackageNotFoundError
 
     monkeypatch.setattr("importlib.metadata.version", version_replacement)
-    sigma_plugin.pysigma_version = Specifier("<=0.1.0")
     assert sigma_plugin.is_compatible() is None
 
 
@@ -281,14 +270,8 @@ def test_sigma_plugin_git_package_no_pypi_lookup(git_sigma_plugin):
     assert git_sigma_plugin.pysigma_version_from_pypi() is None
 
 
-def test_sigma_plugin_git_package_compatible(git_sigma_plugin):
-    git_sigma_plugin.pysigma_version = Specifier(">=0.1.0")
-    assert git_sigma_plugin.is_compatible() is True
-
-
-def test_sigma_plugin_git_package_incompatible(git_sigma_plugin):
-    git_sigma_plugin.pysigma_version = Specifier("<=0.1.0")
-    assert git_sigma_plugin.is_compatible() is False
+def test_sigma_plugin_git_package_compatibility_unknown(git_sigma_plugin):
+    assert git_sigma_plugin.is_compatible() is None
 
 
 def test_sigma_plugin_git_package_install(git_sigma_plugin, pip_commands):
@@ -571,7 +554,6 @@ def test_sigma_plugin_directory_get_plugins_compatible(
     sigma_plugin_dict_incompatible["id"] = "incompatible"
     sigma_plugin_dict_incompatible["package"] = "pySigma-backend-test"
     sigma_plugin_dict_incompatible["description"] = "Incompatible plugin"
-    sigma_plugin_dict_incompatible["pysigma_version"] = "<0.1.0"
 
     sigma_plugin = SigmaPlugin.from_dict(sigma_plugin_dict_incompatible)
     plugin_directory.register_plugin(sigma_plugin)

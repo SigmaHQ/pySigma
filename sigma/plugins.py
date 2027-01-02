@@ -13,7 +13,7 @@ from typing import Callable, Any, Optional, get_type_hints
 from uuid import UUID
 import requests
 from packaging.version import Version, InvalidVersion
-from packaging.specifiers import Specifier, SpecifierSet
+from packaging.specifiers import SpecifierSet
 from packaging.requirements import Requirement, InvalidRequirement
 import warnings
 
@@ -300,7 +300,6 @@ class SigmaPlugin:
     project_url: str
     report_issue_url: str
     state: SigmaPluginState
-    pysigma_version: Specifier  # TODO: deprecated, should be removed in future major release.
     capabilities: set[SigmaPluginCapability] = field(default_factory=set)
 
     @classmethod
@@ -309,12 +308,12 @@ class SigmaPlugin:
         from the JSON format linked above."""
         field_names = {f.name for f in fields(cls)}
         # Unknown attributes are ignored, so that future additions to the directory format don't
-        # break the parsing of the whole directory.
+        # break the parsing of the whole directory. This includes the unused static pysigma-version
+        # of the directory format v1.
         kwargs = {
             k.replace("-", "_"): v for k, v in d.items() if k.replace("-", "_") in field_names
         }
         kwargs["uuid"] = UUID(kwargs["uuid"])
-        kwargs["pysigma_version"] = Specifier(kwargs["pysigma_version"])
         kwargs["type"] = SigmaPluginType[kwargs["type"].upper()]
         kwargs["state"] = SigmaPluginState[kwargs["state"].upper()]
         kwargs["capabilities"] = {
@@ -358,41 +357,28 @@ class SigmaPlugin:
         requirement = self.requirement
         return requirement is not None and requirement.url is None
 
-    def is_compatible(self, directory_version: bool = False) -> bool | None:
+    def is_compatible(self) -> bool | None:
         """Checks if the plugin is compatible with the current pySigma version.
 
-        By default, this method checks PyPI to find if any compatible plugin version exists
-        for the current pySigma version. If directory_version is True, it falls back to
-        checking the pySigma version specifier from the plugin directory. This fallback is
-        always used for plugins that are not installed from PyPI (e.g. from Git repositories),
-        because their compatibility can't be determined from PyPI.
-
-        Args:
-            directory_version: If True, uses the pySigma version specifier from the plugin
-                directory instead of checking PyPI for compatible versions. Because the static
-                pySigma version information in the plugin directory is deprecated, this argument
-                only exists for backwards compatibility and will be removed in future major release.
+        This method checks PyPI to find if any compatible plugin version exists for the current
+        pySigma version. The compatibility of plugins that are not installed from PyPI (e.g. from
+        Git repositories) can't be determined.
 
         Returns:
-            True if compatible, False if incompatible, None if current version can't be
-            determined (e.g. if pySigma was not installed as package).
+            True if compatible, False if incompatible, None if the compatibility can't be
+            determined (e.g. if pySigma was not installed as package or the plugin is not installed
+            from PyPI).
         """
-        if directory_version or not self.is_pypi_package():
-            # Old behavior: check against directory's pysigma_version specifier
-            try:
-                pysigma_version = Version(importlib.metadata.version("pysigma"))
-                return pysigma_version in self.pysigma_version
-            except importlib.metadata.PackageNotFoundError:
-                return None
-        else:
-            # New behavior: check if a compatible version exists on PyPI
-            try:
-                Version(importlib.metadata.version("pysigma"))
-            except importlib.metadata.PackageNotFoundError:
-                return None
+        try:
+            Version(importlib.metadata.version("pysigma"))
+        except importlib.metadata.PackageNotFoundError:
+            return None
 
-            compatible_version = self.find_compatible_version()
-            return compatible_version is not None
+        if not self.is_pypi_package():
+            return None
+
+        compatible_version = self.find_compatible_version()
+        return compatible_version is not None
 
     def is_installed(self) -> bool:
         # pip is started with -P (here and below) so that modules in the current working

@@ -120,6 +120,8 @@ If ``raw`` is omitted, the matcher falls back to a JSON serialisation of ``data`
 searches. The values in it are not escaped, so keywords with backslashes, quotes or non-ASCII
 characters are found.
 
+Numeric keywords, e.g. ``- 4625``, are searched as text like string keywords.
+
 Keyword searches are case-insensitive by default. Use a field-less ``|cased`` item to search
 case-sensitively, including when the value contains wildcards:
 

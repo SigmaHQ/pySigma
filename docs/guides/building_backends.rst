@@ -375,16 +375,17 @@ For complex cases where class variables aren't sufficient, override the conversi
 .. code-block:: python
 
    from sigma.conditions import ConditionFieldEqualsValueExpression
+   from sigma.conversion.state import ConversionState
    from sigma.types import SigmaString, SigmaRegularExpression
 
    class MyBackend(TextQueryBackend):
-       def convert_condition_field_eq_value_str(
+       def convert_condition_field_eq_val_str(
            self,
            cond: ConditionFieldEqualsValueExpression,
            state: ConversionState,
        ) -> str:
            """Custom string value conversion."""
-           field = self.escape_and_quote_value(cond.field)
+           field = self.escape_and_quote_field(cond.field)
            value = cond.value
            if value.contains_special():
                # Handle wildcard values

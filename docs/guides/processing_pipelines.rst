@@ -902,3 +902,8 @@ Additionally, the backend automatically sets these pipeline variables:
 * ``backend``: Name of the current backend.
 * ``output_format``: Current output format.
 * ``backend_<option>``: Backend options passed by the user.
+
+These variables are not available to rules by default: the ``value_placeholders`` transformation
+only replaces a placeholder like ``%backend_<option>%`` if its name is listed in the ``include``
+parameter of the transformation. Otherwise a rule could read backend options, which might contain
+sensitive values, by simply using the placeholder.

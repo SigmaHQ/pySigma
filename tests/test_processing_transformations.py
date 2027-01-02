@@ -2008,6 +2008,68 @@ def test_valuelist_placeholders_missing(sigma_rule_placeholders_simple: SigmaRul
         transformation.apply(sigma_rule_placeholders_simple)
 
 
+BACKEND_VARIABLE_RULE = """
+    title: Test
+    status: test
+    logsource:
+        category: test
+    detection:
+        sel:
+            field|expand: "%{name}%"
+        condition: sel
+"""
+
+
+@pytest.mark.parametrize("name", ["backend", "output_format", "backend_token", "backend_"])
+@pytest.mark.parametrize(
+    "parameters", [{}, {"exclude": ["other"]}], ids=["unrestricted", "exclude"]
+)
+def test_valuelist_placeholders_backend_variable_refused(name, parameters):
+    rule = SigmaRule.from_yaml(BACKEND_VARIABLE_RULE.format(name=name))
+    transformation = ValueListPlaceholderTransformation(**parameters)
+    transformation.set_pipeline(ProcessingPipeline([], vars={name: "secret"}))
+    with pytest.raises(SigmaValueError, match="set by the backend"):
+        transformation.apply(rule)
+
+
+@pytest.mark.parametrize("name", ["backend", "output_format", "backend_token"])
+def test_valuelist_placeholders_backend_variable_included(name):
+    rule = SigmaRule.from_yaml(BACKEND_VARIABLE_RULE.format(name=name))
+    transformation = ValueListPlaceholderTransformation(include=[name])
+    transformation.set_pipeline(ProcessingPipeline([], vars={name: "value"}))
+    transformation.apply(rule)
+    assert rule.detection.detections["sel"].detection_items[0].value == [SigmaString("value")]
+
+
+def test_valuelist_placeholders_backend_variable_not_included():
+    # A placeholder that is not included stays in the value for following transformations.
+    rule = SigmaRule.from_yaml(BACKEND_VARIABLE_RULE.format(name="backend_token"))
+    transformation = ValueListPlaceholderTransformation(include=["other"])
+    transformation.set_pipeline(ProcessingPipeline([], vars={"backend_token": "secret"}))
+    transformation.apply(rule)
+    value = rule.detection.detections["sel"].detection_items[0].value[0]
+    assert value.contains_placeholder()
+
+
+def test_valuelist_placeholders_backend_option_from_rule():
+    # A rule must not be able to read the options that were passed to the backend.
+    backend = TextQueryTestBackend(
+        ProcessingPipeline([ProcessingItem(ValueListPlaceholderTransformation())]),
+        token="secret",
+    )
+    rule = SigmaCollection.from_yaml(BACKEND_VARIABLE_RULE.format(name="backend_token"))
+    with pytest.raises(SigmaValueError, match="set by the backend"):
+        backend.convert(rule)
+
+
+def test_valuelist_placeholders_similar_variable_names():
+    rule = SigmaRule.from_yaml(BACKEND_VARIABLE_RULE.format(name="backends"))
+    transformation = ValueListPlaceholderTransformation()
+    transformation.set_pipeline(ProcessingPipeline([], vars={"backends": "value"}))
+    transformation.apply(rule)
+    assert rule.detection.detections["sel"].detection_items[0].value == [SigmaString("value")]
+
+
 def test_valuelist_placeholders_wrong_type(sigma_rule_placeholders_simple: SigmaRule):
     transformation = ValueListPlaceholderTransformation()
     pipeline = ProcessingPipeline(vars={"var1": None})

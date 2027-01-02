@@ -2004,6 +2004,43 @@ def test_sigmarule_fromyaml_duplicate_key():
         """)
 
 
+@pytest.mark.parametrize(
+    "item, message",
+    [
+        ("1: value", "found a key of type int, mapping keys must be strings"),
+        ("yes: value", "found a key of type bool, mapping keys must be strings"),
+        ("? [a, b]\n        : value", "found a key of type list, mapping keys must be strings"),
+        ("field: " + "1" * 5000, "invalid number"),
+        ("field: !!int 1:30", "numbers in base 60 are not supported"),
+        ("field: 2020-13-45", "invalid timestamp '2020-13-45'"),
+    ],
+)
+def test_sigmarule_fromyaml_invalid_yaml(item, message):
+    with pytest.raises(YAMLError, match=message):
+        SigmaRule.from_yaml(f"""
+title: Test
+logsource:
+    category: test
+detection:
+    selection:
+        {item}
+    condition: selection
+""")
+
+
+def test_sigmarule_fromyaml_merge_key_chain_too_deep():
+    # The YAML parser resolves the merge keys of the chain by calling itself for each of them.
+    rule = (
+        "title: Test\nlogsource: {category: test}\n"
+        + "detection: {selection: {field: value}, condition: selection}\n"
+        + "aliases:\n  - &m0 {k: v}\n"
+        + "".join(f"  - &m{i}\n    <<: *m{i - 1}\n" for i in range(1, 3000))
+        + "<<: *m2999\n"
+    )
+    with pytest.raises(YAMLError, match="YAML is nested too deeply to be parsed"):
+        SigmaRule.from_yaml(rule)
+
+
 def test_sigmarule_fromyaml_empty():
     with pytest.raises(sigma_exceptions.SigmaError):
         SigmaRule.from_yaml("   \n# only a comment\n")

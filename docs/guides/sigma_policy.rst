@@ -149,6 +149,9 @@ Settings
    10,000. ``None`` disables the limit, which is only safe for trusted documents. The value must
    be a positive integer or ``None``. Applies to the same documents as ``max_yaml_depth`` and to
    YAML data that a pipeline loads from external sources.
+   For rules, correlation rules, filters and collections of them, this is also the maximum number
+   of entries of the mappings that YAML merge keys (``<<``) merge into other mappings, see
+   :doc:`/reference/rules`.
 
 ``alias_expansion_chars_per_node``
    Number of characters of a string that count as one additional node for ``max_alias_expansion``,

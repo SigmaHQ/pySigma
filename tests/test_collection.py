@@ -3,6 +3,7 @@ from pathlib import Path
 from uuid import UUID
 
 import pytest
+import yaml
 
 from sigma.collection import SigmaCollection, deep_dict_update
 from sigma.correlations import (
@@ -21,8 +22,10 @@ from sigma.exceptions import (
     SigmaError,
     SigmaRuleNotFoundError,
     SigmaTypeError,
+    SigmaYAMLError,
 )
 from sigma.rule import SigmaRule, SigmaLogSource
+from sigma.types import SigmaNumber, SigmaString
 
 
 def test_single_rule():
@@ -75,6 +78,135 @@ detection:
     assert len(collection.errors) == 1
     assert isinstance(collection.errors[0], SigmaCollectionError)
     assert "document 2 is not a mapping" in str(collection.errors[0])
+
+
+YAML_RULE = """
+title: Test
+logsource:
+    category: test
+detection:
+    test:
+        {item}
+    condition: test
+"""
+YAML_GOOD_RULE = YAML_RULE.format(item="field: value")
+
+
+@pytest.mark.parametrize(
+    "item, message",
+    [
+        ("field: a\n        field: b", "Duplicate key 'field'"),
+        ("field: a\n        1: b", "found a key of type int, mapping keys must be strings"),
+        ("field: a\n        1.5: b", "found a key of type float, mapping keys must be strings"),
+        ("field: a\n        yes: b", "found a key of type bool, mapping keys must be strings"),
+        ("field: a\n        ~: b", "found a key of type NoneType, mapping keys must be"),
+        ("field: a\n        2020-01-01: b", "found a key of type date, mapping keys must be"),
+        ("field: a\n        ? [a, b]\n        : c", "found a key of type list, mapping keys"),
+        ("field: " + "1" * 5000, "invalid number"),
+        ("field: !!int 1:30", "numbers in base 60 are not supported"),
+        ("field: !!float 1:30.5", "numbers in base 60 are not supported"),
+        ("field: 2020-13-45", "invalid timestamp '2020-13-45'"),
+        ("field: [a, b", "Invalid YAML"),
+        ("field: !!python/object/apply:os.system ['id']", "could not determine a constructor"),
+    ],
+)
+def test_from_yaml_invalid_yaml(item, message):
+    source = SigmaRuleLocation("test.yml")
+    bad_rule = YAML_RULE.format(item=item)
+    with pytest.raises(SigmaYAMLError, match=message) as error:
+        SigmaCollection.from_yaml(bad_rule, source=source)
+    assert isinstance(error.value, SigmaCollectionError)
+    assert isinstance(error.value, yaml.YAMLError)  # the type such errors had before
+    assert error.value.source == source
+
+    # The YAML of a stream is loaded as a whole, therefore none of its rules is loaded.
+    collection = SigmaCollection.from_yaml(
+        YAML_GOOD_RULE + "---" + bad_rule, collect_errors=True, source=source
+    )
+    assert collection.rules == []
+    assert [type(e) for e in collection.errors] == [SigmaYAMLError]
+    assert message in str(collection.errors[0])
+    assert collection.errors[0].source == source
+
+
+def test_from_yaml_invalid_encoding():
+    with pytest.raises(SigmaYAMLError, match="Invalid YAML"):
+        SigmaCollection.from_yaml(YAML_GOOD_RULE.encode() + b"\xff")
+
+
+def test_from_yaml_duplicate_key_is_not_last_one_wins():
+    # A rule must not be loaded differently than SigmaRule.from_yaml, which rejects it.
+    rule = """
+title: Test
+logsource:
+    category: test
+detection:
+    test:
+        field: harmless
+    test:
+        field: malicious
+    condition: test
+"""
+    with pytest.raises(yaml.YAMLError, match="Duplicate key 'test'"):
+        SigmaRule.from_yaml(rule)
+    with pytest.raises(SigmaYAMLError, match="Duplicate key 'test'"):
+        SigmaCollection.from_yaml(rule)
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("1:30:00", SigmaString("1:30:00")),
+        ("11:22:33:44:55:01", SigmaString("11:22:33:44:55:01")),
+        ("-1:30", SigmaString("-1:30")),
+        ("1:30.5", SigmaString("1:30.5")),
+        ("190:20:30.15", SigmaString("190:20:30.15")),
+        ("123", SigmaNumber(123)),
+        ("-1_000", SigmaNumber(-1000)),
+        ("0x1f", SigmaNumber(31)),
+        ("0o17", SigmaString("0o17")),
+        ("017", SigmaNumber(15)),
+        ("1.5", SigmaNumber(1.5)),
+        ("-1.5e+3", SigmaNumber(-1500.0)),
+    ],
+)
+def test_from_yaml_numbers_in_base_60_are_strings(value, expected):
+    rule = YAML_RULE.format(item=f"field: {value}")
+    for parsed in (SigmaCollection.from_yaml(rule).rules[0], SigmaRule.from_yaml(rule)):
+        assert parsed.detection.detections["test"].detection_items[0].value == [expected]
+
+
+def test_from_yaml_many_numbers_in_base_60_are_fast():
+    # PyYAML converts a number with n parts in base 60 in quadratic time: this took a minute.
+    rule = YAML_RULE.format(item="field: 1" + ":1" * 300_000)
+    collection = SigmaCollection.from_yaml(rule, collect_errors=True)
+    assert len(collection.rules) == 1
+
+
+def test_from_yaml_colliding_integer_keys_are_rejected_early():
+    # Integers that are equal modulo 2**61 - 1 have the same hash in Python. As keys of one
+    # mapping they made building the dict quadratic: this took more than 20 seconds.
+    keys = "".join(f"\n        {i * (2**61 - 1)}: v" for i in range(1, 40_000))
+    rule = YAML_RULE.format(item="field: value" + keys)
+    with pytest.raises(SigmaYAMLError, match="found a key of type int"):
+        SigmaCollection.from_yaml(rule)
+    with pytest.raises(yaml.YAMLError, match="found a key of type int"):
+        SigmaRule.from_yaml(rule)
+
+
+def test_load_ruleset_invalid_yaml(tmp_path):
+    bad_file = tmp_path / "bad.yml"
+    bad_file.write_text(YAML_RULE.format(item="field: a\n        field: b"))
+    (tmp_path / "good.yml").write_text(YAML_GOOD_RULE)
+
+    with pytest.raises(SigmaYAMLError, match="Duplicate key 'field'") as error:
+        SigmaCollection.load_ruleset([tmp_path])
+    assert error.value.source == SigmaRuleLocation(bad_file)
+
+    collection = SigmaCollection.load_ruleset([tmp_path], collect_errors=True)
+    assert [rule.title for rule in collection] == ["Test"]
+    assert [type(e) for e in collection.errors] == [SigmaYAMLError]
+    assert collection.errors[0].source == SigmaRuleLocation(bad_file)
 
 
 @pytest.mark.parametrize("name", ["[a, b]", "{a: b}", "123"])

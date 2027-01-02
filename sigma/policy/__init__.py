@@ -40,7 +40,8 @@ class SigmaPolicy:
     *max_regex_program_size* limits the total size of the large regular expressions in a
     collection of rules. *max_yaml_depth* limits the nesting depth of a YAML document and
     *max_alias_expansion* the nodes that the aliases of a YAML document add to it, where a string
-    counts as one more node for each *alias_expansion_chars_per_node* characters.
+    counts as one more node for each *alias_expansion_chars_per_node* characters, and the entries
+    of the mappings that the merge keys of the YAML of rules merge into other mappings.
     *max_placeholder_expansions* limits the values created by replacing the placeholders of one
     value, *max_windash_dashes* the dashes that the ``windash`` modifier expands in one value,
     *max_json_indent* the indentation of the ``json`` finalizer, *max_format_spec_number* the

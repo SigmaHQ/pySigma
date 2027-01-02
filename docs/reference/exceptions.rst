@@ -75,6 +75,9 @@ Collection Exceptions
 .. autoclass:: sigma.exceptions.SigmaCollectionError
    :show-inheritance:
 
+.. autoclass:: sigma.exceptions.SigmaYAMLError
+   :show-inheritance:
+
 .. autoclass:: sigma.exceptions.SigmaRuleNotFoundError
    :show-inheritance:
 

@@ -17,11 +17,12 @@ from sigma.exceptions import (
     SigmaError,
     SigmaRuleLocation,
     SigmaRuleNotFoundError,
+    SigmaYAMLError,
 )
 from sigma.filters import SigmaFilter
 from sigma.policy.regex_check import regex_check_scope
 from sigma.rule import SigmaRule, SigmaRuleBase
-from sigma.rule.base import check_alias_expansion
+from sigma.rule.base import check_alias_expansion, load_yaml_documents
 from sigma.rule.detection import EmptySigmaDetections
 from sigma.rule.logsource import EmptyLogSource
 from typing import TYPE_CHECKING
@@ -367,20 +368,33 @@ class SigmaCollection:
 
         If collect_filters is set, filters are only collected in the collection but not yet applied to the rules.
 
+        The YAML is loaded with the restrictions of
+        :class:`sigma.rule.base.SigmaYAMLRestrictions`, which are stricter than
+        a plain YAML loader: duplicate keys, keys that are not strings and merge keys that add more
+        mapping entries than max_alias_expansion of the policy allows are errors. YAML that can't
+        be loaded is rejected as a whole with a :class:`sigma.exceptions.SigmaYAMLError`, which is
+        raised or, if collect_errors is set, the only content of the collection.
+
         A document that is nested more levels deep than max_yaml_depth of the policy allows is
         rejected with a SigmaCollectionError and the other documents are loaded if collect_errors
         is set. If the nesting is too deep for the YAML parser itself, none of the documents can
         be loaded: the SigmaCollectionError is raised or the only content of the collection.
         """
+        yaml_error: SigmaCollectionError | None = None
         try:
-            documents = list(yaml.safe_load_all(yaml_str))
+            documents = load_yaml_documents(yaml_str, policy)
         except RecursionError:  # the YAML parser calls itself for each nesting level
-            nesting_error = SigmaCollectionError(
+            yaml_error = SigmaCollectionError(
                 "YAML is nested too deeply to be parsed", source=source
             )
+        except yaml.YAMLError as e:
+            yaml_error = SigmaYAMLError(f"Invalid YAML: {e}", source=source)
+        except UnicodeDecodeError as e:
+            yaml_error = SigmaYAMLError(f"Invalid encoding of YAML: {e}", source=source)
+        if yaml_error is not None:
             if not collect_errors:
-                raise nesting_error from None
-            return cls(init_rules=[], errors=[nesting_error])
+                raise yaml_error from None
+            return cls(init_rules=[], errors=[yaml_error])
         return cls.from_dicts(
             documents,
             collect_errors,

@@ -3,6 +3,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import yaml
+
 if TYPE_CHECKING:
     from sigma.rule import SigmaRuleBase
 
@@ -70,6 +72,16 @@ class SigmaBackendError(SigmaError):
 
 class SigmaCollectionError(SigmaError):
     """Error in Sigma collection, e.g. unknown action"""
+
+    pass
+
+
+class SigmaYAMLError(SigmaCollectionError, yaml.YAMLError):
+    """
+    YAML of a Sigma collection can't be loaded, e.g. because of a syntax error, a duplicate key
+    or a key that is not a string. It is also a yaml.YAMLError, as such errors were raised as
+    errors of the YAML library before.
+    """
 
     pass
 

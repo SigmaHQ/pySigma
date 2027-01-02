@@ -4038,6 +4038,71 @@ def test_hashes_transformation_keeps_modifiers(
     ) == TextQueryTestBackend().convert(rule(expected_detection))
 
 
+@pytest.mark.parametrize(
+    "selection,expected_query",
+    [
+        (
+            {"Hashes|contains": "SHA1=aa,MD5=bb"},
+            'FileSHA1="aa" and FileMD5="bb"',
+        ),
+        (
+            {"Hashes|contains": "SHA1=aa*MD5=bb"},
+            'FileSHA1="aa" and FileMD5="bb"',
+        ),
+        (
+            {"Hashes|contains": "SHA1=aa, MD5=bb, UNKNOWN=cc"},
+            'FileSHA1="aa" and FileMD5="bb"',
+        ),
+        (
+            {"Hashes|contains": ["SHA1=aa,MD5=bb", "MD5=cc"]},
+            'FileMD5="cc" or FileSHA1="aa" and FileMD5="bb"',
+        ),
+        (
+            {"Hashes|contains": ["SHA1=aa,UNKNOWN=bb", "SHA1=cc"]},
+            'FileSHA1 in ("aa", "cc")',
+        ),
+        (
+            {"Hashes|contains|all": ["SHA1=aa,MD5=bb", "SHA256=cc"]},
+            'FileSHA256="cc" and FileSHA1="aa" and FileMD5="bb"',
+        ),
+        (
+            {"Hashes|contains|neq": ["SHA1=aa,MD5=bb", "MD5=cc"]},
+            'not FileMD5="cc" and (not FileSHA1="aa" or not FileMD5="bb")',
+        ),
+    ],
+)
+def test_hashes_transformation_multiple_hashes_in_one_value(
+    hashes_transformation, selection, expected_query
+):
+    rule = SigmaRule.from_dict(
+        {
+            "title": "Test",
+            "logsource": {"category": "test"},
+            "detection": {"sel": selection, "condition": "sel"},
+        }
+    )
+    pipeline = ProcessingPipeline([ProcessingItem(hashes_transformation)])
+    assert TextQueryTestBackend(pipeline).convert_rule(rule) == [expected_query]
+
+
+def test_hashes_transformation_to_dict_multiple_hashes_in_one_value(hashes_transformation):
+    rule = SigmaRule.from_dict(
+        {
+            "title": "Test",
+            "logsource": {"category": "test"},
+            "detection": {
+                "selection": {"Hashes|contains": ["SHA1=aa,MD5=bb", "MD5=cc"]},
+                "condition": "selection",
+            },
+        }
+    )
+    hashes_transformation.apply(rule)
+    assert rule.to_dict()["detection"]["selection"] == [
+        {"FileMD5": "cc"},
+        {"FileSHA1": "aa", "FileMD5": "bb"},
+    ]
+
+
 def test_hashes_transformation_to_dict_keeps_neq(hashes_transformation):
     rule = SigmaRule.from_dict(
         {

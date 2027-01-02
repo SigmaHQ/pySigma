@@ -1,7 +1,11 @@
+import re
+
 import pytest
 from sigma.policy import SigmaPolicy
+from sigma.policy.profiles import SafePolicy, TrustedPolicy
 from pyparsing import ParseResults
 from sigma.conditions import (
+    matches_selector_pattern,
     ConditionItem,
     SigmaCondition,
     ConditionAND,
@@ -862,3 +866,72 @@ def test_selector_pattern_over_regex_engine_limit_names_rule_file(tmp_path):
         f"Selector pattern '{pattern}' is invalid: pattern is 6300 characters long, longer than "
         f"the limit of 4096 characters (max_pattern_length) in {path.resolve()}"
     )
+
+
+@pytest.mark.parametrize(
+    "pattern, identifier, expected",
+    [
+        ("sel", "sel", True),
+        ("sel", "sel1", False),
+        ("sel*", "sel", True),
+        ("sel*", "sel_a-1", True),
+        ("sel*", "xsel", False),
+        ("*sel", "my_sel", True),
+        ("*sel", "sel_a", False),
+        ("*", "", True),
+        ("*", "anything", True),
+        ("**", "anything", True),
+        ("a*b", "ab", True),
+        ("a*b", "axxb", True),
+        ("a*b", "a", False),
+        ("aa*aa", "aaa", False),  # prefix and suffix must not overlap
+        ("a*b*c", "a_b_c", True),
+        ("a*b*c", "acb", False),
+        ("a*bb*b", "abbb", True),
+        ("a*bb*b", "abb", False),
+        ("*a*a*", "xaxax", True),
+        ("*a*a*", "xax", False),
+        ("sel*", "sel\nx", False),  # like "." in a regular expression, "*" matches no line break
+        ("*", "a\n", False),
+    ],
+)
+def test_matches_selector_pattern(pattern, identifier, expected):
+    assert matches_selector_pattern(pattern, identifier) == expected
+    # This is what the regular expression matches that was used before.
+    assert (re.fullmatch(pattern.replace("*", ".*"), identifier) is not None) == expected
+
+
+@pytest.mark.parametrize("policy", [SafePolicy, TrustedPolicy])
+def test_selector_with_many_wildcards_is_resolved_fast(policy):
+    # As regular expression a.*a.*a.*a.*a.*a.*a.*a.*b this took minutes with the Python engine.
+    name = "a" * 150
+    rule = SigmaRule.from_yaml(
+        f"""
+title: Test
+logsource:
+    category: test
+detection:
+    {name}:
+        field: value
+    b:
+        field: value
+    condition: 1 of {'a*' * 8}b or 1 of {'a*' * 8}
+""",
+        policy=policy,
+    )
+    with pytest.raises(SigmaConditionError, match="doesn't match any detection"):
+        rule.detection.parsed_condition[0].parsed
+    rule.detection.condition = ["1 of " + "a*" * 8]
+    rule.detection.__post_init__()
+    assert rule.detection.parsed_condition[0].parsed is not None
+
+
+def test_selector_created_in_code_with_regular_expression(sigma_simple_detections):
+    # Patterns with other characters than those of parsed conditions are still regular expressions.
+    detections = list(sigma_simple_detections.detections)
+    selector = ConditionSelector(["1", "[a-z0-9_]+"])
+    resolved = [
+        item.identifier for item in selector.resolve_referenced_detections(sigma_simple_detections)
+    ]
+    assert resolved == [name for name in detections if re.fullmatch("[a-z0-9_]+", name)]
+    assert resolved != []

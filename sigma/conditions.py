@@ -4,7 +4,7 @@ import dataclasses
 from dataclasses import dataclass, field
 from abc import ABC
 import copy
-from functools import lru_cache
+from functools import lru_cache, partial
 import re
 from sigma.processing.tracking import ProcessingItemTrackingMixin
 from pyparsing import (
@@ -17,7 +17,7 @@ from pyparsing import (
     ParseException,
     ParserElement,
 )
-from typing import Any, ClassVar, Type, TypeVar, cast, TYPE_CHECKING
+from typing import Any, Callable, ClassVar, Type, TypeVar, cast, TYPE_CHECKING
 from sigma.types import SigmaType
 from sigma.exceptions import SigmaConditionError, SigmaRuleLocation
 
@@ -226,6 +226,40 @@ class ConditionIdentifier(ConditionItem):
         return detection.postprocess(detections, self, source)
 
 
+# Characters of the pattern of a selector in a parsed condition: the characters of identifiers
+# (see identifier_chars) and the wildcard.
+_SELECTOR_PATTERN_CHARS = frozenset(alphanums + "_-*")
+
+
+def matches_selector_pattern(pattern: str, identifier: str) -> bool:
+    """
+    Check if a detection identifier matches the pattern of a selector, where ``*`` stands for any
+    number of characters except line breaks and all other characters for themselves. This is what
+    the regular expression, in which each ``*`` is replaced by ``.*``, matches for a pattern
+    without special characters of regular expressions, but in linear time.
+    """
+    if "\n" in identifier:
+        return False
+    parts = pattern.split("*")
+    if len(parts) == 1:
+        return pattern == identifier
+    first, last = parts[0], parts[-1]
+    if (
+        len(identifier) < len(first) + len(last)
+        or not identifier.startswith(first)
+        or not identifier.endswith(last)
+    ):
+        return False
+    position = len(first)
+    end = len(identifier) - len(last)
+    for part in parts[1:-1]:  # the leftmost match of each part leaves the most for the others
+        found = identifier.find(part, position, end)
+        if found < 0:
+            return False
+        position = found + len(part)
+    return True
+
+
 @dataclass
 class ConditionSelector(ConditionItem):
     args: list[str]  # type: ignore
@@ -253,11 +287,11 @@ class ConditionSelector(ConditionItem):
 
         policy = detections.policy
         engine = (policy or default_policy).regex_engine
+        pattern = "*" if self.pattern == "them" else self.pattern
         try:
-            if self.pattern == "them":
-                r = engine.compile(".*")
-            else:
-                r = engine.compile(self.pattern.replace("*", ".*"))
+            # The pattern was always compiled as a regular expression, which rejects e.g. a
+            # pattern that is too long for the engine.
+            r = engine.compile(pattern.replace("*", ".*"))
         except engine.error as error:
             # The selector's own source isn't set until it is postprocessed, so the location of
             # the rule comes from its detections.
@@ -272,11 +306,20 @@ class ConditionSelector(ConditionItem):
         # For patterns that do NOT start with `_` (i.e. rule-level patterns such as
         # "1 of selection_*") the original restriction is kept so that filter identifiers
         # are never accidentally pulled into the rule's own selectors.
+        # A pattern that the condition parser accepts consists of identifier characters and
+        # wildcards. It is matched in linear time: as a regular expression, a pattern with
+        # several wildcards can take very long with a backtracking regex engine.
+        matches: Callable[[str], object]
+        if _SELECTOR_PATTERN_CHARS.issuperset(pattern):
+            matches = partial(matches_selector_pattern, pattern)
+        else:  # only possible for a selector that was created in code
+            matches = r.fullmatch
         return [
             ConditionIdentifier([identifier])
             for identifier in detections.detections.keys()
-            if r.fullmatch(identifier)
+            if isinstance(identifier, str)
             and (self.pattern.startswith("_") or not identifier.startswith("_"))
+            and matches(identifier)
         ]
 
     def postprocess(

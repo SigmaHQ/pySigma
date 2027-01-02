@@ -460,6 +460,7 @@ ALL_LIMITS = (
         "max_json_indent",
         "max_format_spec_number",
         "max_external_response_size",
+        "max_total_modifier_growth",
     )
 )
 
@@ -477,6 +478,7 @@ def test_rule_expansion_limit_defaults_in_profiles() -> None:
         assert policy.max_condition_depth == 50
         assert policy.max_correlation_query_length == 10_000_000
         assert policy.max_modifier_growth == 100_000
+        assert policy.max_total_modifier_growth == 1_000_000
 
 
 def test_output_limit_defaults_in_profiles() -> None:
@@ -565,7 +567,7 @@ def test_policy_new_fields_keep_positional_arguments() -> None:
 
 def test_policy_limit_fields() -> None:
     assert SigmaPolicy.limit_fields == ALL_LIMITS
-    assert len(set(SigmaPolicy.limit_fields)) == 18
+    assert len(set(SigmaPolicy.limit_fields)) == 19
 
 
 @pytest.mark.parametrize(

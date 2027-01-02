@@ -199,6 +199,14 @@ Settings
    be a positive integer or ``None``. Applies to the policy that the rule was parsed with, see
    :doc:`/reference/modifiers`.
 
+``max_total_modifier_growth``
+   Maximum number of characters that the modifiers of all detection items may add to their string
+   values in the rules that are parsed together: the rules of one call of
+   ``SigmaCollection.from_yaml`` or ``SigmaCollection.from_dicts`` or a single rule, correlation
+   rule or filter that is parsed on its own. Defaults to 1,000,000. ``None`` disables the limit.
+   The value must be a positive integer or ``None``. Applies to the policy that the rules are
+   parsed with, see :doc:`/reference/modifiers`.
+
 ``max_query_size``
    Maximum length in characters of a query that results from a query postprocessing item.
    The size is checked after each postprocessing item, including nested items, ``template`` and

@@ -27,6 +27,7 @@ from sigma.modifiers import (
     modifier_mapping,
     reverse_modifier_mapping,
 )
+from sigma.policy.modifier_growth import active_modifier_growth_scope, modifier_growth_scope
 from sigma.policy.regex_check import regex_check_scope
 from sigma.processing.tracking import ProcessingItemTrackingMixin
 from sigma.rule.base import check_alias_expansion
@@ -97,13 +98,21 @@ class SigmaDetectionItem(ProcessingItemTrackingMixin, ParentChainMixin):
         from sigma.policy import default_policy
 
         max_growth = (self.policy or default_policy).max_modifier_growth
+        scope = active_modifier_growth_scope()  # limits the growth of all items parsed together
+        limited = max_growth is not None or (scope is not None and scope.budget is not None)
         applied_modifiers: list[type[SigmaModifier[Any, Any]]] = list()
-        original_length = length = self._values_length(self.value)
+        original_length = length = self._values_length(self.value) if limited else 0
 
         def check_growth() -> None:
             if max_growth is not None and length - original_length > max_growth:
                 raise sigma_exceptions.SigmaModifierError(
                     f"Modifiers grow the values by more than {max_growth} characters",
+                    source=self.source,
+                )
+            if scope is not None and scope.exceeded_by(length - original_length):
+                raise sigma_exceptions.SigmaModifierError(
+                    "Modifiers grow the values of all detection items by more than "
+                    f"{scope.budget} characters",
                     source=self.source,
                 )
 
@@ -116,7 +125,7 @@ class SigmaDetectionItem(ProcessingItemTrackingMixin, ParentChainMixin):
                 for val in self.value:
                     new_values = modifier_instance.apply(val)
                     modified_values.extend(new_values)
-                    if max_growth is not None:  # reject growth early, while modifying the values
+                    if limited:  # reject growth early, while modifying the values
                         length += self._values_length(new_values) - self._values_length([val])
                         check_growth()
                 self.value = modified_values
@@ -124,7 +133,7 @@ class SigmaDetectionItem(ProcessingItemTrackingMixin, ParentChainMixin):
                 modifier_instance, SigmaListModifier
             ):  # List modifiers are applied to the whole value list at once
                 self.value = modifier_instance.apply(self.value)
-                if max_growth is not None:
+                if limited:
                     length = self._values_length(self.value)
                     check_growth()
             else:  # pragma: no cover
@@ -133,6 +142,8 @@ class SigmaDetectionItem(ProcessingItemTrackingMixin, ParentChainMixin):
                     source=self.source,
                 )  # This should only happen if wrong mapping is defined, therefore no test for this case
             applied_modifiers.append(modifier)
+        if scope is not None and limited:
+            scope.add(length - original_length)
 
     @staticmethod
     def _values_length(values: list[SigmaType]) -> int:
@@ -651,7 +662,7 @@ class SigmaDetections:
         check_alias_expansion(
             detections, sigma_exceptions.SigmaDetectionError, source, policy=policy
         )
-        with regex_check_scope(policy):
+        with regex_check_scope(policy), modifier_growth_scope(policy):
             parsed_detections = {
                 name: SigmaDetection.from_definition(definition, source, policy)
                 for name, definition in detections.items()

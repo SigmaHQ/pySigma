@@ -1,8 +1,10 @@
 from copy import deepcopy
+from io import BytesIO, StringIO
 from pathlib import Path
 from uuid import UUID
 
 import pytest
+import yaml
 
 from sigma.collection import SigmaCollection, deep_dict_update
 from sigma.correlations import (
@@ -52,6 +54,66 @@ detection:
     collection = SigmaCollection.from_yaml(rule + trailer)
     assert len(collection) == 1
     assert collection.errors == []
+
+
+YAML_RULE = """
+title: Test
+logsource:
+    category: test
+detection:
+    test:
+        field: value
+    condition: test
+"""
+
+
+@pytest.mark.parametrize(
+    "as_input",
+    [str, str.encode, StringIO, lambda text: BytesIO(text.encode())],
+    ids=["str", "bytes", "text file", "binary file"],
+)
+def test_from_yaml_uses_c_loader(as_input, monkeypatch):
+    def python_loader(stream):
+        pytest.fail("The Python loader is much slower and only needed for rejected documents")
+
+    expected = SigmaCollection.from_dicts(list(yaml.safe_load_all(YAML_RULE)) * 2)
+    monkeypatch.setattr(yaml, "safe_load_all", python_loader)
+    assert SigmaCollection.from_yaml(as_input(YAML_RULE + "---" + YAML_RULE)) == expected
+
+
+@pytest.mark.parametrize("mode", [None, "r", "rb"], ids=["str", "text file", "binary file"])
+@pytest.mark.parametrize(
+    "text",
+    ["title: [", 'title: "\\q"', "title: a\n\tb: c", "title: a\x07"],
+    ids=["flow", "escape", "tab", "control character"],
+)
+def test_from_yaml_raises_error_of_python_loader(text, mode, tmp_path):
+    path = tmp_path / "rule.yml"
+    path.write_text(text)
+
+    def load(function):
+        with pytest.raises(yaml.YAMLError) as error:
+            if mode is None:
+                function(text)
+            else:
+                with path.open(mode) as file:
+                    function(file)
+        return type(error.value), str(error.value)
+
+    error = load(SigmaCollection.from_yaml)
+    assert error == load(lambda yaml_str: list(yaml.safe_load_all(yaml_str)))
+    assert mode is None or str(path) in error[1]
+
+
+def test_from_yaml_raises_error_of_python_loader_for_lone_surrogate():
+    with pytest.raises(yaml.YAMLError, match="special characters are not allowed"):
+        SigmaCollection.from_yaml("title: a\ud800")
+
+
+def test_from_yaml_accepts_tab_after_key():
+    """A tab after the colon is valid YAML and SigmaRule.from_yaml accepts it as well."""
+    rule = YAML_RULE.replace("title: Test", "title:\tTest")
+    assert SigmaCollection.from_yaml(rule).rules == [SigmaRule.from_yaml(rule)]
 
 
 @pytest.mark.parametrize("document", ["just a string", "- a\n- b", "42"])

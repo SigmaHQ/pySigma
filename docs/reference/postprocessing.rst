@@ -19,3 +19,10 @@ Finalizers
    :members:
    :undoc-members:
    :show-inheritance:
+
+Template Data
+-------------
+
+.. automodule:: sigma.processing.template_data
+   :members:
+   :show-inheritance:

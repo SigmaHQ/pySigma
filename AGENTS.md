@@ -85,7 +85,8 @@ cd docs && poetry run make html         # Build documentation
   `.claude/skills/release/references/version-classification.md`); prefer deprecating over removing.
 - This is security-relevant software that processes untrusted input (rules, pipelines, templates).
   Never use `eval`/`exec` or unsafe YAML loading on such input, and keep template rendering
-  sandboxed.
+  sandboxed. Pass only plain data to templates (`to_template_data` in
+  `sigma/processing/template_data.py`), never pySigma objects.
 
 ## Tests
 

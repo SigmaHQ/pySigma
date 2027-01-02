@@ -1918,4 +1918,4 @@ python-discovery = ">=1.6.1"
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.11"
-content-hash = "1f8c1d6b2336d16eda3dfa7ad5e09f0d8d53fe31c4607c5de7fcae9c3449b9fe"
+content-hash = "cea42ea279918b0374a80f7545a108f0837d06f32ca83dd16a007fe3ba0bb183"

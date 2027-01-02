@@ -1,18 +1,17 @@
-from dataclasses import dataclass, field
-import datetime
+from collections.abc import ItemsView, Iterator, KeysView, ValuesView
+from dataclasses import dataclass
 import importlib.util
 import os
 import re
 import sys
-import types
-import uuid
-from string import Formatter
-from typing import Any, Callable, Dict, Iterable, Mapping, Sequence, TYPE_CHECKING
+from types import ModuleType
+from typing import Any, Callable, TYPE_CHECKING
 
 from jinja2.sandbox import SandboxedEnvironment, SandboxedFormatter
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, TemplateNotFound
 from jinja2.exceptions import SecurityError, UndefinedError
-from jinja2.runtime import Context as _JinjaContext
+from jinja2.nodes import EvalContext
+from jinja2.runtime import Context, Undefined
 
 from sigma.exceptions import (
     SigmaConfigurationError,
@@ -25,116 +24,85 @@ if TYPE_CHECKING:
 
 PYSIGMA_ALLOW_VARS_EXECUTION_ENV = "PYSIGMA_ALLOW_VARS_EXECUTION"
 
-# Types whose bound methods may be called from templates. Methods of all other objects (in
-# particular live pySigma objects like the processing pipeline or rules, whose public methods
-# and classmethods can construct new pipelines with security opt-ins enabled or read files)
-# are not callable from templates.
-_SAFE_METHOD_OWNER_TYPES: frozenset[type] = frozenset(
-    {
-        str,
-        bytes,
-        int,
-        float,
-        complex,
-        bool,
-        list,
-        tuple,
-        dict,
-        set,
-        frozenset,
-        datetime.date,
-        datetime.datetime,
-        datetime.time,
-        datetime.timedelta,
-        uuid.UUID,
-    }
-)
-_METHOD_TYPES = (
-    types.MethodType,
-    types.BuiltinMethodType,
-    types.MethodWrapperType,
-)
+# Attributes that Jinja2 uses to mark functions: the first one is set by pass_context,
+# pass_eval_context and pass_environment, the others declare a function as unsafe for the sandbox.
+_JINJA_FUNCTION_MARKERS = ("jinja_pass_arg", "unsafe_callable", "alters_data")
 
 
-def _is_jinja_internal(obj: Any) -> bool:
-    """Objects and functions provided by Jinja2 itself (macros, loop helpers, the sandbox's
-    str.format wrapper etc.)."""
-    if isinstance(obj, types.FunctionType):
-        # __module__ of functions may be overwritten by functools.update_wrapper, the module the
-        # function code was defined in is determined by its globals.
-        module = str(obj.__globals__.get("__name__", ""))
-    else:
-        module = type(obj).__module__
-    return module == "jinja2" or module.startswith("jinja2.")
+def _to_data(value: Any) -> Any:
+    """Convert *value* into plain data. Lazy iterables become lists."""
+    from sigma.processing.template_data import to_template_data
+
+    if isinstance(value, (Iterator, KeysView, ValuesView, ItemsView, range)):
+        value = list(value)
+    return to_template_data(value)
 
 
-class SigmaSandboxedEnvironment(SandboxedEnvironment):
+def _argument_from_template(value: Any) -> Any:
     """
-    Jinja2 sandbox for pySigma templates.
+    Convert an argument that a template passes to an exported function, so that the function can't
+    give objects to the template by means of this argument:
 
-    The standard sandbox only blocks access to underscore-prefixed attributes and to callables that
-    are explicitly marked as unsafe. Templates in pySigma get live objects (the processing pipeline,
-    rules) passed in their context, and calling their public methods or classmethods (e.g.
-    ``pipeline.from_yaml(..., policy=SigmaPolicy(...))``) escapes the sandbox. Therefore, this
-    environment only allows calling:
-
-    * Jinja2 globals and internals (``range``, ``dict``, ``namespace``, macros, loop helpers, ...)
-    * methods of plain data types (``str``, ``list``, ``dict``, ``datetime``, ...)
-    * callables explicitly registered as trusted (e.g. from an opted-in template vars file)
+    * Callables, e.g. macros, are wrapped and get only plain data as their arguments.
+    * Containers are copied. Objects that the function stores in them don't get into the template.
+    * The same applies to the content of a context that Jinja2 passes to the function.
     """
+    if isinstance(value, (Undefined, EvalContext, Environment)):
+        return value
+    if isinstance(value, Context):
+        context = type(value)(
+            value.environment,
+            {k: _argument_from_template(v) for k, v in value.get_all().items()},
+            value.name,
+            {},
+        )
+        context.eval_ctx = value.eval_ctx
+        return context
+    if callable(value):
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self._trusted_callables: list[Any] = list(self.globals.values())
-
-    def add_trusted(self, objs: Iterable[Any]) -> None:
-        """Mark objects as trusted: they and their bound methods may be called from templates."""
-        self._trusted_callables.extend(objs)
-
-    def _is_trusted(self, obj: Any) -> bool:
-        return any(obj is trusted for trusted in self._trusted_callables)
-
-    def is_safe_attribute(self, obj: Any, attr: str, value: Any) -> bool:
-        # Block access to j2template from templates: it exposes the underlying Jinja Template
-        # object and from there Context.call can be reached (see is_safe_callable below).
-        # Defense in depth - the Context.call block below is the primary barrier.
-        if attr == "j2template":
-            return False
-        if not super().is_safe_attribute(obj, attr, value):
-            return False
-        # A callable that may not be called directly (a bound method of a live rule/pipeline
-        # object, a constructor of an arbitrary class, ...) must not even be obtainable as a
-        # *value*: the standard sandbox only checks is_safe_callable for calls that Jinja itself
-        # makes, so an unchecked callable can be smuggled into a stdlib function that invokes it
-        # internally, e.g. ``[x].sort(key=rule.source.path.write_text)``. Gating attribute access
-        # through the same allow-list as is_safe_callable removes that gadget class while still
-        # permitting methods of plain data types (``rule.title.upper``), Jinja helpers and
-        # callables from an opted-in vars file.
-        if callable(value) and not self.is_safe_callable(value):
-            return False
-        return True
-
-    def is_safe_callable(self, obj: Any) -> bool:
-        if not super().is_safe_callable(obj):
-            return False
-        if self._is_trusted(obj):
-            return True
-        if isinstance(obj, type):  # constructors of arbitrary classes
-            return False
-        if isinstance(obj, _METHOD_TYPES):
-            owner = getattr(obj, "__self__", None)
-            if isinstance(owner, (type, types.ModuleType)):  # classmethods, module functions
-                return False
-            # Context.call invokes callables without going through is_safe_callable - block it
-            # to prevent the indirect-call gadget from escaping the sandbox.
-            if isinstance(owner, _JinjaContext) and getattr(obj, "__name__", None) == "call":
-                return False
-            return (
-                type(owner) in _SAFE_METHOD_OWNER_TYPES
-                or self._is_trusted(owner)
-                or _is_jinja_internal(owner)
+        def callback(*args: Any, **kwargs: Any) -> Any:
+            # The result can be a container of the template as well.
+            return _argument_from_template(
+                value(*map(_to_data, args), **{k: _to_data(v) for k, v in kwargs.items()})
             )
-        return _is_jinja_internal(obj)
+
+        return callback
+    return _to_data(value)
+
+
+def _export_to_template(name: str, value: Any) -> Any:
+    """
+    Convert the export *name* of a template vars file into an object that can be used by untrusted
+    templates without giving access to anything else than the export itself.
+
+    Functions are wrapped, so that a template gets only plain data from them, as their result as
+    well as by means of callables and containers passed as arguments. Values are converted into
+    plain data. Modules and classes are refused, because a template could reach arbitrary code from
+    them.
+    """
+    if isinstance(value, (ModuleType, type)):
+        kind = "module" if isinstance(value, ModuleType) else "class"
+        raise SigmaSecurityError(
+            f"Template vars file exports the {kind} '{name}'. Modules and classes can't be "
+            "exported to templates, export a function that returns the required data instead."
+        )
+    if not callable(value):
+        return _to_data(value)
+
+    def call(*args: Any, **kwargs: Any) -> Any:
+        return _to_data(
+            value(
+                *map(_argument_from_template, args),
+                **{k: _argument_from_template(v) for k, v in kwargs.items()},
+            )
+        )
+
+    for marker in _JINJA_FUNCTION_MARKERS:
+        for source in (value, value.__call__):  # a callable object can have a marked __call__
+            if hasattr(source, marker):
+                setattr(call, marker, getattr(source, marker))
+                break
+    return call
 
 
 class _ConfinedFileSystemLoader(FileSystemLoader):
@@ -161,7 +129,7 @@ class _SigmaSimpleTemplateFormatter(SandboxedFormatter):
     def __init__(
         self, max_output_size: int | None = None, policy: "SigmaPolicy | None" = None
     ) -> None:
-        super().__init__(SigmaSandboxedEnvironment(undefined=StrictUndefined))
+        super().__init__(SandboxedEnvironment(undefined=StrictUndefined))
         from sigma.policy import default_policy
 
         self.max_output_size = max_output_size
@@ -194,9 +162,14 @@ def format_simple_template(
 ) -> str:
     """Render a str.format() template in a sandboxed way. If *max_output_size* is given, the
     formatted fields must not exceed this number of characters. The widths and precisions of format
-    specifications are limited by the policy (default: global default policy)."""
+    specifications are limited by the policy (default: global default policy). The arguments are
+    converted into plain data before they are passed to the template."""
+    from sigma.processing.template_data import to_template_data
+
     try:
-        return _SigmaSimpleTemplateFormatter(max_output_size, policy).format(template, **kwargs)
+        return _SigmaSimpleTemplateFormatter(max_output_size, policy).format(
+            template, **{name: to_template_data(value) for name, value in kwargs.items()}
+        )
     except SecurityError as e:
         raise SigmaSecurityError(f"Access denied in simple template: {e}") from e
     except UndefinedError as e:
@@ -221,10 +194,15 @@ class TemplateBase:
     of) one of the listed base directories. If ``vars_allowed_paths`` is ``None`` no path
     restriction is applied.
 
-    Templates are rendered in :class:`SigmaSandboxedEnvironment`, which only allows calling
-    methods of plain data types, Jinja2 helpers and functions from an opted-in vars file.
-    Methods of the live pipeline and rule objects passed into the template context are not
-    callable.
+    Templates are rendered by :meth:`render_template`, which passes only plain data to the
+    template, see :func:`sigma.processing.template_data.to_template_data`. Live pySigma objects
+    are never accessible from a template. In addition, templates are rendered in the Jinja2
+    sandbox, which denies the access to internal attributes of the data.
+
+    The exports of an opted-in vars file are restricted in the same way: templates can call
+    exported functions, but get only plain data as their result. The functions get copies of the
+    arguments, and macros passed as arguments receive only plain data. Exported values are
+    converted into plain data. Exported modules and classes are refused with a ``SigmaSecurityError``.
 
     If *restrict_template_path* is set (the default for pipelines loaded from YAML or
     dictionaries unless ``SigmaPolicy.allow_external_sources`` is enabled), the template
@@ -249,7 +227,7 @@ class TemplateBase:
     restrict_template_path: bool = False
 
     def __post_init__(self) -> None:
-        env = SigmaSandboxedEnvironment(autoescape=self.autoescape)
+        env = SandboxedEnvironment(autoescape=self.autoescape)
         if self.path is None:
             self.j2template = env.from_string(self.template)
         else:
@@ -270,8 +248,17 @@ class TemplateBase:
                     f"variable {PYSIGMA_ALLOW_VARS_EXECUTION_ENV}=1."
                 )
             custom_vars = self._load_vars_from_file(self.vars)
-            self.j2template.globals.update(custom_vars)
-            env.add_trusted(custom_vars.values())
+            self.j2template.globals.update(
+                {name: _export_to_template(name, value) for name, value in custom_vars.items()}
+            )
+
+    def render_template(self, **variables: Any) -> str:
+        """Render the template with *variables* converted into plain data."""
+        from sigma.processing.template_data import to_template_data
+
+        return self.j2template.render(
+            {name: to_template_data(value) for name, value in variables.items()}
+        )
 
     def _check_template_path(self, path: str) -> None:
         """Template directories from untrusted pipeline definitions must reside below one of the

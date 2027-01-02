@@ -71,9 +71,11 @@ class QuerySimpleTemplateTransformation(QueryPostprocessingTransformation):
     Replace query with template that can refer to the following placeholders:
 
     * query: the postprocessed query.
-    * rule: the Sigma rule including all its attributes like `rule.title`.
-    * pipeline: the Sigma processing pipeline where this transformation is applied including all
-      current state information in pipeline.state.
+    * rule: data of the Sigma rule including all its attributes like `rule.title`.
+    * pipeline: data of the Sigma processing pipeline where this transformation is applied
+      including all current state information in pipeline.state.
+
+    All variables contain only plain data and no Python objects of pySigma.
 
     The Python format string syntax (str.format()) is used. Field lookups are sandboxed: access
     to underscore-prefixed attributes (e.g. ``__globals__``) is denied and format specifications
@@ -100,9 +102,11 @@ class QueryTemplateTransformation(QueryPostprocessingTransformation, TemplateBas
     variables are available in the context:
 
     * query: the postprocessed query.
-    * rule: the Sigma rule including all its attributes like rule.title.
-    * pipeline: the Sigma processing pipeline where this transformation is applied including all
-      current state information in pipeline.state.
+    * rule: data of the Sigma rule including all its attributes like rule.title.
+    * pipeline: data of the Sigma processing pipeline where this transformation is applied
+      including all current state information in pipeline.state.
+
+    All variables contain only plain data and no Python objects of pySigma.
 
     if *path* is given, *template* is considered as a relative path to a template file below the
     specified path. If it is not provided, the template is specified as plain string. *autoescape*
@@ -114,7 +118,7 @@ class QueryTemplateTransformation(QueryPostprocessingTransformation, TemplateBas
 
     def apply(self, rule: SigmaRule | SigmaCorrelationRule, query: Any) -> Any:
         super().apply(rule, query)
-        return self.j2template.render(query=query, rule=rule, pipeline=self._pipeline)
+        return self.render_template(query=query, rule=rule, pipeline=self._pipeline)
 
 
 @dataclass

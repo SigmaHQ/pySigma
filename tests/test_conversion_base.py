@@ -818,6 +818,71 @@ def test_convert_value_nested_expansion_base64offset_windash(test_backend):
     )
 
 
+@pytest.mark.parametrize(
+    "modifiers,expected",
+    [
+        (
+            "windash|contains",
+            'not (CommandLine contains " -a" or CommandLine contains " /a" or '
+            'CommandLine contains " –a" or CommandLine contains " —a" or '
+            'CommandLine contains " ―a")',
+        ),
+        (
+            "base64offset|contains",
+            'not (CommandLine contains "IC1h" or CommandLine contains "AtY" or '
+            'CommandLine contains "gLW")',
+        ),
+    ],
+)
+def test_convert_not_value_expansion(test_backend, modifiers, expected):
+    # The expanded values are linked with OR and must be negated as a whole.
+    assert test_backend.convert(SigmaCollection.from_yaml(f"""
+                title: Testrule
+                logsource:
+                    category: process_creation
+                    product: windows
+                detection:
+                    selection:
+                        CommandLine|{modifiers}: " -a"
+                    condition: not selection
+                """)) == [expected]
+
+
+def test_convert_and_not_value_expansion(test_backend):
+    assert (
+        test_backend.convert(SigmaCollection.from_yaml("""
+                title: Testrule
+                logsource:
+                    category: process_creation
+                    product: windows
+                detection:
+                    selection:
+                        Image|endswith: /regsvr32.exe
+                    filter_main_flag:
+                        CommandLine|windash|contains: " -n "
+                    condition: selection and not 1 of filter_main_*
+                """))
+        == [
+            'Image endswith "/regsvr32.exe" and not (CommandLine contains " -n " or '
+            'CommandLine contains " /n " or CommandLine contains " –n " or '
+            'CommandLine contains " —n " or CommandLine contains " ―n ")'
+        ]
+    )
+
+
+def test_convert_not_keyword_expansion(test_backend):
+    assert test_backend.convert(SigmaCollection.from_yaml("""
+                title: Testrule
+                logsource:
+                    category: process_creation
+                    product: windows
+                detection:
+                    keywords:
+                        "|windash": "-foo"
+                    condition: not keywords
+                """)) == ['not (_="-foo" or _="/foo" or _="–foo" or _="—foo" or _="―foo")']
+
+
 def test_convert_condition_field_eq_expansion_passes_source(test_backend, monkeypatch):
     source = SigmaRuleLocation("rule.yml")
     cond = ConditionFieldEqualsValueExpression(
@@ -1453,6 +1518,87 @@ def test_convert_value_cidr_wildcard_expression_ipv6(test_backend, monkeypatch):
             'mappedA in ("1234:5678:0:ab0?:*", "1234:5678:0:ab1?:*", "1234:5678:0:ab2?:*", "1234:5678:0:ab3?:*")'
         ]
     )
+
+
+def test_convert_value_cidr_wildcard_expression_and(test_backend, monkeypatch):
+    # A CIDR expanded into multiple patterns is an OR and must be grouped in an AND.
+    monkeypatch.setattr(test_backend, "cidr_expression", None)
+    monkeypatch.setattr(test_backend, "convert_or_as_in", False)
+    assert (
+        test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA|cidr: 192.168.0.0/14
+                            fieldB: value
+                        condition: sel
+                """))
+        == [
+            '(mappedA startswith "192.168." or mappedA startswith "192.169." or '
+            'mappedA startswith "192.170." or mappedA startswith "192.171.") and mappedB="value"'
+        ]
+    )
+
+
+def test_convert_value_cidr_wildcard_expression_not(test_backend, monkeypatch):
+    monkeypatch.setattr(test_backend, "cidr_expression", None)
+    monkeypatch.setattr(test_backend, "convert_or_as_in", False)
+    assert (
+        test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldB: value
+                        filter:
+                            fieldA|cidr: 192.168.0.0/14
+                        condition: sel and not filter
+                """))
+        == [
+            'mappedB="value" and not (mappedA startswith "192.168." or '
+            'mappedA startswith "192.169." or mappedA startswith "192.170." or '
+            'mappedA startswith "192.171.")'
+        ]
+    )
+
+
+def test_convert_value_cidr_wildcard_expression_not_single_pattern(test_backend, monkeypatch):
+    monkeypatch.setattr(test_backend, "cidr_expression", None)
+    monkeypatch.setattr(test_backend, "convert_or_as_in", False)
+    assert test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA|cidr: 192.168.0.0/16
+                        condition: not sel
+                """)) == ['not mappedA startswith "192.168."']
+
+
+def test_convert_value_cidr_wildcard_expression_not_in_expression(test_backend, monkeypatch):
+    # An in-expression is a single expression that needs no grouping.
+    monkeypatch.setattr(test_backend, "cidr_expression", None)
+    assert test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA|cidr: 192.168.0.0/14
+                        condition: not sel
+                """)) == ['not mappedA in ("192.168.*", "192.169.*", "192.170.*", "192.171.*")']
 
 
 def test_convert_compare(test_backend):

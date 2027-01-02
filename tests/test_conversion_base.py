@@ -850,6 +850,71 @@ def test_convert_value_num(test_backend):
                 """)) == ["mappedA=123 and 'field A'=123"]
 
 
+def test_convert_value_num_negative(test_backend):
+    assert test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA: -13
+                            fieldB: -1.5
+                        condition: sel
+                """)) == ["mappedA=-13 and mappedB=-1.5"]
+
+
+def test_convert_value_num_negative_escaped(test_backend, monkeypatch):
+    monkeypatch.setattr(test_backend, "add_escaped", ":-")
+    assert test_backend.convert_value_num(SigmaNumber(-13), ConversionState()) == "\\-13"
+    assert test_backend.convert_value_num(SigmaNumber(13), ConversionState()) == "13"
+    assert test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA: -13
+                            fieldB: -1.5
+                        condition: sel
+                """)) == ["mappedA=\\-13 and mappedB=\\-1.5"]
+
+
+def test_convert_value_num_negative_without_escape_char(test_backend, monkeypatch):
+    monkeypatch.setattr(test_backend, "add_escaped", ":-")
+    monkeypatch.setattr(test_backend, "escape_char", None)
+    assert test_backend.convert_value_num(SigmaNumber(-13), ConversionState()) == "-13"
+    assert test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA: -13
+                        condition: sel
+                """)) == ["mappedA=-13"]
+
+
+def test_convert_compare_negative(test_backend, monkeypatch):
+    monkeypatch.setattr(test_backend, "add_escaped", ":-")
+    assert test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA|lt: -1
+                        condition: sel
+                """)) == ["mappedA<-1"]
+
+
 def test_convert_value_bool(test_backend):
     assert test_backend.convert(SigmaCollection.from_yaml("""
                     title: Test
@@ -1961,6 +2026,25 @@ def test_convert_or_in_list_numbers(test_backend):
                 """)) == ["mappedA in (1, 2, 3)"]
 
 
+def test_convert_or_in_list_negative_numbers(test_backend, monkeypatch):
+    rule = """
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA:
+                                - -13
+                                - 13
+                        condition: sel
+                """
+    assert test_backend.convert(SigmaCollection.from_yaml(rule)) == ["mappedA in (-13, 13)"]
+    monkeypatch.setattr(test_backend, "add_escaped", ":-")
+    assert test_backend.convert(SigmaCollection.from_yaml(rule)) == ["mappedA in (\\-13, 13)"]
+
+
 def test_convert_unbound_values(test_backend):
     assert test_backend.convert(SigmaCollection.from_yaml("""
                     title: Test
@@ -1975,6 +2059,23 @@ def test_convert_unbound_values(test_backend):
                             - 123
                         condition: sel
                 """)) == ['_="value1" or _="value2" or _=123']
+
+
+def test_convert_unbound_negative_num(test_backend, monkeypatch):
+    rule = """
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        keywords:
+                            - -13
+                        condition: keywords
+                """
+    assert test_backend.convert(SigmaCollection.from_yaml(rule)) == ["_=-13"]
+    monkeypatch.setattr(test_backend, "add_escaped", ":-")
+    assert test_backend.convert(SigmaCollection.from_yaml(rule)) == ["_=\\-13"]
 
 
 def test_convert_unbound_values_regex(test_backend, monkeypatch):

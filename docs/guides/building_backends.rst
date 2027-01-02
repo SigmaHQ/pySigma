@@ -138,6 +138,9 @@ Here are the most important categories:
 * ``wildcard_multi``: Representation of multi-character wildcard (``*``).
 * ``wildcard_single``: Representation of single-character wildcard (``?``).
 * ``add_escaped``: Additional characters to escape beyond wildcards and quotes.
+  Numbers are escaped only when this includes ``-`` and ``escape_char`` is set:
+  a leading minus is then written as ``\\-13``. Comparisons keep the minus
+  (``exit<-1``).
 * ``filter_chars``: Characters to silently remove from values.
 * ``bool_values``: Dict mapping Python booleans to their string representation.
 
@@ -362,6 +365,10 @@ For complex cases where class variables aren't sufficient, override the conversi
                return f"match({field}, {self.convert_value_str(value, state)})"
            else:
                return f"{field}={self.convert_value_str(value, state)}"
+
+``convert_value_num`` is the matching helper for numbers. Override it when a
+query language needs a different negative-number representation than the
+default ``add_escaped`` rule.
 
 Conventions and Best Practices
 ------------------------------

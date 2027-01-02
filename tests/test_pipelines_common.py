@@ -173,9 +173,7 @@ def test_generate_windows_logsource_items():
                 "Microsoft-Windows-Application-Experience/Program-Compatibility-Assistant",
             ],
         ),
-        ("hyper-v-worker", "Microsoft-Windows-Hyper-V-Worker"),
         ("iis-configuration", "Microsoft-IIS-Configuration/Operational"),
-        ("kernel-event-tracing", "Microsoft-Windows-Kernel-EventTracing"),
         (
             "kernel-shimengine",
             [
@@ -199,6 +197,43 @@ def test_generate_windows_logsource_items():
     ],
 )
 def test_windows_logsource_mapping_spec_services(service, channel):
+    assert windows_logsource_mapping[service] == channel
+
+
+# Windows keeps two texts for a channel: its name, which every event has in Channel, and the one
+# that Event Viewer shows, which is translated. "wevtutil gp <provider> /gm:true" lists both.
+# The conditions need the name. The one of vhdmp changed with Windows 10 1511.
+@pytest.mark.parametrize(
+    ("service", "channel"),
+    [
+        ("dns-client", "Microsoft-Windows-DNS-Client/Operational"),
+        ("dns-server-analytic", "Microsoft-Windows-DNSServer/Analytical"),
+        ("dns-server-audit", "Microsoft-Windows-DNSServer/Audit"),
+        (
+            "hyper-v-worker",
+            [
+                "Microsoft-Windows-Hyper-V-Worker-Admin",
+                "Microsoft-Windows-Hyper-V-Worker-Operational",
+            ],
+        ),
+        ("kernel-event-tracing", "Microsoft-Windows-Kernel-EventTracing/Admin"),
+        (
+            "security-mitigations",
+            [
+                "Microsoft-Windows-Security-Mitigations/KernelMode",
+                "Microsoft-Windows-Security-Mitigations/UserMode",
+            ],
+        ),
+        (
+            "vhdmp",
+            [
+                "Microsoft-Windows-VHDMP-Operational",
+                "Microsoft-Windows-VHDMP/Operational",
+            ],
+        ),
+    ],
+)
+def test_windows_logsource_mapping_uses_channel_names(service, channel):
     assert windows_logsource_mapping[service] == channel
 
 

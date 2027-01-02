@@ -3,7 +3,15 @@ from pathlib import Path
 
 import pytest
 
-from sigma.exceptions import ExceptionOnUsage, SigmaDetectionError, SigmaError, SigmaRuleLocation
+from sigma.collection import SigmaCollection
+from sigma.exceptions import (
+    ExceptionOnUsage,
+    SigmaDetectionError,
+    SigmaError,
+    SigmaRuleLocation,
+    SigmaValueError,
+    escape_control_characters,
+)
 
 
 @pytest.fixture
@@ -79,3 +87,47 @@ def test_exception_on_usage() -> None:
         match=r"\w+ is deprecated and will be removed in a future release."
     ), pytest.raises(ValueError, match=test_exception_message):
         e.test
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("plain text: äöü € 日本", "plain text: äöü € 日本"),
+        ("line 1\n\tline 2", "line 1\n\tline 2"),
+        ("\x1b[2J\x1b[32mhigh", "\\x1b[2J\\x1b[32mhigh"),
+        ("a\rb\x00c\x07d\x7fe\x85f\x9b", "a\\x0db\\x00c\\x07d\\x7fe\\x85f\\x9b"),
+        ("left\u202eright\u2066x\u2069\u2028y", "left\\u202eright\\u2066x\\u2069\\u2028y"),
+    ],
+)
+def test_escape_control_characters(text, expected):
+    assert escape_control_characters(text) == expected
+    assert str(SigmaError(text)) == expected
+    assert str(SigmaValueError(f"Value '{text}' is invalid")) == f"Value '{expected}' is invalid"
+    # Only the text of the message is escaped, the error itself is unchanged.
+    assert SigmaError(text).args == (text,)
+    assert SigmaError(text) == SigmaError(text)
+
+
+def test_exception_escapes_control_characters_of_source():
+    error = SigmaError("Message", source=SigmaRuleLocation("dir/evil\x1b[2J.yml"))
+    assert str(error).startswith("Message in ")
+    assert str(error).endswith("evil\\x1b[2J.yml")
+    assert "\x1b" not in str(error)
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        'title: t\nlevel: "\\e[2Jhigh"\nlogsource: {category: a}\ndetection: {s: {a: b}, condition: s}',
+        'title: t\ndate: "\\e[2J"\nlogsource: {category: a}\ndetection: {s: {a: b}, condition: s}',
+        'title: t\nlogsource: {category: a}\ndetection: {s: {"a|re": "(\\e[2J"}, condition: s}',
+        'title: t\nlogsource: {category: a}\ndetection: {s: {"a|\\e[2J": "b"}, condition: s}',
+        'action: "\\e[2Jx"',
+        'title: t\nlogsource: {category: a}\ndetection: {s: {a: b}, "s": "\\e[2J"}\n  ',
+    ],
+)
+def test_errors_of_rules_dont_contain_control_characters(rule):
+    collection = SigmaCollection.from_yaml(rule, collect_errors=True)
+    assert collection.errors != []
+    for error in collection.errors:
+        assert "\x1b" not in str(error)

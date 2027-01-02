@@ -144,6 +144,8 @@ backend-specific log sources. In this example, any generic Windows process creat
 is mapped to Sysmon events, ensuring the rule is queried against the appropriate data source
 in your backend system. Backends often require rules to target specific event sources like
 Sysmon, WinEventLog, or other data providers to generate correct queries.
+Add `preserve_logsource: True` to keep existing logsource definitions.
+By default these will be reset to `None`.
 
 Example: Value Replacement
 ^^^^^^^^^^^^^^^^^^^^^^^^^^

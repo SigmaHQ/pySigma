@@ -32,10 +32,20 @@ class SigmaPolicy:
     transformation may grow a rule to. *max_collection_expansion* limits the nodes that the
     ``global`` and ``repeat`` collection actions add to a collection, *max_condition_nodes* the
     condition tree nodes that multiple references to detections add to a rule,
+    *max_condition_depth* the nesting depth of the condition of a rule or correlation rule,
     *max_correlation_query_length* the total length of the queries referenced by a correlation
     rule and *max_modifier_growth* the characters that the modifiers of a detection item add to
     its values. *max_query_size* limits the length of a query produced by a query postprocessing
-    item and *max_output_size* the length of the output produced by a finalizer. ``None``
+    item and *max_output_size* the length of the output produced by a finalizer.
+    *max_regex_program_size* limits the total size of the large regular expressions in a
+    collection of rules. *max_yaml_depth* limits the nesting depth of a YAML document and
+    *max_alias_expansion* the nodes that the aliases of a YAML document add to it, where a string
+    counts as one more node for each *alias_expansion_chars_per_node* characters.
+    *max_placeholder_expansions* limits the values created by replacing the placeholders of one
+    value, *max_windash_dashes* the dashes that the ``windash`` modifier expands in one value,
+    *max_json_indent* the indentation of the ``json`` finalizer, *max_format_spec_number* the
+    widths and precisions in simple templates and query expressions and
+    *max_external_response_size* the bytes loaded from an HTTP endpoint or a command. ``None``
     disables a limit.
     """
 
@@ -51,6 +61,17 @@ class SigmaPolicy:
     max_modifier_growth: int | None = 100_000
     max_query_size: int | None = 10_000_000
     max_output_size: int | None = 100_000_000
+    # New fields go to the end, so that positional arguments keep their meaning.
+    max_regex_program_size: int | None = 250_000
+    max_condition_depth: int | None = 50
+    max_yaml_depth: int | None = 50
+    max_alias_expansion: int | None = 10_000
+    alias_expansion_chars_per_node: int | None = 100
+    max_placeholder_expansions: int | None = 200
+    max_windash_dashes: int | None = 3
+    max_json_indent: int | None = 16
+    max_format_spec_number: int | None = 1000
+    max_external_response_size: int | None = 10 * 1024 * 1024
 
     #: Names of the numeric limit fields. If two policies are combined, the stricter (smaller)
     #: value of each of these fields is used, see with_stricter_limits. Add new limit fields here.
@@ -59,10 +80,20 @@ class SigmaPolicy:
         "max_rule_string_length",
         "max_collection_expansion",
         "max_condition_nodes",
+        "max_condition_depth",
         "max_correlation_query_length",
         "max_modifier_growth",
         "max_query_size",
         "max_output_size",
+        "max_regex_program_size",
+        "max_yaml_depth",
+        "max_alias_expansion",
+        "alias_expansion_chars_per_node",
+        "max_placeholder_expansions",
+        "max_windash_dashes",
+        "max_json_indent",
+        "max_format_spec_number",
+        "max_external_response_size",
     )
 
     def with_stricter_limits(self, other: SigmaPolicy) -> SigmaPolicy:

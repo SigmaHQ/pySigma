@@ -838,7 +838,9 @@ class ProcessingPipeline:
 
         # Validate aliases once at the pipeline root so nested from_dict calls don't
         # repeatedly traverse already checked substructures.
-        check_alias_expansion(d, SigmaConfigurationError)
+        from sigma.policy import default_policy
+
+        check_alias_expansion(d, SigmaConfigurationError, policy=policy)
 
         custom_keys = [
             k
@@ -928,6 +930,9 @@ class ProcessingPipeline:
         name = d.get("name", None)
         allowed_backends = frozenset(d.get("allowed_backends", frozenset()))
 
+        for finalizer in fs:
+            finalizer.check_policy(policy or default_policy)
+
         return cls(
             processing_items,
             postprocessing_items,
@@ -980,6 +985,10 @@ class ProcessingPipeline:
             raise SigmaPipelineParsingError(
                 f"Error in parsing of a Sigma processing pipeline: {str(e)}"
             ) from e
+        except RecursionError:  # the YAML parser calls itself for each nesting level
+            raise SigmaPipelineParsingError(
+                "Sigma processing pipeline is nested too deeply to be parsed"
+            ) from None
         return cls.from_dict(
             parsed_pipeline,
             policy=policy,

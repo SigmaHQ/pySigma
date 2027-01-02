@@ -2,6 +2,7 @@
 
 import warnings
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -3655,3 +3656,111 @@ detection:
         pipeline = ProcessingPipeline(items=[ProcessingItem(WildcardPlaceholderTransformation())])
         matcher = SigmaMatcher(SigmaCollection.from_yaml(self.RULE), pipeline=pipeline)
         assert len(matcher.match(self._event({"User": "anyone"}))) == 1
+
+
+class TestRuleContentIsNotExecuted:
+    """Field names and values are embedded into generated code and must stay string literals.
+
+    The rules contain fragments of the generated code. If the code is changed by text replacement,
+    these fragments match across string literals and the payload is executed.
+    """
+
+    PAYLOAD = "data.update(injected=True) or True #"
+
+    def _field_reference(self, number: int) -> dict:
+        payload = f")) or {self.PAYLOAD}"
+        return {
+            "reference": {
+                " in (raw or '').lower()) and (_field_exists(data, |fieldref": payload + '")) and ('
+            },
+            "keyword": ["'_match_field_reference(data, "],
+            "exists": {", '" + payload + "|exists": True},
+            "predicate": {f", _reference_{number})|exists": True},
+            "condition": "reference and keyword and exists and predicate",
+        }
+
+    def _null(self, number: int) -> dict:
+        separator = ") is None) and (data.get("
+        return {
+            "fragments": {
+                "((data.get(": None,
+                f"{separator}') is None) if '{separator}": None,
+                " in data and type(data[": None,
+                f"{separator}']) is not list else _match_values(data, '{separator}": None,
+                f', _field_{number}))")))) or {self.PAYLOAD}': None,
+            },
+            "field": {f'{separator}"{separator}': None},
+            "condition": "fragments and field",
+        }
+
+    @pytest.mark.parametrize("data", [{"a": "b"}, {"a": {"b": ["c"]}}], ids=["flat", "nested"])
+    @pytest.mark.parametrize("pattern", ["_field_reference", "_null"])
+    def test_code_fragments_in_rule(self, pattern, data):
+        # The number in the name of the predicate depends on implementation details of the compiler.
+        for number in range(10):
+            rule = {
+                "title": "Test",
+                "logsource": {"category": "test"},
+                "detection": getattr(self, pattern)(number),
+            }
+            event = Event(
+                timestamp=datetime.now(tz=timezone.utc),
+                logsource=EventLogSource(category="test"),
+                data=dict(data),
+                raw="raw",
+            )
+            SigmaMatcher(SigmaCollection.from_dicts([rule])).match(event)
+            assert event.data == data, f"Rule content was executed (predicate number {number})"
+
+
+class TestRegexEngineLimits:
+    """Patterns the regex engine rejects raise a SigmaRegularExpressionError with the rule."""
+
+    @staticmethod
+    def _load(tmp_path, detection: str) -> tuple[SigmaCollection, Path]:
+        """Write a rule with *detection* to a file and load it, so the rule has a source."""
+        path = tmp_path / "rule.yml"
+        path.write_text(
+            "title: Test\nname: test\nlogsource:\n    category: test\n"
+            f"detection:\n{detection}    condition: sel\n",
+            encoding="utf-8",
+        )
+        return SigmaCollection.load_ruleset([path]), path
+
+    def test_long_wildcard_string(self, tmp_path):
+        from sigma.exceptions import SigmaRegularExpressionError, SigmaRuleLocation
+
+        collection, path = self._load(tmp_path, f"    sel:\n        CommandLine: '{'a?' * 2500}'\n")
+        with pytest.raises(SigmaRegularExpressionError) as excinfo:
+            SigmaMatcher(collection)
+        assert excinfo.value.source == SigmaRuleLocation(path)
+        assert str(excinfo.value) == (
+            f"Regular expression '^{'a.' * 2500}$' is invalid: pattern is 5007 characters long, "
+            f"longer than the limit of 4096 characters (max_pattern_length) in {path.resolve()}"
+        )
+
+    @pytest.mark.parametrize(
+        "detection,pattern,length",
+        [
+            ("    sel:\n        CommandLine: 'a?a?a?a?'\n", "^a.a.a.a.$", 15),
+            ("    sel:\n        - 'a?a?a?a?'\n", "a.a.a.a.", 13),
+            ("    sel:\n        CommandLine|re: 'a{1,5}b{1,5}'\n", "a{1,5}b{1,5}", 12),
+            ("    sel:\n        '|re': 'a{1,5}b{1,5}'\n", "a{1,5}b{1,5}", 12),
+        ],
+        ids=["field_wildcard", "keyword_wildcard", "field_re", "keyword_re"],
+    )
+    def test_pattern_over_matcher_policy_limit(self, tmp_path, detection, pattern, length):
+        from sigma.exceptions import SigmaRegularExpressionError, SigmaRuleLocation
+        from sigma.policy import SigmaPolicy
+        from sigma.policy.regex_engine import RE2RegexEngine
+
+        collection, path = self._load(tmp_path, detection)  # default limits
+        policy = SigmaPolicy(regex_engine=RE2RegexEngine(max_pattern_length=10))
+        with pytest.raises(SigmaRegularExpressionError) as excinfo:
+            SigmaMatcher(collection, policy=policy)
+        assert excinfo.value.source == SigmaRuleLocation(path)
+        assert str(excinfo.value) == (
+            f"Regular expression '{pattern}' is invalid: pattern is {length} characters long, "
+            f"longer than the limit of 10 characters (max_pattern_length) in {path.resolve()}"
+        )
+        assert isinstance(excinfo.value.__cause__, policy.regex_engine.error)

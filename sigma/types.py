@@ -128,7 +128,6 @@ class SigmaString(SigmaType):
     s: list[
         SigmaStringPartType
     ]  # the string is represented as sequence of strings and characters with special meaning
-    max_placeholder_expansions: ClassVar[int] = 200
 
     def __init__(self, s: str | None = None, escape: bool = True):
         """
@@ -534,6 +533,8 @@ class SigmaString(SigmaType):
         callback: Callable[
             [Placeholder], Iterator[str | SpecialChars | Placeholder | "SigmaString"]
         ],
+        policy: SigmaPolicy | None = None,
+        limit_expansions: bool = True,
     ) -> list["SigmaString"]:
         """
         Iterate over all placeholders and call the callback for each one. The callback is called with the placeholder instance
@@ -546,13 +547,18 @@ class SigmaString(SigmaType):
         The callback can return a plain string, a SpecialChars instance (for insertion of wildcards) or a Placeholder (e.g. to keep
         the placeholder for later processing pipeline items).
 
-        The total number of expanded strings is limited to max_placeholder_expansions.
+        The total number of expanded strings is limited to max_placeholder_expansions of the policy (default: global
+        default policy). limit_expansions=False disables the limit.
         Expanded strings retain the type of the source string, including case-sensitive strings.
         """
         if (
             not self.contains_placeholder()
         ):  # return unchanged string in a list if it doesn't contain placeholders
             return [self]
+
+        from sigma.policy import default_policy
+
+        limit = (policy or default_policy).max_placeholder_expansions if limit_expansions else None
 
         # Split the string into the parts between placeholders and collect the replacement values
         # of each placeholder. The number of results is checked before any result is built.
@@ -561,7 +567,7 @@ class SigmaString(SigmaType):
         for part in self.s:
             if isinstance(part, Placeholder):
                 replacements.append(
-                    list(islice(callback(part), self.max_placeholder_expansions + 1))
+                    list(islice(callback(part), None if limit is None else limit + 1))
                 )
                 segments.append([])
             else:
@@ -572,11 +578,8 @@ class SigmaString(SigmaType):
         count = 1
         for values in replacements:
             count *= len(values)
-            if count > self.max_placeholder_expansions:
-                raise SigmaValueError(
-                    "Placeholder expansion exceeds maximum of "
-                    f"{self.max_placeholder_expansions} items"
-                )
+            if limit is not None and count > limit:
+                raise SigmaValueError(f"Placeholder expansion exceeds maximum of {limit} items")
 
         results: list[SigmaString] = []
         for combination in product(*replacements):
@@ -706,15 +709,24 @@ class SigmaString(SigmaType):
         return "".join(result)
 
     def to_regex(self, custom_escaped: str = "") -> "SigmaRegularExpression":
-        """Convert SigmaString into a regular expression."""
-        return SigmaRegularExpression(
+        """
+        Convert SigmaString into a regular expression.
+
+        The result isn't compiled to check it: everything except the wildcards is escaped, so it is
+        always valid, and the pattern length limit of the regex engine must not reject long strings
+        that are only converted into a query.
+        """
+        regexp = SigmaRegularExpression("")
+        regexp.regexp = SigmaString(
             self.convert(
                 escape_char="\\",
                 wildcard_multi=".*",
                 wildcard_single=".",
                 add_escaped=".*+?^$[](){}\\|" + custom_escaped,
-            )
+            ),
+            escape=False,
         )
+        return regexp
 
     def upper(self) -> "SigmaString":
         return self.map_str_parts(str.upper)
@@ -860,13 +872,14 @@ class SigmaRegularExpression(SigmaType):
     def compile(self) -> None:
         """Verify if regular expression is valid by compiling it"""
         from sigma.policy import default_policy
+        from sigma.policy.regex_check import check_regex
 
         engine = (self.policy or default_policy).regex_engine
         try:
             flags = 0
             for flag in self.flags:
                 flags |= self.sigma_to_python_flags[flag]
-            engine.compile(str(self.regexp), flags)
+            check_regex(engine, str(self.regexp), flags)
         except engine.error as e:
             raise SigmaRegularExpressionError(
                 f"Regular expression '{str(self.regexp)}' is invalid: {str(e)}"
@@ -932,11 +945,13 @@ class SigmaRegularExpression(SigmaType):
         callback: Callable[
             [Placeholder], Iterator[str | SpecialChars | Placeholder | "SigmaString"]
         ],
+        policy: SigmaPolicy | None = None,
     ) -> list["SigmaRegularExpression"]:
         """
         Replace the placeholders of the regular expression like SigmaString.replace_placeholders().
         Wildcards returned by the callback are inserted as their regular expression equivalents and
-        placeholders that are not replaced are kept for later processing pipeline items.
+        placeholders that are not replaced are kept for later processing pipeline items. The number
+        of results is limited by the given policy or else by the policy of the regular expression.
         """
 
         def regex_callback(p: Placeholder) -> Iterator[str | Placeholder | SigmaString]:
@@ -948,7 +963,7 @@ class SigmaRegularExpression(SigmaType):
 
         return [
             SigmaRegularExpression(regexp, self.flags, self.policy)
-            for regexp in self.regexp.replace_placeholders(regex_callback)
+            for regexp in self.regexp.replace_placeholders(regex_callback, policy or self.policy)
         ]
 
 
@@ -1248,7 +1263,11 @@ class SigmaQueryExpression(NoPlainConversionMixin, SigmaType):
     def has_field_placeholder(self) -> bool:
         return "{field}" in self.expr
 
-    def finalize(self, field: str | None = None) -> str:
+    def finalize(self, field: str | None = None, policy: SigmaPolicy | None = None) -> str:
+        """
+        Return the query expression with the field name inserted. The policy (default: global
+        default policy) limits the widths and precisions of format specifications.
+        """
         if field is None and self.has_field_placeholder():
             raise SigmaValueError(
                 f"Query expression '{ self.expr }' has a field placeholder but no field was given in finalization"
@@ -1257,7 +1276,7 @@ class SigmaQueryExpression(NoPlainConversionMixin, SigmaType):
         # way that refuses format specifications with large widths or precisions.
         from sigma.processing.templates import format_simple_template
 
-        return format_simple_template(self.expr, field=field, id=self.id)
+        return format_simple_template(self.expr, policy=policy, field=field, id=self.id)
 
 
 @dataclass

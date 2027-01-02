@@ -18,6 +18,17 @@ of the collection and the collection contains an empty rule that carries this er
 rejected document. Aliased YAML nodes of the merged rule are still limited by the YAML alias
 expansion limit of the rule parser.
 
+Lone Surrogates
+---------------
+
+A rule, correlation rule or filter with a lone surrogate (a code point from U+D800 to U+DFFF, e.g.
+from the YAML escape ``"\uD800"``) in any of its keys or values is rejected when it is parsed,
+because such text can't be encoded as UTF-8. The error is a ``SigmaError``. With
+``collect_errors``, it is added to the errors of the rule and the collection, and the other rules
+are still loaded. A rejected filter isn't applied to any rule. A lone surrogate in a ``global`` or
+``repeat`` document affects every rule that the document is merged into. Loading still fails with a
+``SigmaRuleNotFoundError`` if a correlation rule refers to a rejected rule by its name or ID.
+
 SigmaCollection
 ---------------
 

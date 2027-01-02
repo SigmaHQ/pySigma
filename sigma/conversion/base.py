@@ -41,6 +41,8 @@ from sigma.exceptions import (
     SigmaFeatureNotSupportedByBackendError,
     SigmaValueError,
 )
+from sigma.policy import SigmaPolicy
+from sigma.policy.regex_check import regex_check_scope
 from sigma.processing.pipeline import ProcessingPipeline
 from sigma.rule import SigmaRule
 from sigma.rule.detection import EmptySigmaDetections, SigmaDetection, SigmaDetectionItem
@@ -148,6 +150,9 @@ class Backend(ABC):
     in_expressions_allow_wildcards: ClassVar[bool] = (
         False  # Values in list can contain wildcards. If set to False (default) only plain values are converted into in-expressions.
     )
+    in_expressions_allow_cased: ClassVar[bool] = (
+        False  # In-expression can match case-sensitive values (cased modifier). If set to False (default) such values are converted into separate conditions.
+    )
 
     # not exists: convert as "not exists-expression" or as dedicated expression
     explicit_not_exists_expression: ClassVar[bool] = False
@@ -231,6 +236,11 @@ class Backend(ABC):
         ]
         return self.finalize(queries, output_format or self.default_format)
 
+    def _pipeline_policy(self) -> SigmaPolicy | None:
+        """Policy of the processing pipeline used for the conversion, None if there is none yet."""
+        pipeline: ProcessingPipeline | None = getattr(self, "last_processing_pipeline", None)
+        return None if pipeline is None else pipeline.resolve_policy()
+
     def convert_rule(
         self,
         rule: SigmaRule,
@@ -263,7 +273,9 @@ class Backend(ABC):
                 self.init_processing_pipeline(output_format)
 
             error_state = "applying processing pipeline on"
-            self.last_processing_pipeline.apply(rule)  # 1. Apply transformations
+            # 1. Apply transformations. They can create regular expressions, e.g. from placeholders.
+            with regex_check_scope(self.last_processing_pipeline.resolve_policy()):
+                self.last_processing_pipeline.apply(rule)
 
             # 2. Convert conditions
             error_state = "converting"
@@ -395,6 +407,12 @@ class Backend(ABC):
 
         # All argument values must be strings or numbers
         if not all([isinstance(arg.value, (SigmaString, SigmaNumber)) for arg in args]):
+            return False
+
+        # The in-expression doesn't distinguish case-sensitive (cased modifier) from other values. Use it
+        # for them only if the backend allows it and never for a mix of both.
+        cased = [isinstance(arg.value, SigmaCasedString) for arg in args]
+        if any(cased) and not (self.in_expressions_allow_cased and all(cased)):
             return False
 
         # SigmaTimestampPart is a SigmaNumber, but must be compared with a part of the field value. An
@@ -2388,7 +2406,10 @@ class TextQueryBackend(Backend):
     ) -> str | DeferredQueryExpression:
         """Conversion of field is null expression value expressions"""
         if isinstance(cond.value, SigmaQueryExpression):
-            return cond.value.finalize(field=self.escape_and_quote_field(cond.field))
+            return cond.value.finalize(
+                field=self.escape_and_quote_field(cond.field),
+                policy=self._pipeline_policy(),
+            )
         else:
             raise TypeError(f"Expected SigmaQueryExpression for cond.value, got {type(cond.value)}")
 
@@ -2444,7 +2465,7 @@ class TextQueryBackend(Backend):
         cond_value = cond.value
         if not isinstance(cond_value, SigmaQueryExpression):
             raise TypeError(f"Expected SigmaQueryExpression for cond.value, got {type(cond_value)}")
-        return cond_value.finalize()
+        return cond_value.finalize(policy=self._pipeline_policy())
 
     def convert_condition(
         self,

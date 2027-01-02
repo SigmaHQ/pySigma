@@ -530,7 +530,6 @@ class SigmaWindowsDashModifier(SigmaValueModifier[SigmaString, SigmaExpansion]):
     em_dash = chr(int("2014", 16))
     horizontal_bar = chr(int("2015", 16))
     dash_pattern = re.compile(f"\\B[-/{en_dash}{em_dash}{horizontal_bar}]\\b")
-    max_expanded_dashes = 3
 
     def modify(self, val: SigmaString) -> SigmaExpansion:
         self.check_not_applied_before()
@@ -547,9 +546,12 @@ class SigmaWindowsDashModifier(SigmaValueModifier[SigmaString, SigmaExpansion]):
             for part in with_placeholders.s
             if isinstance(part, Placeholder) and part.name == "_windash"
         )
-        if expanded_dashes > self.max_expanded_dashes:
+        from sigma.policy import default_policy
+
+        limit = (self.detection_item.policy or default_policy).max_windash_dashes
+        if limit is not None and expanded_dashes > limit:
             raise SigmaModifiedError(
-                "windash modifier expands at most three dash occurrences in one value; "
+                f"windash modifier expands at most {limit} dash occurrences in one value; "
                 "split multiple dash expansions into separate ORed string match conditions "
                 "with one dash expanded",
                 source=self.source,
@@ -558,7 +560,8 @@ class SigmaWindowsDashModifier(SigmaValueModifier[SigmaString, SigmaExpansion]):
         return SigmaExpansion(
             cast(
                 list[SigmaType],
-                with_placeholders.replace_placeholders(callback),
+                # The number of results is already limited by the number of dashes.
+                with_placeholders.replace_placeholders(callback, limit_expansions=False),
             )
         )
 

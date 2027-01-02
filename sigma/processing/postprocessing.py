@@ -87,6 +87,7 @@ class QuerySimpleTemplateTransformation(QueryPostprocessingTransformation):
         return format_simple_template(
             self.template,
             max_output_size=self._max_query_size(),
+            policy=None if self._pipeline is None else self._pipeline.resolve_policy(),
             query=query,
             rule=rule,
             pipeline=self._pipeline,

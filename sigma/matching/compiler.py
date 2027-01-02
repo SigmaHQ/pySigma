@@ -16,6 +16,7 @@ from sigma.exceptions import (
     SigmaError,
     SigmaFeatureNotSupportedByBackendError,
     SigmaPlaceholderError,
+    SigmaRegularExpressionError,
 )
 from sigma.rule.rule import SigmaRule
 from sigma.types import (
@@ -38,7 +39,7 @@ from sigma.types import (
 
 if TYPE_CHECKING:
     from sigma.policy import SigmaPolicy
-    from sigma.policy.regex_engine import RegexEngine
+    from sigma.policy.regex_engine import RegexEngine, RegexPattern
 # Type for compiled matcher callable: (data_dict, raw_log_or_none) -> bool
 CompiledMatcher = Callable[[dict[str, Any], str | None], bool]
 
@@ -61,10 +62,30 @@ class MatchCompiler:
         import sigma.policy as _policy
 
         self.policy: "SigmaPolicy" = policy or _policy.default_policy
+        # Compiled patterns. Rules can use the same pattern many times, e.g. with YAML aliases.
+        self._patterns: dict[tuple[str, int], RegexPattern] = {}
 
     @property
     def _engine(self) -> "RegexEngine":
         return self.policy.regex_engine
+
+    def _compile_regex(self, pattern: str, flags: int) -> "RegexPattern":
+        """Compile *pattern* with the regex engine of the policy.
+
+        Raises:
+            SigmaRegularExpressionError: if the engine rejects the pattern, e.g. because it is
+                invalid or exceeds a limit of the engine.
+        """
+        key = (pattern, int(flags))
+        if key in self._patterns:
+            return self._patterns[key]
+        engine = self._engine
+        try:
+            return self._patterns.setdefault(key, engine.compile(pattern, flags))
+        except engine.error as error:
+            raise SigmaRegularExpressionError(
+                f"Regular expression '{pattern}' is invalid: {error}"
+            ) from error
 
     def compile_rule(self, rule: SigmaRule) -> CompiledMatcher:
         """Compile a SigmaRule's conditions into a single callable matcher.
@@ -78,6 +99,9 @@ class MatchCompiler:
                 handled by a processing pipeline.
             SigmaFeatureNotSupportedByBackendError: if the rule contains a detection item that
                 can't be matched.
+            SigmaRegularExpressionError: if the regex engine rejects a ``|re`` value or the
+                pattern built from a wildcard string, e.g. because it exceeds a limit of the
+                engine.
         """
         return self.compile_rule_variants(rule)[1]
 
@@ -115,9 +139,11 @@ class MatchCompiler:
             expr = "(" + " or ".join(parts) + ")"
 
         # The flat variant evaluates the field comparisons directly on the event data.
-        flat_expr = expr
-        for wrapped, expression in closures.pop("_wrapped"):
-            flat_expr = flat_expr.replace(wrapped, expression)
+        # Markers contain NUL characters, which repr() always escapes. Therefore, field names and
+        # values from the rule can't contain a marker.
+        variants = closures.pop("_wrapped")
+        flat_expr = _MARKER_RE.sub(lambda m: variants[int(m[1])][1], expr)
+        expr = _MARKER_RE.sub(lambda m: variants[int(m[1])][0], expr)
 
         func_code = (
             f"def _match_flat(data, raw):\n    return {flat_expr}\n"
@@ -164,8 +190,7 @@ class MatchCompiler:
             closures["_field_exists"] = _field_exists
             lookup = f"_field_exists(data, {field_name!r})"
             wrapped = f"({lookup})" if value.exists else f"(not {lookup})"
-            closures["_wrapped"].append((wrapped, expression))
-            return wrapped
+            return _add_variants(closures, wrapped, expression)
         predicate = f"_field_{len(closures)}"
         closures[predicate] = _compile_predicate(expression, closures)
         closures["_match_values"] = _match_values
@@ -176,8 +201,7 @@ class MatchCompiler:
         wrapped = (
             f"({expression} if {fast_path} else _match_values(data, {field_name!r}, {predicate}))"
         )
-        closures["_wrapped"].append((wrapped, expression))
-        return wrapped
+        return _add_variants(closures, wrapped, expression)
 
     def _compile_field_value(self, field_name: str, value: Any, closures: dict[str, Any]) -> str:
         if isinstance(value, SigmaNull):
@@ -221,8 +245,7 @@ class MatchCompiler:
             closures[predicate] = _compile_predicate(expression, closures)
             closures["_match_field_reference"] = _match_field_reference
             wrapped = f"_match_field_reference(data, {field_name!r}, {ref_field!r}, {predicate})"
-            closures["_wrapped"].append((wrapped, expression))
-            return wrapped
+            return _add_variants(closures, wrapped, expression)
 
         elif isinstance(value, SigmaCompareExpression):
             num_val = value.number.number
@@ -255,7 +278,7 @@ class MatchCompiler:
             flags = 0
             for flag in value.flags:
                 flags |= value.sigma_to_python_flags[flag]
-            closures[var_name] = self._engine.compile(str(value.regexp), flags)
+            closures[var_name] = self._compile_regex(str(value.regexp), flags)
             closures["_search"] = _search
             return _present(field_name, f"_search({var_name}, data[{field_name!r}])")
 
@@ -307,7 +330,7 @@ class MatchCompiler:
             # Sigma wildcards also match line breaks
             flags = re.DOTALL if case_sensitive else re.DOTALL | re.IGNORECASE
             var_name = f"_pat_{len(closures)}"
-            closures[var_name] = self._engine.compile(regex_str, flags)
+            closures[var_name] = self._compile_regex(regex_str, flags)
             # fullmatch, because "$" also matches before a trailing newline in Python's re
             closures["_search"] = _search
             return _present(field_name, f"_search({var_name}, data[{field_name!r}], True)")
@@ -364,7 +387,7 @@ class MatchCompiler:
                 regex_str = self._sigma_string_to_regex(value, anchored=False)
                 var_name = f"_kw_{len(closures)}"
                 flags: int = re.DOTALL if case_sensitive else re.IGNORECASE | re.DOTALL
-                closures[var_name] = self._engine.compile(regex_str, flags)
+                closures[var_name] = self._compile_regex(regex_str, flags)
                 closures["_search"] = _search
                 return f"_search({var_name}, raw or '')"
         elif isinstance(value, SigmaRegularExpression):
@@ -372,7 +395,7 @@ class MatchCompiler:
             flags = 0
             for flag in value.flags:
                 flags |= value.sigma_to_python_flags[flag]
-            closures[var_name] = self._engine.compile(str(value.regexp), flags)
+            closures[var_name] = self._compile_regex(str(value.regexp), flags)
             closures["_search"] = _search
             return f"_search({var_name}, raw or '')"
         elif isinstance(value, SigmaExpansion):
@@ -386,6 +409,15 @@ class MatchCompiler:
     def _unsupported(self, message: str) -> str:
         """Raise an error for a detection item that can't be matched."""
         raise SigmaFeatureNotSupportedByBackendError(f"Matching: {message}")
+
+
+_MARKER_RE = re.compile("\x00([0-9]+)\x00")
+
+
+def _add_variants(closures: dict[str, Any], nested: str, flat: str) -> str:
+    """Register the nested and flat variant of an expression and return a marker for them."""
+    closures["_wrapped"].append((nested, flat))
+    return f"\x00{len(closures['_wrapped']) - 1}\x00"
 
 
 def _present(field_name: str, expression: str) -> str:

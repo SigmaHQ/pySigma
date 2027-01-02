@@ -15,6 +15,21 @@ length of the converted queries of the rules that a correlation rule references 
 ``SigmaConversionError`` during conversion. The limit is applied by backends that are based on
 ``TextQueryBackend`` only, other backends have to implement their own limit.
 
+Condition Depth Limit
+---------------------
+
+The operators ``and``, ``or`` and ``not`` of an extended condition may be nested at most
+``max_condition_depth`` levels deep. This is a setting of the
+:doc:`SigmaPolicy </guides/sigma_policy>` that the correlation rule is parsed with (default 50,
+``None`` disables the limit). The depth is counted as in the condition of a rule, see
+:doc:`/reference/rules`. Exceeding the limit raises a ``SigmaCorrelationConditionError`` when the
+correlation rule is parsed, and so does a condition that is nested too deeply for the parser.
+
+The limit applies to correlation rules that are loaded from YAML or from dicts. A
+``SigmaExtendedCorrelationCondition`` that is created directly in Python is trusted and its depth
+isn't checked. If it is nested very deeply, further steps like the conversion can raise a
+``RecursionError``.
+
 SigmaCorrelationRule
 --------------------
 

@@ -11,6 +11,7 @@ from typing import Self
 
 from sigma import exceptions as sigma_exceptions
 from sigma.correlations import SigmaCorrelationRule, SigmaRuleReference
+from sigma.policy.regex_check import regex_check_scope
 from sigma.rule import SigmaDetection, SigmaDetections, SigmaLogSource, SigmaRule, SigmaRuleBase
 from sigma.rule.base import check_alias_expansion
 from sigma.rule.logsource import EmptyLogSource
@@ -55,7 +56,7 @@ class SigmaGlobalFilter(SigmaDetections):
             rule reference in it isn't a string.
         :return: Parsed filter section.
         """
-        check_alias_expansion(detections, sigma_exceptions.SigmaFilterError, source)
+        check_alias_expansion(detections, sigma_exceptions.SigmaFilterError, source, policy=policy)
         try:
             if isinstance(detections["condition"], str):
                 condition = [detections["condition"]]
@@ -103,8 +104,8 @@ class SigmaGlobalFilter(SigmaDetections):
                 source=source,
             )
 
-        return cls(
-            detections={
+        with regex_check_scope(policy):
+            parsed_detections = {
                 name: SigmaDetection.from_definition(definition, source, policy)
                 for name, definition in detections.items()
                 if name
@@ -112,7 +113,9 @@ class SigmaGlobalFilter(SigmaDetections):
                     "condition",
                     "rules",
                 )  # TODO Fix standard
-            },
+            }
+        return cls(
+            detections=parsed_detections,
             rules=rules,
             condition=condition,
             source=source,
@@ -192,14 +195,14 @@ class SigmaFilter(SigmaRuleBase):
         :raises SigmaFilterError: if the ``filter`` section is missing or isn't a map.
         :return: Parsed filter.
         """
-        alias_error = cls.alias_expansion_error(
-            sigma_filter, collect_errors, source, sigma_exceptions.SigmaFilterError
+        document_error = cls.document_error(
+            sigma_filter, collect_errors, source, sigma_exceptions.SigmaFilterError, policy
         )
-        if alias_error is not None:
+        if document_error is not None:
             return cls(
                 logsource=EmptyLogSource(),
                 filter=EmptySigmaGlobalFilter(),
-                errors=[alias_error],
+                errors=[document_error],
                 source=source,
             )
         kwargs, errors = super().from_dict_common_params(
@@ -278,6 +281,11 @@ class SigmaFilter(SigmaRuleBase):
 
         # Don't apply filters to correlation rules
         if isinstance(rule, SigmaCorrelationRule):
+            return False
+
+        # A filter without a valid log source, e.g. one that was rejected with collect_errors,
+        # matches no rule
+        if isinstance(self.logsource, EmptyLogSource):
             return False
 
         # Check if logsource matches

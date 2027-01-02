@@ -22,7 +22,7 @@ from pyparsing import (
 from abc import ABC
 
 import sigma.exceptions as sigma_exceptions
-from sigma.conditions import unwrap_parse_result_operand
+from sigma.conditions import condition_depth, unwrap_parse_result_operand
 from sigma.exceptions import SigmaRuleLocation, SigmaTimespanError
 from sigma.processing.tracking import ProcessingItemTrackingMixin
 from sigma.rule import EnumLowercaseStringMixin, SigmaRule, SigmaRuleBase
@@ -278,6 +278,10 @@ class SigmaExtendedCorrelationCondition:
     """
     Extended correlation condition supporting boolean expressions with 'and', 'or', and 'not' operators.
     Uses pyparsing to parse the condition string into a structured representation.
+
+    The nesting depth of the operators isn't limited here: SigmaCorrelationRule.from_dict checks it
+    when a correlation rule is loaded. A condition that is created directly in Python is trusted. If
+    it is nested very deeply, further steps like the conversion can raise a RecursionError.
     """
 
     expression: str
@@ -295,6 +299,11 @@ class SigmaExtendedCorrelationCondition:
                 f"Failed to parse extended condition expression: {str(e)}",
                 source=self.source,
             )
+        except RecursionError:  # most pyparsing versions call themselves for each nesting level
+            raise sigma_exceptions.SigmaCorrelationConditionError(
+                "Extended condition expression is nested too deeply to be parsed",
+                source=self.source,
+            ) from None
 
     @classmethod
     def parse(cls, expression: str) -> CorrelationConditionItem | SigmaRuleReference:
@@ -599,11 +608,11 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
         source: SigmaRuleLocation | None = None,
         policy: "SigmaPolicy | None" = None,
     ) -> Self:
-        alias_error = cls.alias_expansion_error(
-            rule, collect_errors, source, sigma_exceptions.SigmaCorrelationRuleError
+        document_error = cls.document_error(
+            rule, collect_errors, source, sigma_exceptions.SigmaCorrelationRuleError, policy
         )
-        if alias_error is not None:
-            return cls(rules=[], errors=[alias_error], source=source)
+        if document_error is not None:
+            return cls(rules=[], errors=[document_error], source=source)
         kwargs, errors = super().from_dict_common_params(
             rule, collect_errors, source, policy=policy
         )
@@ -765,10 +774,25 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
                     )
                 else:
                     # Extended condition - parse as SigmaExtendedCorrelationCondition
+                    from sigma.policy import default_policy
+
                     try:
-                        condition = SigmaExtendedCorrelationCondition(
+                        extended_condition = SigmaExtendedCorrelationCondition(
                             condition_value, source=source
                         )
+                        # Checked before anything else walks the parse tree, because these steps
+                        # call themselves for each level.
+                        depth = condition_depth(
+                            extended_condition.parsed, (CorrelationConditionItem,)
+                        )
+                        limit = (policy or default_policy).max_condition_depth
+                        if limit is not None and depth > limit:
+                            raise sigma_exceptions.SigmaCorrelationConditionError(
+                                f"Extended condition expression is nested more than {limit} levels"
+                                + " deep",
+                                source=source,
+                            )
+                        condition = extended_condition
                     except sigma_exceptions.SigmaCorrelationConditionError as e:
                         errors.append(e)
             else:
@@ -883,16 +907,31 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
         Flattens the rules in the correlation rule and returns a list of Sigma rules. If include_correlations
         is set to False, only the Sigma rules are returned, excluding nested correlation rules.
 
+        Each rule is returned only once, at the position of its first reference, even if several
+        correlation rules refer to it.
+
         Returns:
             List of Sigma rules.
         """
         rules: list[SigmaRule | SigmaCorrelationRule] = []
-        for rule_ref in self.referenced_rules:
+        # Visiting each rule only once keeps the effort linear. Following every path instead would
+        # grow exponentially with the nesting depth if correlation rules share referenced rules. A
+        # stack is used because a chain of rules can be longer than the recursion limit of Python.
+        visited: set[int] = {id(self)}
+        stack = [iter(self.referenced_rules)]
+        while stack:
+            rule_ref = next(stack[-1], None)
+            if rule_ref is None:
+                stack.pop()
+                continue
             rule = rule_ref.rule
+            if id(rule) in visited:
+                continue
+            visited.add(id(rule))
             if isinstance(rule, SigmaCorrelationRule):
                 if include_correlations:
                     rules.append(rule)
-                rules.extend(rule.flatten_rules(include_correlations))
+                stack.append(iter(rule.referenced_rules))
             else:
                 rules.append(rule)
         return rules

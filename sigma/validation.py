@@ -1,5 +1,5 @@
 from collections import defaultdict
-from typing import Any, DefaultDict, Iterable, Iterator, Type
+from typing import TYPE_CHECKING, Any, DefaultDict, Iterable, Iterator, Type
 from uuid import UUID
 from sigma.exceptions import SigmaConfigurationError, SigmaValidatorConfigurationParsingError
 from sigma.rule import SigmaRule
@@ -8,6 +8,9 @@ from sigma.validators.base import SigmaRuleValidator, SigmaValidationIssue
 import yaml
 
 from sigma.validators.core import validator_classname_to_identifier
+
+if TYPE_CHECKING:
+    from sigma.policy import SigmaPolicy
 
 
 class SigmaValidator:
@@ -37,7 +40,10 @@ class SigmaValidator:
 
     @classmethod
     def from_dict(
-        cls, d: dict[str, Any], validators: dict[str, Type[SigmaRuleValidator]]
+        cls,
+        d: dict[str, Any],
+        validators: dict[str, Type[SigmaRuleValidator]],
+        policy: "SigmaPolicy | None" = None,
     ) -> "SigmaValidator":
         """
         Instantiate SigmaValidator from dict definition. The dict should have the following
@@ -54,10 +60,12 @@ class SigmaValidator:
         :type d: dict
         :param validators: Mapping from string identifiers to validator classes.
         :type validators: dict[str, SigmaRuleValidator]
+        :param policy: Policy with the limits for the definition (default: global default policy).
+        :type policy: SigmaPolicy | None
         :return: Instantiated SigmaValidator
         :rtype: SigmaValidator
         """
-        check_alias_expansion(d, SigmaConfigurationError)
+        check_alias_expansion(d, SigmaConfigurationError, policy=policy)
 
         # Build validator class set
         vs = set()
@@ -111,14 +119,21 @@ class SigmaValidator:
 
     @classmethod
     def from_yaml(
-        cls, validator_config: str, validators: dict[str, Type[SigmaRuleValidator]]
+        cls,
+        validator_config: str,
+        validators: dict[str, Type[SigmaRuleValidator]],
+        policy: "SigmaPolicy | None" = None,
     ) -> "SigmaValidator":
         try:
-            return cls.from_dict(yaml.safe_load(validator_config), validators)
+            return cls.from_dict(yaml.safe_load(validator_config), validators, policy)
         except yaml.parser.ParserError as e:
             raise SigmaValidatorConfigurationParsingError(
                 f"Error in parsing of a Sigma validation configuration file: {str(e)}"
             ) from e
+        except RecursionError:  # the YAML parser calls itself for each nesting level
+            raise SigmaValidatorConfigurationParsingError(
+                "Sigma validation configuration file is nested too deeply to be parsed"
+            ) from None
 
     def validate_rule(self, rule: SigmaRule) -> list[SigmaValidationIssue]:
         """

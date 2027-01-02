@@ -40,7 +40,7 @@ The simplest conversion workflow involves three steps:
    backend = TextQueryTestBackend()
 
    # Step 3: Convert
-   collection = SigmaCollection(rules=[rule])
+   collection = SigmaCollection([rule])
    result = backend.convert(collection)
 
 The result is a list of queries in the backend's output format.
@@ -91,6 +91,10 @@ Loading from Dicts
    # Parse YAML yourself and pass dicts
    rules_data = [yaml.safe_load(open(f)) for f in rule_files]
    collection = SigmaCollection.from_dicts(rules_data)
+
+``from_dicts`` expands ``action: global`` and ``action: repeat`` without modifying the input
+dictionaries. You can reuse the same documents to build a fresh collection for each backend.
+The expanded rules export as standalone rules without the collection actions.
 
 Merging Collections
 ^^^^^^^^^^^^^^^^^^^
@@ -170,6 +174,13 @@ a SIEM):
 Error Handling
 --------------
 
+If you load rules with ``SigmaCollection.from_yaml(..., collect_errors=True)`` and a detection
+fails to parse, the rule stays in the collection with its error recorded in ``collection.errors``.
+It produces no query, so the backend can still convert the other rules.
+If a correlation references that rule, the backend raises a ``SigmaConversionError`` instead of
+building a query from an incomplete set of rules. With ``collect_errors=True`` on the backend,
+the error appears in ``backend.errors`` and conversion continues with unrelated rules.
+
 By default, conversion raises exceptions on errors. You can collect errors instead:
 
 .. code-block:: python
@@ -180,6 +191,12 @@ By default, conversion raises exceptions on errors. You can collect errors inste
    # Check for errors
    for rule, error in backend.errors:
        print(f"Error converting '{rule.title}': {error}")
+
+Rules that use features which are not supported by the backend cause a
+:class:`~sigma.exceptions.SigmaFeatureNotSupportedByBackendError`. Like all other errors derived from
+:class:`~sigma.exceptions.SigmaError`, it is collected for Sigma rules as well as for correlation
+rules, so the remaining rules are still converted. If the error itself doesn't carry a location,
+its ``source`` attribute is set to the location of the rule that failed to convert.
 
 Converting Individual Rules
 ---------------------------

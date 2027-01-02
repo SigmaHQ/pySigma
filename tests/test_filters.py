@@ -727,6 +727,50 @@ def test_filter_invalid_rules_type():
         )
 
 
+@pytest.mark.parametrize("reference", [0, 1, True, {"id": "abc"}, ["abc"], None])
+def test_filter_non_string_rule_reference(reference):
+    """Non-string entries in the rules list are rejected instead of being looked up."""
+    with pytest.raises(SigmaFilterRuleReferenceError, match="must be a rule ID or name"):
+        SigmaGlobalFilter.from_dict(
+            {
+                "rules": ["6f3e2987-db24-4c78-a860-b4f4095a7095", reference],
+                "selection": {"User|startswith": "adm_"},
+                "condition": "not selection",
+            }
+        )
+
+
+def test_filter_non_string_rule_reference_collected():
+    """A non-string rule reference is collected as error and the filter isn't applied."""
+    collection = SigmaCollection.from_yaml(
+        """
+title: Rule
+id: 5013332f-8a70-4e04-bcc1-06a98a2cca2e
+logsource:
+    category: test
+detection:
+    selection:
+        field: value
+    condition: selection
+---
+title: Filter
+logsource:
+    category: test
+filter:
+    rules:
+        - 0
+    selection:
+        User: admin
+    condition: not selection
+""",
+        collect_errors=True,
+    )
+    errors = collection.filters[0].errors
+    assert len(errors) == 1
+    assert isinstance(errors[0], SigmaFilterRuleReferenceError)
+    assert TextQueryTestBackend().convert(collection) == ['field="value"']
+
+
 def test_filter_to_dict_with_any_rules():
     """Test SigmaGlobalFilter to_dict with 'any' rules."""
     gf = SigmaGlobalFilter.from_dict(
@@ -1092,3 +1136,29 @@ def test_sigmafilter_collect_errors_false_raises():
     """Without collect_errors the first recognized error is raised as a SigmaError."""
     with pytest.raises(SigmaLogsourceError):
         SigmaFilter.from_dict({"title": "Test"}, collect_errors=False)
+
+
+def test_filter_without_logsource_is_not_applied():
+    """A filter whose log source is missing carries an error and must not break the other rules."""
+    collection = SigmaCollection.from_yaml(
+        """
+title: Rule
+logsource:
+    category: test
+detection:
+    sel:
+        field: value
+    condition: sel
+---
+title: Filter
+filter:
+    rules: any
+    excluded:
+        user: admin
+    condition: not excluded
+""",
+        collect_errors=True,
+    )
+    assert [type(e) for e in collection.errors] == [SigmaLogsourceError]
+    assert len(collection.rules) == 1
+    assert list(collection.rules[0].detection.detections) == ["sel"]

@@ -4,14 +4,16 @@ from abc import ABC, abstractmethod
 import dataclasses
 import threading
 import types
-from typing import Any, Iterable, cast, Union, get_type_hints, TYPE_CHECKING
+from typing import ClassVar, Any, Iterable, cast, Union, get_type_hints, TYPE_CHECKING
 from dataclasses import dataclass, field, replace
-from sigma.conditions import ConditionOR
+from sigma.conditions import ConditionAND, ConditionOR
+from sigma.modifiers import SigmaBase64OffsetModifier, SigmaFieldReferenceModifier
 from sigma.correlations import SigmaCorrelationCondition, SigmaCorrelationRule
 from sigma.processing.regex import ProcessingRegularExpressionMixin
 from sigma.rule import SigmaRule, SigmaDetection, SigmaDetectionItem
 from sigma.exceptions import (
     SigmaConfigurationError,
+    SigmaError,
     SigmaTransformationError,
 )
 from sigma.types import (
@@ -362,6 +364,42 @@ class FieldMappingTransformationBase(DetectionItemTransformation):
         else:
             return [field]
 
+    @staticmethod
+    def _sync_original_value(detection_item: SigmaDetectionItem) -> None:
+        """
+        Update the original value of a detection item whose value list was replaced.
+
+        The original value of a field reference is the name of the referenced field. It is only
+        used if applying the modifiers to it results in the same detection item again. In all
+        other cases conversion is disabled to prevent to_plain() from producing wrong output.
+        """
+        if SigmaFieldReferenceModifier in detection_item.modifiers:
+            original_value: list[SigmaType] = []
+            try:
+                for value in detection_item.value:
+                    if isinstance(value, SigmaFieldReference):
+                        name = SigmaString(value.field)
+                        if name.to_plain() != value.field:  # parsing changed it, take it literally
+                            name = SigmaString.from_str(value.field)
+                        original_value.append(name)
+                restored = SigmaDetectionItem(
+                    detection_item.field,
+                    detection_item.modifiers,
+                    original_value,
+                    policy=detection_item.policy,
+                )
+            except (SigmaError, TypeError, UnicodeError):  # not a valid value for the modifiers
+                restored = None
+            if (
+                restored is not None
+                and restored.value == detection_item.value
+                and restored.value_linking == detection_item.value_linking
+                and restored.negated == detection_item.negated
+            ):
+                detection_item.original_value = original_value
+                return
+        detection_item.disable_conversion_to_plain()
+
     def apply_detection(self, detection: SigmaDetection) -> None:
         for i, detection_item in enumerate(detection.detection_items):
             if isinstance(detection_item, SigmaDetection):  # recurse into nested detection items
@@ -378,11 +416,17 @@ class FieldMappingTransformationBase(DetectionItemTransformation):
                 ):
                     before = self._size_before(detection_item)
                     if (r := self.apply_detection_item(detection_item)) is not None:
-                        if isinstance(r, SigmaDetectionItem) and r.value is not value_before:
-                            # The value list was replaced, so original_value is no longer in sync
-                            # with the current values. Disable conversion to prevent to_plain()
-                            # from producing stale output.
-                            r.disable_conversion_to_plain()
+                        if isinstance(r, SigmaDetectionItem):
+                            # Without a field name the item can't be converted, and the part after a
+                            # pipe would be parsed as modifier.
+                            if SigmaFieldReferenceModifier in r.modifiers and (
+                                not r.field or "|" in r.field
+                            ):
+                                r.disable_conversion_to_plain()
+                            elif r.value is not value_before:
+                                # The value list was replaced, so original_value is no longer in
+                                # sync with the current values.
+                                self._sync_original_value(r)
                         detection.detection_items[i] = r
                         self.processing_item_applied(r)
                     self._track_growth(before, detection.detection_items[i])
@@ -462,24 +506,25 @@ class FieldMappingTransformationBase(DetectionItemTransformation):
         """Apply field name transformations to field references in detection item values."""
         new_values: list[SigmaType] = []
         fieldref_match = False
+        fieldref_changed = False
         for value in detection_item.value:
             if isinstance(value, SigmaFieldReference) and (
                 self.processing_item is None or self.processing_item.match_field_in_value(value)
             ):
+                mapped_fields = self._apply_field_name(value.field)
                 new_values.extend(
-                    (
-                        replace(value, field=mapped_field)
-                        for mapped_field in self._apply_field_name(value.field)
-                    )
+                    (replace(value, field=mapped_field) for mapped_field in mapped_fields)
                 )
                 fieldref_match = True
+                fieldref_changed = fieldref_changed or mapped_fields != [value.field]
                 if self._budget is not None:
                     self._budget.check(len(new_values) - len(detection_item.value))
             else:
                 new_values.append(value)
 
-        if fieldref_match:  # replace value only if something matched
+        if fieldref_changed:  # replace value only if a referenced field name was changed
             detection_item.value = new_values
+        if fieldref_match:
             result: SigmaDetectionItem | SigmaDetection = detection_item
 
         field = detection_item.field
@@ -512,7 +557,8 @@ class FieldMappingTransformationBase(DetectionItemTransformation):
                         dataclasses.replace(detection_item, field=field, auto_modifiers=False)
                         for field in mapping
                     ],
-                    item_linking=ConditionOR,
+                    # A negated item must match none of the mapped fields.
+                    item_linking=ConditionAND if detection_item.negated else ConditionOR,
                 )
         if field_match or fieldref_match:  # field name was changed or field reference was mapped
             if self._pipeline is not None and mapping is not None:
@@ -529,6 +575,9 @@ class ValueTransformation(DetectionItemTransformation):
     are inserted into the value list or None if the original value should be passed through. An
     empty list should be returned by apply_value to drop the value from the transformed results.
     """
+
+    # Set by subclasses that rewrite strings, which would break base64 encoded values.
+    skip_base64offset: ClassVar[bool] = False
 
     def __post_init__(self) -> None:
         argtypes = list(
@@ -549,12 +598,17 @@ class ValueTransformation(DetectionItemTransformation):
 
     def apply_detection_item(self, detection_item: SigmaDetectionItem) -> SigmaDetectionItem | None:
         """Call apply_value for each value and integrate results into value list."""
-        results = []
+        results: list[SigmaType] = []
         modified = False
         grown_elements = 0  # growth of the value list so far, checked against the rule budget
         grown_length = 0
+        skip_expansions = (
+            self.skip_base64offset and SigmaBase64OffsetModifier in detection_item.modifiers
+        )
         for value in detection_item.value:
-            if self.value_types is None or isinstance(
+            if skip_expansions and isinstance(value, SigmaExpansion):
+                results.append(value)
+            elif self.value_types is None or isinstance(
                 value, self.value_types
             ):  # run replacement if no type annotation is defined or matching to type of value
                 res = self.apply_value(detection_item.field, value)
@@ -619,15 +673,47 @@ class ValueTransformation(DetectionItemTransformation):
         The type annotation of the val argument is used to skip incompatible values.
         """
 
+    def apply_value_to_expansion(
+        self, field: str | None, expansion: SigmaExpansion
+    ) -> SigmaExpansion | list[SigmaType] | None:
+        """
+        Call apply_value for each value of an expansion, as generated by the windash modifier. The
+        results remain an expansion and therefore stay OR-linked.
+        Returns None if no value was changed.
+        """
+        results: list[SigmaType] = []
+        modified = False
+        for value in expansion.values:
+            res = self.apply_value(field, value)
+            if res is None:
+                results.append(value)
+                continue
+            new_values = [res] if isinstance(res, SigmaType) else list(res)
+            modified = (
+                modified
+                or len(new_values) != 1
+                or type(new_values[0]) is not type(value)
+                or new_values[0] != value
+            )
+            results.extend(new_values)
+        if not modified:
+            return None
+        return SigmaExpansion(results) if results else []
+
 
 class StringValueTransformation(ValueTransformation):
     """
-    Base class for transformations that operate on SigmaString values.
+    Base class for transformations that operate on SigmaString values. Values encoded by the
+    base64offset modifier are left unchanged.
     """
+
+    skip_base64offset: ClassVar[bool] = True
 
     def apply_value(
         self, field: str | None, val: SigmaType
     ) -> (SigmaType | list[SigmaType]) | None:
+        if isinstance(val, SigmaExpansion):
+            return self.apply_value_to_expansion(field, val)
         if isinstance(val, SigmaString):
             return self.apply_string_value(field, val)
         return None
@@ -656,15 +742,18 @@ class ConditionTransformation(PreprocessingTransformation):
     def apply(self, rule: SigmaRule | SigmaCorrelationRule) -> None:
         super().apply(rule)
         if isinstance(rule, SigmaRule):
-            for i, condition in enumerate(rule.detection.parsed_condition):
+            changed = False
+            for condition in rule.detection.parsed_condition:
                 condition_before = condition.condition
                 self.apply_condition(condition)
-                if (
-                    condition.condition != condition_before
-                ):  # Condition was changed by transformation,
-                    self.processing_item_applied(
-                        condition
-                    )  # mark as processed by processing item containing this transformation
+                if condition.condition != condition_before:
+                    changed = True
+                    self.processing_item_applied(condition)
+            if changed:
+                # Keep the exported conditions in sync without mutating the caller's input list.
+                rule.detection.condition = [
+                    cond.condition for cond in rule.detection.parsed_condition
+                ]
 
     @abstractmethod
     def apply_condition(self, cond: "SigmaCondition") -> None:

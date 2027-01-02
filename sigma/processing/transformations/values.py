@@ -19,6 +19,12 @@ from sigma.processing.transformations.base import (
     _detection_size,
 )
 from sigma.rule import SigmaDetection, SigmaDetectionItem
+from sigma.modifiers import (
+    SigmaAllModifier,
+    SigmaCaseSensitiveModifier,
+    SigmaModifier,
+    SigmaNegateModifier,
+)
 from sigma.exceptions import (
     SigmaRegularExpressionError,
     SigmaValueError,
@@ -28,6 +34,7 @@ from sigma.policy.regex_engine import RegexPattern
 from sigma.types import (
     Placeholder,
     SigmaBool,
+    SigmaCasedString,
     SigmaExpansion,
     SigmaNull,
     SigmaNumber,
@@ -35,6 +42,7 @@ from sigma.types import (
     SigmaRegularExpressionFlag,
     SigmaString,
     SigmaStringPartType,
+    SigmaTimestampPart,
     SigmaType,
     SpecialChars,
 )
@@ -59,6 +67,11 @@ class HashesFieldsDetectionItemTransformation(DetectionItemTransformation):
         field_to_parse (list[str]): List of field names to parse for hash values. Defaults to ["Hashes", "Hash"].
         hash_lengths (dict[int, str]): Mapping of hash lengths to their corresponding algorithms.
 
+    The new detection items keep the ``all``, ``neq`` and ``cased`` modifiers of the original item
+    and are linked so that they match the same events as the original item: with OR by default,
+    with AND if the original item has either ``all`` or ``neq``, and with OR again if it has both.
+    Other modifiers, like ``contains``, are dropped because the new fields contain only the hash.
+
     Example:
         Input:
             Hashes:
@@ -74,6 +87,11 @@ class HashesFieldsDetectionItemTransformation(DetectionItemTransformation):
     drop_algo_prefix: bool = False
     field_to_parse: list[str] = field(default_factory=lambda: ["Hashes", "Hash"])
     hash_lengths: ClassVar[dict[int, str]] = {32: "MD5", 40: "SHA1", 64: "SHA256", 128: "SHA512"}
+    carried_modifiers: ClassVar[tuple[type[SigmaModifier[Any, Any]], ...]] = (
+        SigmaAllModifier,
+        SigmaNegateModifier,
+        SigmaCaseSensitiveModifier,
+    )
 
     def apply_detection_item(
         self, detection_item: SigmaDetectionItem
@@ -108,7 +126,7 @@ class HashesFieldsDetectionItemTransformation(DetectionItemTransformation):
                     f"No valid hash algorithm found in Hashes field. Please use one of the following: {', '.join(self.valid_hash_algos)}"
                 )
 
-            return self._create_new_detection_items(algo_dict)
+            return self._create_new_detection_items(algo_dict, detection_item)
         else:
             return None
 
@@ -177,34 +195,46 @@ class HashesFieldsDetectionItemTransformation(DetectionItemTransformation):
         """
         return f"{self.field_prefix}{'' if self.drop_algo_prefix else hash_algo}"
 
-    def _create_new_detection_items(self, algo_dict: dict[str, list[str]]) -> SigmaDetection:
+    def _create_new_detection_items(
+        self, algo_dict: dict[str, list[str]], detection_item: SigmaDetectionItem
+    ) -> SigmaDetection:
         """
         Creates new detection items based on the parsed hash values.
 
         Args:
             algo_dict (dict[str, list[str]]): A dictionary mapping field names to lists of hash values.
+            detection_item (SigmaDetectionItem): The original detection item whose modifiers are carried over.
 
         Returns:
             SigmaDetection: A new SigmaDetection object containing the created detection items.
         """
+        modifiers = [m for m in detection_item.modifiers if m in self.carried_modifiers]
+        # Negating "any of the hashes matches" means "none of them matches", and with all, "every
+        # hash matches" is required. Both together are "not every hash matches", which is again an
+        # OR of the negated items.
+        item_linking: type[ConditionAND | ConditionOR] = (
+            ConditionAND
+            if (SigmaAllModifier in modifiers) != (SigmaNegateModifier in modifiers)
+            else ConditionOR
+        )
         return SigmaDetection(
             detection_items=[
                 SigmaDetectionItem(
                     field=k if k != "keyword" else None,
-                    modifiers=[],
+                    modifiers=list(modifiers),
                     value=[SigmaString(x) for x in v],
                 )
                 for k, v in algo_dict.items()
                 if k
             ],
-            item_linking=ConditionOR,
+            item_linking=item_linking,
         )
 
 
 @dataclass
 class ReplaceStringTransformation(StringValueTransformation):
     """
-    Replace string part matched by regular expresssion with replacement string that can reference
+    Replace string part matched by regular expression with replacement string that can reference
     capture groups. Normally, the replacement operates on the plain string representation of the
     SigmaString. This allows also to include special characters and placeholders in the replacement.
     By enabling the skip_special parameter, the replacement is only applied to the plain string
@@ -233,7 +263,8 @@ class ReplaceStringTransformation(StringValueTransformation):
     def apply_value(
         self, field: str | None, val: SigmaType
     ) -> (SigmaType | list[SigmaType]) | None:
-        if isinstance(val, SigmaNumber):
+        # SigmaTimestampPart is a SigmaNumber, but a string would lose which part is compared.
+        if isinstance(val, SigmaNumber) and not isinstance(val, SigmaTimestampPart):
             return self.apply_string_value(field, SigmaString(str(val)))
         return super().apply_value(field, val)
 
@@ -340,7 +371,7 @@ class ReplaceStringTransformation(StringValueTransformation):
         keep_original(pos, len(plain))
         flush_pending()
 
-        replaced = SigmaString()
+        replaced = type(val)()
         replaced.s = result
         return replaced._merge_strs()
 
@@ -358,9 +389,9 @@ class MapStringTransformation(StringValueTransformation):
     ) -> (SigmaType | list[SigmaType]) | None:
         mapped = self.mapping.get(str(val), None)
         if isinstance(mapped, str):
-            return SigmaString(mapped)
+            return type(val)(mapped)
         elif isinstance(mapped, list):
-            return [SigmaString(item) for item in mapped]
+            return [type(val)(item) for item in mapped]
         else:
             return None
 
@@ -378,7 +409,8 @@ class RegexTransformation(StringValueTransformation):
       both case variants.
 
     This transformation is intended to be used to emulate case insensitive matching in backends that
-    don't support it natively.
+    don't support it natively. Values with the cased modifier are always converted with the plain
+    method, because they must match case-sensitively.
     """
 
     method: Literal["plain", "ignore_case_flag", "ignore_case_brackets"] = "ignore_case_brackets"
@@ -397,11 +429,12 @@ class RegexTransformation(StringValueTransformation):
         if val == "":
             return val
 
+        # values with the cased modifier must stay case-sensitive
+        method = "plain" if isinstance(val, SigmaCasedString) else self.method
+
         for sc in val.s:  # iterate over all SigmaString components (strings and special chars)
             if isinstance(sc, str):  # if component is a string
-                if (
-                    self.method == "ignore_case_brackets"
-                ):  # wrap each character in a bracket expression
+                if method == "ignore_case_brackets":  # wrap each character in a bracket expression
                     regex += "".join(
                         f"[{c.lower()}{c.upper()}]" if c.isalpha() else re.escape(c) for c in sc
                     )
@@ -419,7 +452,7 @@ class RegexTransformation(StringValueTransformation):
                 raise SigmaConfigurationError(
                     f"Placeholder '{sc.name}' can't be converted to a regular expression. Please use a placeholder resolution transformation before."
                 )
-        if self.method == "ignore_case_flag":
+        if method == "ignore_case_flag":
             return SigmaRegularExpression(regex, {SigmaRegularExpressionFlag.IGNORECASE})
         else:
             return SigmaRegularExpression(regex)
@@ -479,25 +512,24 @@ class SetValueTransformation(ValueTransformation):
 class ConvertTypeTransformation(ValueTransformation):
     """
     Convert type of value. The conversion into strings and numbers is currently supported.
+    Timestamp parts (e.g. from the ``hour`` modifier) are left unchanged.
     """
 
     target_type: Literal["str", "num"]
 
     def apply_value(
         self, field: str | None, val: SigmaType
-    ) -> (SigmaString | SigmaNumber | SigmaExpansion) | None:
+    ) -> (SigmaType | list[SigmaType]) | None:
+        if isinstance(val, SigmaExpansion):
+            if any(isinstance(entry, SigmaExpansion) for entry in val.values):
+                return None  # encoded values, e.g. from windash|base64offset, are not converted
+            return self.apply_value_to_expansion(field, val)
+
         if self.target_type == "str":
-            # Only convert SigmaNumber to SigmaString
-            if isinstance(val, SigmaNumber):
+            # Only convert SigmaNumber to SigmaString. SigmaTimestampPart is a SigmaNumber, but a
+            # string would lose which part of the field value is compared.
+            if isinstance(val, SigmaNumber) and not isinstance(val, SigmaTimestampPart):
                 return SigmaString(str(val))
-
-            if isinstance(val, SigmaExpansion):
-                for i, entry in enumerate(val.values):
-                    # Only convert SigmaNumber entries to SigmaString
-                    if isinstance(entry, SigmaNumber):
-                        val.values[i] = SigmaString(str(entry))
-
-                return val
 
             # Return None for other types - no conversion
             return None
@@ -510,19 +542,6 @@ class ConvertTypeTransformation(ValueTransformation):
                     raise SigmaValueError(
                         f"Value '{val}' can't be converted to number for {str(self)}"
                     )
-
-            if isinstance(val, SigmaExpansion):
-                for i, entry in enumerate(val.values):
-                    # Only convert SigmaString entries to SigmaNumber
-                    if isinstance(entry, SigmaString):
-                        try:
-                            val.values[i] = SigmaNumber(str(entry))
-                        except SigmaValueError:
-                            raise SigmaValueError(
-                                f"Value '{entry}' can't be converted to number for {str(self)}"
-                            )
-
-                return val
 
             # Return None for other types - no conversion
             return None
@@ -569,6 +588,10 @@ class ExtractFieldsTransformation(DetectionItemTransformation):
     Multiple values are each transformed independently. Each value's extracted fields are
     AND-linked within a nested SigmaDetection, and the outer linking follows the detection
     item's value_linking (default OR).
+
+    The new detection items keep the ``neq`` and ``cased`` modifiers of the original item. With
+    ``neq`` both linkings are swapped, because a value is already excluded if one of its extracted
+    fields differs.
 
     The regex pattern must contain at least one named group. Groups without names are ignored.
 
@@ -635,11 +658,34 @@ class ExtractFieldsTransformation(DetectionItemTransformation):
             except ValueError:
                 return SigmaString(value)
 
+    @staticmethod
+    def _create_detection_item(
+        field: str | None, value: SigmaType, original: SigmaType, negated: bool
+    ) -> SigmaDetectionItem:
+        """
+        Create a detection item for a value that was taken from the original value. The item is
+        case-sensitive if the original value is and negated if the original item is.
+        """
+        modifiers: list[type[SigmaModifier[Any, Any]]] = []
+        if isinstance(original, SigmaCasedString) and isinstance(value, SigmaString):
+            modifiers.append(SigmaCaseSensitiveModifier)
+        if negated:
+            modifiers.append(SigmaNegateModifier)
+        return SigmaDetectionItem(field=field, modifiers=modifiers, value=[value])
+
     def apply_detection_item(self, detection_item: SigmaDetectionItem) -> SigmaDetection | None:
         if not isinstance(detection_item.value, list) or not all(
             isinstance(v, SigmaString) for v in detection_item.value
         ):
             return None
+
+        # Negating "all extracted fields match" means "at least one of them doesn't match", and
+        # negating "any of the values matches" means "none of them matches".
+        negated = detection_item.negated
+        field_linking: type[ConditionAND | ConditionOR] = ConditionOR if negated else ConditionAND
+        value_linking = detection_item.value_linking
+        if negated:
+            value_linking = ConditionOR if value_linking is ConditionAND else ConditionAND
 
         value_detections: list[SigmaDetectionItem | SigmaDetection] = []
         before = _detection_size(detection_item)
@@ -654,11 +700,7 @@ class ExtractFieldsTransformation(DetectionItemTransformation):
                 if self.preserve_unmatched:
                     # Preserve the original value as-is
                     value_detections.append(
-                        SigmaDetectionItem(
-                            field=detection_item.field,
-                            modifiers=[],
-                            value=[val],
-                        )
+                        self._create_detection_item(detection_item.field, val, val, negated)
                     )
                 # Otherwise, skip this value (dropped from results)
                 continue
@@ -672,15 +714,13 @@ class ExtractFieldsTransformation(DetectionItemTransformation):
                     f"{self.field_prefix}.{group_name}" if self.field_prefix else group_name
                 )
                 items.append(
-                    SigmaDetectionItem(
-                        field=field_name,
-                        modifiers=[],
-                        value=[self._convert_value(group_value)],
+                    self._create_detection_item(
+                        field_name, self._convert_value(group_value), val, negated
                     )
                 )
 
             if items:
-                value_detection = SigmaDetection(detection_items=items, item_linking=ConditionAND)
+                value_detection = SigmaDetection(detection_items=items, item_linking=field_linking)
                 value_detections.append(value_detection)
                 if self._budget is not None:
                     elements, length = _detection_size(value_detection)
@@ -696,5 +736,5 @@ class ExtractFieldsTransformation(DetectionItemTransformation):
 
         return SigmaDetection(
             detection_items=value_detections,
-            item_linking=detection_item.value_linking,
+            item_linking=value_linking,
         )

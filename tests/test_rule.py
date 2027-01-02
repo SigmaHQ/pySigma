@@ -1,7 +1,9 @@
 import pytest
+import yaml
 from datetime import date, datetime
 from uuid import UUID
 from sigma import conditions
+from sigma.collection import SigmaCollection
 from sigma.rule import (
     SigmaRuleTag,
     SigmaLogSource,
@@ -138,6 +140,18 @@ def test_sigmaruletag_fromstr_3dots():
     )
 
 
+def test_sigmaruletag_fromstr_source():
+    source = sigma_exceptions.SigmaRuleLocation("test.yml")
+    assert SigmaRuleTag.from_str("namespace.name", source).source == source
+
+
+def test_sigmaruletag_fromstr_nodot_source():
+    with pytest.raises(
+        sigma_exceptions.SigmaValueError, match="must start with namespace.*test.yml"
+    ):
+        SigmaRuleTag.from_str("tag", sigma_exceptions.SigmaRuleLocation("test.yml"))
+
+
 ### SigmaLogSource tests ###
 
 
@@ -204,6 +218,20 @@ def test_sigmalogsource_fromdict_service_not_str():
         SigmaLogSource.from_dict({"category": "category-id", "service": ["1", "2", "3"]})
 
 
+@pytest.mark.parametrize(
+    "logsource",
+    [
+        {"category": 0},
+        {"product": False},
+        {"product": "product-id", "service": []},
+        {"category": "category-id", "definition": {}},
+    ],
+)
+def test_sigmalogsource_fromdict_falsy_not_str(logsource):
+    with pytest.raises(sigma_exceptions.SigmaLogsourceError, match="must be string"):
+        SigmaLogSource.from_dict(logsource)
+
+
 def test_sigmalogsource_empty():
     with pytest.raises(sigma_exceptions.SigmaLogsourceError, match="can't be empty.*test.yml"):
         SigmaLogSource(None, None, None, source=sigma_exceptions.SigmaRuleLocation("test.yml"))
@@ -214,6 +242,36 @@ def test_sigmalogsource_fromdict_definition_not_str():
         SigmaLogSource.from_dict(
             {"category": "category-id", "definition": ["sysmon", "edr", "siem"]}
         )
+
+
+def test_sigmalogsource_to_dict():
+    assert SigmaLogSource("category-id", "product-id", None, "use it").to_dict() == {
+        "category": "category-id",
+        "product": "product-id",
+        "definition": "use it",
+    }
+
+
+def test_sigmalogsource_to_dict_without_source():
+    logsource = SigmaLogSource.from_dict(
+        {"product": "product-id"}, source=sigma_exceptions.SigmaRuleLocation("test.yml")
+    )
+    assert logsource.to_dict() == {"product": "product-id"}
+
+
+def test_sigmalogsource_to_dict_custom_attributes():
+    logsource_dict = {
+        "category": "category-id",
+        "product": "product-id",
+        "custom": "value",
+        "nested_custom": {"key": ["a", "b"]},
+    }
+    logsource = SigmaLogSource.from_dict(logsource_dict)
+    assert logsource.to_dict() == logsource_dict
+    assert SigmaLogSource.from_dict(logsource.to_dict()).custom_attributes == {
+        "custom": "value",
+        "nested_custom": {"key": ["a", "b"]},
+    }
 
 
 def test_sigmalogsource_str():
@@ -273,6 +331,27 @@ def test_sigmadetectionitem_keyword_single():
 def test_sigmadetectionitem_keyword_single_to_plain():
     """Single keyword detection."""
     assert SigmaDetectionItem(None, [], [SigmaString("value*")]).to_plain() == "value*"
+
+
+@pytest.mark.parametrize("key", ["field", "field|contains|all"])
+def test_sigmadetectionitem_empty_list_to_plain(key):
+    item = SigmaDetectionItem.from_mapping(key, [])
+    assert item.to_plain() == {key: []}
+    assert SigmaDetectionItem.from_mapping(key, item.to_plain()[key]) == item
+
+
+def test_sigmarule_empty_list_round_trip():
+    definition = {
+        "title": "Test",
+        "logsource": {"category": "test"},
+        "detection": {
+            "sel": [{"fieldA": [], "fieldB": None}, {"fieldA|contains|all": []}],
+            "condition": "sel",
+        },
+    }
+    exported = SigmaRule.from_dict(definition).to_dict()
+    assert exported == definition
+    assert SigmaRule.from_yaml(yaml.safe_dump(exported)).to_dict() == definition
 
 
 def test_sigmadetectionitem_disabled_to_plain():
@@ -434,6 +513,17 @@ def test_sigmadetectionitem_key_value_single_regexp():
         [SigmaRegularExpression("reg.*exp")],
         auto_modifiers=False,
     )
+
+
+@pytest.mark.parametrize("value", [123, 1.5, True, None, ["valid", 123]])
+@pytest.mark.parametrize("modifiers", ["re", "re|i", "re|expand"])
+def test_sigmadetectionitem_key_value_regexp_non_string(value, modifiers):
+    """Regular expression modifier with a value that is not a string in the rule."""
+    with pytest.raises(
+        sigma_exceptions.SigmaTypeError,
+        match="Regular expression modifier requires a string value.*Quote the value",
+    ):
+        SigmaDetectionItem.from_mapping(f"key|{modifiers}", value)
 
 
 def test_sigmadetectionitem_key_value_single_regexp_to_plain():
@@ -701,6 +791,34 @@ def test_sigmadetections_fromdict_no_condition():
             {"selection": {"key": "value"}},
             sigma_exceptions.SigmaRuleLocation("test.yml"),
         )
+
+
+@pytest.mark.parametrize("condition", [5, [["selection"]], {"k": "selection"}, ["selection", 5]])
+def test_sigmadetections_fromdict_non_string_condition(condition):
+    with pytest.raises(
+        sigma_exceptions.SigmaConditionError, match="string or a list of strings.*test.yml"
+    ):
+        SigmaDetections.from_dict(
+            {"selection": {"key": "value"}, "condition": condition},
+            sigma_exceptions.SigmaRuleLocation("test.yml"),
+        )
+
+
+@pytest.mark.parametrize("condition", ["5", "[[selection]]", "{k: selection}"])
+def test_sigmarule_non_string_condition_collected(condition):
+    parsed = SigmaRule.from_yaml(
+        f"""
+    title: Test
+    logsource:
+        product: windows
+    detection:
+        selection:
+            fieldA: valueA
+        condition: {condition}
+    """,
+        collect_errors=True,
+    )
+    assert [error.__class__ for error in parsed.errors] == [sigma_exceptions.SigmaConditionError]
 
 
 def test_sigmadetections_empty_condition_list():
@@ -1162,6 +1280,66 @@ def test_sigmarule_fields_not_list():
         )
 
 
+def test_sigmarule_fields_non_string_item():
+    with pytest.raises(
+        sigma_exceptions.SigmaFieldsError, match="must be a list of strings.*test.yml"
+    ):
+        SigmaRule.from_dict(
+            {"fields": ["fieldA", ["fieldB"]]},
+            source=sigma_exceptions.SigmaRuleLocation("test.yml"),
+        )
+
+
+def test_sigmarule_fields_non_string_item_collected():
+    parsed = SigmaRule.from_yaml(
+        """
+    title: Test
+    logsource:
+        product: windows
+    detection:
+        selection:
+            fieldA: valueA
+        condition: selection
+    fields: [[fieldA]]
+    """,
+        collect_errors=True,
+    )
+    assert [error.__class__ for error in parsed.errors] == [sigma_exceptions.SigmaFieldsError]
+    assert parsed.fields == []
+
+
+@pytest.mark.parametrize(
+    "item, expected_errors",
+    [
+        ("on", {sigma_exceptions.SigmaFieldsError, sigma_exceptions.SigmaConditionError}),
+        ("'on'", set()),
+    ],
+)
+def test_sigmarule_fields_and_condition_errors_collected(item, expected_errors):
+    rule = """title: {title}
+logsource:
+    product: windows
+detection:
+    sel:
+        Status: active
+    'on':
+        Status: enabled
+    condition: [sel, {item}]
+fields: [Status, {item}]
+"""
+    rules = "---\n".join(
+        [
+            rule.format(title="First", item="'on'"),
+            rule.format(title="Middle", item=item),
+            rule.format(title="Last", item="'on'"),
+        ]
+    )
+    first, middle, last = SigmaCollection.from_yaml(rules, collect_errors=True).rules
+    assert first.errors == []
+    assert {error.__class__ for error in middle.errors} == expected_errors
+    assert last.errors == []
+
+
 def test_sigmarule_bad_uuid():
     with pytest.raises(sigma_exceptions.SigmaIdentifierError, match="must be an UUID.*test.yml"):
         SigmaRule.from_dict(
@@ -1169,9 +1347,65 @@ def test_sigmarule_bad_uuid():
         )
 
 
+@pytest.mark.parametrize("rule_id", [5, ["a"], date(2024, 1, 2)])
+def test_sigmarule_non_string_id_raises(rule_id):
+    """Non-string rule ids must raise SigmaIdentifierError, not AttributeError or TypeError."""
+    with pytest.raises(sigma_exceptions.SigmaIdentifierError, match="must be an UUID"):
+        SigmaRule.from_dict({"id": rule_id})
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        """
+    title: Test
+    id: 5
+    logsource:
+        product: windows
+    detection:
+        selection_1:
+            fieldA: valueA
+        condition: selection_1
+    """,
+        """
+    title: Test
+    id: [a]
+    logsource:
+        product: windows
+    detection:
+        selection_1:
+            fieldA: valueA
+        condition: selection_1
+    """,
+        """
+    title: Test
+    id: 2024-01-02
+    logsource:
+        product: windows
+    detection:
+        selection_1:
+            fieldA: valueA
+        condition: selection_1
+    """,
+    ],
+)
+def test_sigmarule_non_string_id_collected(rule):
+    """Non-string rule ids must be collected as SigmaIdentifierError with collect_errors."""
+    parsed = SigmaRule.from_yaml(rule, collect_errors=True)
+    assert sigma_exceptions.SigmaIdentifierError in {error.__class__ for error in parsed.errors}
+    assert parsed.id is None
+
+
 def test_sigmarule_bad_name():
     with pytest.raises(sigma_exceptions.SigmaTypeError, match="must be a string.*test.yml"):
         SigmaRule.from_dict({"name": 123}, source=sigma_exceptions.SigmaRuleLocation("test.yml"))
+
+
+@pytest.mark.parametrize("name", [123, ["a"], {"a": "b"}])
+def test_sigmarule_bad_name_collect_errors(name):
+    rule = SigmaRule.from_dict({"name": name}, collect_errors=True)
+    assert any(isinstance(e, sigma_exceptions.SigmaTypeError) for e in rule.errors)
+    assert rule.name is None
 
 
 def test_sigmarule_empty_name():
@@ -1200,6 +1434,58 @@ def test_sigmarule_bad_status():
         SigmaRule.from_dict(
             {"status": "bad"}, source=sigma_exceptions.SigmaRuleLocation("test.yml")
         )
+
+
+def test_sigmarule_tags_source():
+    source = sigma_exceptions.SigmaRuleLocation("test.yml")
+    rule = SigmaRule.from_dict(
+        {
+            "title": "Test",
+            "tags": ["attack.execution"],
+            "logsource": {"category": "test"},
+            "detection": {"sel": {"field": "value"}, "condition": "sel"},
+        },
+        source=source,
+    )
+    assert rule.tags == [SigmaRuleTag("attack", "execution")]
+    assert rule.tags[0].source == source
+
+
+def test_sigmarule_bad_tag():
+    with pytest.raises(
+        sigma_exceptions.SigmaValueError, match="must start with namespace.*test.yml"
+    ):
+        SigmaRule.from_dict(
+            {"tags": ["tag"]}, source=sigma_exceptions.SigmaRuleLocation("test.yml")
+        )
+
+
+@pytest.mark.parametrize(
+    "related,message",
+    [
+        (["foo"], "must be maps with an id and type field"),
+        ([{"type": "derived"}], "must have an id field"),
+        ([{"id": "08fbc97d-0a2f-491c-ae21-8ffcfd3174e9"}], "must have a type field"),
+        ([{"id": 123, "type": "derived"}], "identifier must be a string UUID"),
+        ([{"id": "no-uuid", "type": "derived"}], "identifier must be an UUID"),
+        ([{"id": "08fbc97d-0a2f-491c-ae21-8ffcfd3174e9", "type": 123}], "type must be a string"),
+        (
+            [{"id": "08fbc97d-0a2f-491c-ae21-8ffcfd3174e9", "type": "same"}],
+            "not a Sigma related valid type",
+        ),
+    ],
+)
+def test_sigmarule_bad_related(related, message):
+    source = sigma_exceptions.SigmaRuleLocation("test.yml")
+    with pytest.raises(sigma_exceptions.SigmaRelatedError, match=f"{message}.*test.yml"):
+        SigmaRule.from_dict({"related": related}, source=source)
+
+    rule = SigmaRule.from_dict({"related": related}, collect_errors=True, source=source)
+    related_errors = [
+        error for error in rule.errors if isinstance(error, sigma_exceptions.SigmaRelatedError)
+    ]
+    assert len(related_errors) == 1
+    assert related_errors[0].source == source
 
 
 def test_sigmarule_bad_status_type():
@@ -1753,6 +2039,7 @@ def test_sigmarule_to_dict(sigma_rule: SigmaRule):
         "title": "Test",
         "id": "9a6cafa7-1481-4e64-89a1-1f69ed08618c",
         "name": "test",
+        "taxonomy": "test",
         "status": "test",
         "description": "This is a test",
         "references": [
@@ -1790,6 +2077,55 @@ def test_sigmarule_to_dict(sigma_rule: SigmaRule):
         "level": "low",
         "scope": ["scope1", "scope2"],
     }
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"license": "MIT"},
+        {"taxonomy": "custom"},
+        {
+            "license": "MIT",
+            "taxonomy": "on",
+            "related": [
+                {"id": "65c4e7a8-f59f-4c23-9035-aabe1a633583", "type": "similar"},
+                {"id": "65048a0f-1636-43fd-ac6c-6c40633a481d", "type": "derived"},
+            ],
+        },
+        {"related": []},
+        {},
+    ],
+)
+def test_sigmarule_metadata_round_trip(metadata):
+    definition = {
+        "title": "Test",
+        "logsource": {"category": "test"},
+        "detection": {"sel": {"field": "value"}, "condition": "sel"},
+        **metadata,
+    }
+    rule = SigmaRule.from_dict(definition)
+    exported = rule.to_dict()
+    assert exported == definition
+    assert SigmaRule.from_dict(exported) == rule
+    assert SigmaRule.from_yaml(yaml.safe_dump(exported)).to_dict() == definition
+
+
+@pytest.mark.parametrize("taxonomy", [["custom"], "", "\t"])
+def test_sigmarule_to_dict_skips_invalid_metadata_when_collecting_errors(taxonomy):
+    rule = SigmaRule.from_dict(
+        {
+            "title": "Test",
+            "license": 123,
+            "taxonomy": taxonomy,
+            "related": [{"type": "derived"}],
+            "logsource": {"category": "test"},
+            "detection": {"sel": {"field": "value"}, "condition": "sel"},
+        },
+        collect_errors=True,
+    )
+    exported = rule.to_dict()
+    assert {"license", "taxonomy", "related"}.isdisjoint(exported)
+    assert SigmaRule.from_dict(exported).taxonomy == "sigma"
 
 
 def test_sanitize_metadata_string_removes_control_characters():
@@ -1833,13 +2169,16 @@ def test_sigmarule_metadata_sanitization_from_dict():
     assert rule.title == "Title"
     assert rule.name == "name"
     assert rule.taxonomy == "sigma"
-    assert rule.description == "desc"
+    assert rule.description == "de sc"
     assert rule.license == "MIT"
+    exported = rule.to_dict()
+    assert exported["license"] == "MIT"
+    assert "taxonomy" not in exported
     assert rule.references == ["ref1", "ref2"]
     assert rule.tags == [SigmaRuleTag("attack", "execution")]
     assert rule.author == "Thomas"
     assert rule.fields == ["CommandLine"]
-    assert rule.falsepositives == ["Everything"]
+    assert rule.falsepositives == ["Every thing"]
     assert rule.scope == ["scope1"]
     assert rule.custom_attributes["custom"] == "value"
     assert rule.custom_attributes["nested_custom"] == {
@@ -1847,6 +2186,73 @@ def test_sigmarule_metadata_sanitization_from_dict():
         "list": ["ab", 1],
         "inner": {"x": "yz"},
     }
+
+
+def test_sigmarule_multiline_description_preserves_word_boundaries():
+    rule = SigmaRule.from_yaml("""
+title: Test
+id: 5d6c6d2c-1111-4c1c-9f1e-111111111111
+description: |
+    Sessions (the conversation and the
+    Intel record) go to the sessions folder.
+logsource:
+    category: proxy
+detection:
+    sel:
+        c-useragent: x
+    condition: sel
+""")
+    expected = "Sessions (the conversation and the Intel record) go to the sessions folder. "
+    assert rule.description == expected
+    assert rule.to_dict()["description"] == expected
+
+
+@pytest.mark.parametrize(
+    "separator",
+    ["\n", "\r", "\r\n", "\t", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"],
+)
+def test_sigmarule_descriptive_metadata_replaces_separators_with_spaces(separator: str):
+    rule = SigmaRule.from_dict(
+        {
+            "title": "Test",
+            "description": f"first{separator}second\x00\x1b\x7f",
+            "falsepositives": [f"third{separator}fourth"],
+            "logsource": {"category": "test"},
+            "detection": {"sel": {"field": "value"}, "condition": "sel"},
+        }
+    )
+    assert rule.description == "first second"
+    assert rule.falsepositives == ["third fourth"]
+    assert rule.to_dict()["description"] == "first second"
+
+    rule.description = f"changed{separator}description\x00"
+    rule.falsepositives = [f"changed{separator}false positive"]
+    exported = rule.to_dict()
+    assert exported["description"] == "changed description"
+    assert exported["falsepositives"] == ["changed false positive"]
+    assert SigmaRule.from_dict(exported).description == "changed description"
+
+
+def test_sigmarule_descriptive_metadata_preserves_plain_text_and_identifiers():
+    data = {
+        "title": "Test",
+        "name": "rule\nname",
+        "description": "Plain text with  two spaces.",
+        "falsepositives": ["Unknown"],
+        "fields": ["Com\nmandLine"],
+        "tags": ["attack.ex\necution"],
+        "logsource": {"category": "test"},
+        "detection": {"sel": {"field": "value"}, "condition": "sel"},
+    }
+    rule = SigmaRule.from_dict(data)
+    assert rule.description == "Plain text with  two spaces."
+    assert rule.falsepositives == ["Unknown"]
+    assert rule.name == "rulename"
+    assert rule.fields == ["CommandLine"]
+    assert rule.tags == [SigmaRuleTag("attack", "execution")]
+
+    del data["description"]
+    assert SigmaRule.from_dict(data).description is None
 
 
 def test_empty_detection():

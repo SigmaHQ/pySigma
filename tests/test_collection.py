@@ -1,3 +1,4 @@
+from copy import deepcopy
 from pathlib import Path
 from uuid import UUID
 
@@ -14,10 +15,12 @@ from sigma.correlations import (
 )
 from sigma.exceptions import (
     SigmaCollectionError,
+    SigmaDetectionError,
     SigmaModifierError,
     SigmaRuleLocation,
     SigmaError,
     SigmaRuleNotFoundError,
+    SigmaTypeError,
 )
 from sigma.rule import SigmaRule, SigmaLogSource
 
@@ -72,6 +75,37 @@ detection:
     assert len(collection.errors) == 1
     assert isinstance(collection.errors[0], SigmaCollectionError)
     assert "document 2 is not a mapping" in str(collection.errors[0])
+
+
+@pytest.mark.parametrize("name", ["[a, b]", "{a: b}", "123"])
+def test_from_yaml_non_string_rule_name_collect_errors(name):
+    rules = f"""
+title: Test
+id: 0d1c8c5c-4b6e-4d7f-9f3a-2b9e1c7a5d10
+name: {name}
+logsource:
+    category: test
+detection:
+    test:
+        field: value
+    condition: test
+---
+title: Correlation
+name: {name}
+correlation:
+    type: event_count
+    rules: 0d1c8c5c-4b6e-4d7f-9f3a-2b9e1c7a5d10
+    group-by: field
+    timespan: 5m
+    condition:
+        gte: 10
+"""
+    collection = SigmaCollection.from_yaml(rules, collect_errors=True)
+    assert len(collection) == 2
+    for rule in collection:
+        assert rule.name is None
+        assert any(isinstance(error, SigmaTypeError) for error in rule.errors)
+    assert collection.names_to_rules == {}
 
 
 def test_merge():
@@ -231,6 +265,29 @@ def test_action_repeat():
     )
 
 
+@pytest.mark.parametrize("use_global", [False, True])
+def test_collection_actions_preserve_input_documents(use_global):
+    documents = [
+        {
+            "title": "Logon",
+            "logsource": {"service": "security"},
+            "detection": {"selection": {"EventID": 4624}, "condition": "selection"},
+        },
+        {"action": "repeat", "detection": {"selection": {"EventID": 4625}}},
+    ]
+    if use_global:
+        documents.insert(0, {"action": "global", "logsource": {"product": "windows"}})
+    original = deepcopy(documents)
+
+    for _ in range(2):
+        collection = SigmaCollection.from_dicts(documents)
+        assert documents == original
+        event_ids = [rule.to_dict()["detection"]["selection"]["EventID"] for rule in collection]
+        assert event_ids == [4624, 4625]
+        if use_global:
+            assert all(rule.logsource.product == "windows" for rule in collection)
+
+
 def test_action_repeat_global():
     c = SigmaCollection.from_dicts(
         [
@@ -247,13 +304,29 @@ def test_action_repeat_global():
                 "action": "repeat",
                 "logsource": {"service": "svc-2"},
             },
+            {"logsource": {"product": "testproduct"}},
         ]
     )
     assert (
-        len(c) == 1
+        len(c) == 2
         and c[0].title == "Test"
         and c[0].logsource == SigmaLogSource(category="testcat", service="svc-2")
     )
+    assert c[1].logsource == SigmaLogSource(
+        category="testcat", service="svc-2", product="testproduct"
+    )
+    assert all("action" not in rule.to_dict() for rule in c)
+
+
+def test_collection_actions_preserve_input_on_error():
+    documents = [
+        {"action": "global", "logsource": {"product": "windows"}},
+        {"title": "Missing detection", "logsource": {"service": "security"}},
+    ]
+    original = deepcopy(documents)
+    with pytest.raises(SigmaDetectionError):
+        SigmaCollection.from_dicts(documents)
+    assert documents == original
 
 
 def test_action_unknown():

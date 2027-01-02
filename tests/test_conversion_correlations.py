@@ -1,7 +1,13 @@
 import pytest
 from sigma.backends.test import TextQueryTestBackend
 from sigma.collection import SigmaCollection
-from sigma.exceptions import SigmaBackendError, SigmaConversionError
+from sigma.exceptions import (
+    SigmaBackendError,
+    SigmaConversionError,
+    SigmaCorrelationRuleError,
+    SigmaFeatureNotSupportedByBackendError,
+    SigmaRuleLocation,
+)
 from sigma.policy import SigmaPolicy
 from sigma.processing.pipeline import ProcessingPipeline, QueryPostprocessingItem
 from sigma.processing.postprocessing import EmbedQueryTransformation
@@ -510,6 +516,43 @@ def test_correlation_not_supported(monkeypatch, test_backend, event_count_correl
         test_backend.convert(event_count_correlation_rule)
 
 
+def test_correlation_not_supported_collect_errors(
+    monkeypatch, test_backend, event_count_correlation_rule
+):
+    monkeypatch.setattr(test_backend, "correlation_methods", None)
+    test_backend.collect_errors = True
+    correlation_rule = event_count_correlation_rule.rules[1]
+    correlation_rule.source = SigmaRuleLocation("correlation.yml")
+
+    assert test_backend.convert(event_count_correlation_rule) == []
+    assert len(test_backend.errors) == 1
+    rule, error = test_backend.errors[0]
+    assert rule == correlation_rule
+    assert isinstance(error, SigmaFeatureNotSupportedByBackendError)
+    assert error.source == SigmaRuleLocation("correlation.yml")
+
+
+def test_correlation_not_supported_raises_with_location(
+    monkeypatch, test_backend, event_count_correlation_rule
+):
+    monkeypatch.setattr(test_backend, "correlation_methods", None)
+    event_count_correlation_rule.rules[1].source = SigmaRuleLocation("correlation.yml")
+    with pytest.raises(
+        SigmaFeatureNotSupportedByBackendError, match="Backend does not support correlation rules"
+    ) as error:
+        test_backend.convert(event_count_correlation_rule)
+    assert error.value.source == SigmaRuleLocation("correlation.yml")
+
+
+def test_correlation_method_not_supported_collect_errors(
+    test_backend, event_count_correlation_rule
+):
+    test_backend.collect_errors = True
+    assert test_backend.convert(event_count_correlation_rule, correlation_method="invalid") == []
+    assert len(test_backend.errors) == 1
+    assert isinstance(test_backend.errors[0][1], SigmaConversionError)
+
+
 def test_correlation_method_not_supported(test_backend, event_count_correlation_rule):
     with pytest.raises(SigmaConversionError, match="Correlation method 'invalid' is not supported"):
         test_backend.convert(event_count_correlation_rule, correlation_method="invalid")
@@ -576,6 +619,66 @@ def test_correlation_subqueries_finalization(monkeypatch, event_count_correlatio
     assert test_backend.convert(event_count_correlation_rule) == ["""[ [ EventID=4625 ]
 | aggregate window=5min count() as event_count by TargetUserName, TargetDomainName, fieldB
 | where event_count >= 10 ]"""]
+
+
+@pytest.fixture
+def generated_event_count_correlation_rule():
+    return SigmaCollection.from_yaml("""
+title: Failed logon
+name: failed_logon
+status: test
+logsource:
+    product: windows
+    service: security
+detection:
+    selection:
+        EventID: 4625
+    condition: selection
+---
+title: Multiple failed logons
+status: test
+correlation:
+    type: event_count
+    rules:
+        - failed_logon
+    generate: true
+    group-by:
+        - TargetUserName
+    timespan: 5m
+    condition:
+        gte: 10
+            """)
+
+
+def test_correlation_generated_rule_output_is_finalized(
+    test_backend, generated_event_count_correlation_rule
+):
+    # With generate: true the referenced rule is also output on its own, so that output gets the
+    # output format finalization, while the query embedded in the correlation does not.
+    assert test_backend.convert(generated_event_count_correlation_rule, "test") == [
+        "[ EventID=4625 ]",
+        """[ EventID=4625
+| aggregate window=5min count() as event_count by TargetUserName
+| where event_count >= 10 ]""",
+    ]
+
+
+def test_correlation_generated_rule_output_is_postprocessed(
+    generated_event_count_correlation_rule,
+):
+    test_backend = TextQueryTestBackend(
+        ProcessingPipeline(
+            postprocessing_items=[
+                QueryPostprocessingItem(EmbedQueryTransformation(prefix="[ ", suffix=" ]"))
+            ]
+        )
+    )
+    assert test_backend.convert(generated_event_count_correlation_rule) == [
+        "[ EventID=4625 ]",
+        """[ EventID=4625
+| aggregate window=5min count() as event_count by TargetUserName
+| where event_count >= 10 ]""",
+    ]
 
 
 # Tests for new correlation types: value_sum, value_avg, value_percentile
@@ -1179,6 +1282,78 @@ correlation:
     assert test_backend.convert(rule_collection) == ["""EventType=\"api_response\"
 | aggregate window=5min value_count('field with space') as value_count
 | where value_count >= 10"""]
+
+
+LOGON_RULE_IDS = (
+    "8a5b6a14-9f0a-4c31-8f6e-1b6f4e3f0a11",
+    "8a5b6a14-9f0a-4c31-8f6e-1b6f4e3f0a12",
+)
+LOGON_RULE_NAMES = ("failed_logon", "successful_logon")
+
+
+def logon_correlation(rules, user):
+    """Two logon rules and their correlation by an alias with the given fields."""
+    return SigmaCollection.from_dicts(
+        [
+            {
+                "title": name,
+                "name": name,
+                "id": rule_id,
+                "logsource": {"category": "test"},
+                "detection": {"selection": {"Event": name}, "condition": "selection"},
+            }
+            for name, rule_id in zip(LOGON_RULE_NAMES, LOGON_RULE_IDS)
+        ]
+        + [
+            {
+                "title": "Successful logon after failed logon",
+                "correlation": {
+                    "type": "temporal_ordered",
+                    "rules": list(rules),
+                    "group-by": ["user"],
+                    "timespan": "5m",
+                    "aliases": {"user": user},
+                },
+            }
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    "rules, alias_rules",
+    [
+        (LOGON_RULE_NAMES, LOGON_RULE_NAMES),
+        (LOGON_RULE_IDS, LOGON_RULE_IDS),
+        (LOGON_RULE_IDS, LOGON_RULE_NAMES),
+        (LOGON_RULE_NAMES, LOGON_RULE_IDS),
+        (LOGON_RULE_IDS, tuple(rule_id.upper() for rule_id in LOGON_RULE_IDS)),
+    ],
+    ids=["names", "ids", "ids-names", "names-ids", "ids-uppercase"],
+)
+def test_correlation_alias_rule_references(test_backend, rules, alias_rules):
+    """An alias applies to a rule regardless of whether the rule is referenced by name or id."""
+    collection = logon_correlation(rules, dict(zip(alias_rules, ("TargetUser", "LogonUser"))))
+    query = test_backend.convert(collection)[0]
+    assert 'set event_type="failed_logon" | set user=TargetUser' in query
+    assert 'set event_type="successful_logon" | set user=LogonUser' in query
+
+
+@pytest.mark.parametrize("name_first", [True, False], ids=["name-first", "id-first"])
+@pytest.mark.parametrize("rules", [LOGON_RULE_NAMES, LOGON_RULE_IDS], ids=["names", "ids"])
+def test_correlation_alias_rule_listed_twice(test_backend, rules, name_first):
+    """A rule can be listed by its name and by its id in an alias, but not with different fields."""
+
+    def user(field_by_name, field_by_id):
+        fields = [(LOGON_RULE_NAMES[0], field_by_name), (LOGON_RULE_IDS[0], field_by_id)]
+        return dict((fields if name_first else fields[::-1]) + [(LOGON_RULE_NAMES[1], "LogonUser")])
+
+    query = test_backend.convert(logon_correlation(rules, user("TargetUser", "TargetUser")))[0]
+    assert query.count("set user=TargetUser") == 1
+    with pytest.raises(
+        SigmaCorrelationRuleError,
+        match="Alias 'user' has different fields for the same rule 'failed_logon': SubjectUser, TargetUser",
+    ):
+        test_backend.convert(logon_correlation(rules, user("TargetUser", "SubjectUser")))
 
 
 def test_correlation_alias_mapping_field_is_escaped(test_backend):

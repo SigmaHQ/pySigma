@@ -86,6 +86,10 @@ class ProcessingItemBase:
     ) -> dict[str, Any]:
         """Return class instantiation parameters for attributes contained in base class for further
         usage in similar methods of classes inherited from this class."""
+        if not isinstance(d, dict):
+            raise SigmaConfigurationError(
+                f"Processing item must be a mapping, not {type(d).__name__}"
+            )
         rule_conds = cls._parse_conditions(
             cast(
                 dict[
@@ -580,7 +584,7 @@ class ProcessingItem(ProcessingItemBase):
 
     def match_detection_item(self, detection_item: SigmaDetectionItem) -> bool:
         """
-        Evalutates detection item and field name conditions from processing item to detection item
+        Evaluates detection item and field name conditions from processing item to detection item
         and returns result.
         """
         if (
@@ -827,10 +831,16 @@ class ProcessingPipeline:
         policy: "SigmaPolicy | None" = None,
     ) -> "ProcessingPipeline":
         """Instantiate processing pipeline from a parsed processing item description."""
+        if not isinstance(d, dict):
+            raise SigmaConfigurationError(
+                f"Processing pipeline must be a mapping, not {type(d).__name__}"
+            )
 
         # Validate aliases once at the pipeline root so nested from_dict calls don't
         # repeatedly traverse already checked substructures.
-        check_alias_expansion(d, SigmaConfigurationError)
+        from sigma.policy import default_policy
+
+        check_alias_expansion(d, SigmaConfigurationError, policy=policy)
 
         custom_keys = [
             k
@@ -847,7 +857,7 @@ class ProcessingPipeline:
             )
         ]
         if custom_keys:
-            raise SigmaConfigurationError(f"Unkown keys {custom_keys}")
+            raise SigmaConfigurationError(f"Unknown keys {custom_keys}")
 
         import sigma as _sigma
 
@@ -855,7 +865,7 @@ class ProcessingPipeline:
 
         vars = d.get("vars", dict())  # default: no variables
 
-        items = d.get("transformations", list())  # default: no transformation
+        items = cls._get_list(d, "transformations")  # default: no transformation
         processing_items = list()
         for i, item in enumerate(items):
             try:
@@ -864,7 +874,7 @@ class ProcessingPipeline:
             except SigmaConfigurationError as e:
                 raise SigmaConfigurationError(f"Error in processing rule {i + 1}: {str(e)}") from e
 
-        items = d.get("postprocessing", list())  # default: no transformation
+        items = cls._get_list(d, "postprocessing")  # default: no transformation
         postprocessing_items = list()
         for i, item in enumerate(items):
             try:
@@ -877,9 +887,13 @@ class ProcessingPipeline:
             except SigmaConfigurationError as e:
                 raise SigmaConfigurationError(f"Error in processing rule {i + 1}: {str(e)}") from e
 
-        fds = d.get("finalizers", list())  # no default transformation
+        fds = cls._get_list(d, "finalizers")  # no default transformation
         fs: list[Finalizer] = list()
         for fd in fds:
+            if not isinstance(fd, dict):
+                raise SigmaConfigurationError(
+                    f"Finalizer must be a mapping, not {type(fd).__name__}"
+                )
             fd = fd.copy()
             fd.pop("allow_template_vars", None)  # Strip untrusted YAML value
             fd.pop("vars_allowed_paths", None)  # Strip untrusted YAML value
@@ -916,6 +930,9 @@ class ProcessingPipeline:
         name = d.get("name", None)
         allowed_backends = frozenset(d.get("allowed_backends", frozenset()))
 
+        for finalizer in fs:
+            finalizer.check_policy(policy or default_policy)
+
         return cls(
             processing_items,
             postprocessing_items,
@@ -926,6 +943,17 @@ class ProcessingPipeline:
             allowed_backends,
             policy,
         )
+
+    @staticmethod
+    def _get_list(d: dict[str, Any], key: str) -> list[Any]:
+        """Return the list of a processing pipeline definition section or an empty list if the
+        section is not defined."""
+        value = d.get(key, list())
+        if not isinstance(value, list):
+            raise SigmaConfigurationError(
+                f"Processing pipeline {key} must be a list, not {type(value).__name__}"
+            )
+        return value
 
     @classmethod
     def from_yaml(
@@ -953,8 +981,14 @@ class ProcessingPipeline:
             )
         try:
             parsed_pipeline = yaml.safe_load(processing_pipeline)
-        except yaml.parser.ParserError as e:
-            raise SigmaPipelineParsingError("Error in parsing of a Sigma processing pipeline")
+        except yaml.YAMLError as e:
+            raise SigmaPipelineParsingError(
+                f"Error in parsing of a Sigma processing pipeline: {str(e)}"
+            ) from e
+        except RecursionError:  # the YAML parser calls itself for each nesting level
+            raise SigmaPipelineParsingError(
+                "Sigma processing pipeline is nested too deeply to be parsed"
+            ) from None
         return cls.from_dict(
             parsed_pipeline,
             policy=policy,

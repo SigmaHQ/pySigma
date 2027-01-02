@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from typing import Self
 from typing import ClassVar, cast
+from uuid import UUID
 from pyparsing import (
     Word,
     alphas,
@@ -21,7 +22,7 @@ from pyparsing import (
 from abc import ABC
 
 import sigma.exceptions as sigma_exceptions
-from sigma.conditions import unwrap_parse_result_operand
+from sigma.conditions import condition_depth, unwrap_parse_result_operand
 from sigma.exceptions import SigmaRuleLocation, SigmaTimespanError
 from sigma.processing.tracking import ProcessingItemTrackingMixin
 from sigma.rule import EnumLowercaseStringMixin, SigmaRule, SigmaRuleBase
@@ -82,6 +83,15 @@ class SigmaRuleReference:
             sigma_exceptions.SigmaRuleNotFoundError: If the referenced rule cannot be found in the given rule collection.
         """
         self.rule = rule_collection[self.reference]
+
+    def refers_to(self, rule: SigmaRule | SigmaCorrelationRule) -> bool:
+        """Check if this is a reference to the given rule, by its name or by its identifier."""
+        if self.reference == rule.name:
+            return True
+        try:
+            return rule.id is not None and UUID(self.reference) == rule.id
+        except ValueError:  # the reference is a name
+            return False
 
     @classmethod
     def from_parsed(cls, s: str, l: int, t: ParseResults) -> list["SigmaRuleReference"]:
@@ -165,7 +175,7 @@ class SigmaCorrelationCondition:
             cond_percentile = int(d["percentile"])
         except KeyError:
             cond_percentile = None
-        except ValueError:
+        except (TypeError, ValueError, OverflowError):
             raise sigma_exceptions.SigmaCorrelationConditionError(
                 f"'{ d['percentile'] }' is no valid Sigma correlation condition percentile",
                 source=source,
@@ -268,6 +278,10 @@ class SigmaExtendedCorrelationCondition:
     """
     Extended correlation condition supporting boolean expressions with 'and', 'or', and 'not' operators.
     Uses pyparsing to parse the condition string into a structured representation.
+
+    The nesting depth of the operators isn't limited here: SigmaCorrelationRule.from_dict checks it
+    when a correlation rule is loaded. A condition that is created directly in Python is trusted. If
+    it is nested very deeply, further steps like the conversion can raise a RecursionError.
     """
 
     expression: str
@@ -285,6 +299,11 @@ class SigmaExtendedCorrelationCondition:
                 f"Failed to parse extended condition expression: {str(e)}",
                 source=self.source,
             )
+        except RecursionError:  # most pyparsing versions call themselves for each nesting level
+            raise sigma_exceptions.SigmaCorrelationConditionError(
+                "Extended condition expression is nested too deeply to be parsed",
+                source=self.source,
+            ) from None
 
     @classmethod
     def parse(cls, expression: str) -> CorrelationConditionItem | SigmaRuleReference:
@@ -408,6 +427,26 @@ class SigmaCorrelationFieldAlias:
     alias: str
     mapping: dict[SigmaRuleReference, str]
 
+    def field_of(self: Self, rule: SigmaRule | SigmaCorrelationRule) -> str | None:
+        """
+        Get the field that the alias stands for in the events of the given rule.
+
+        Returns:
+            The field name, or None if the alias isn't defined for the rule.
+
+        Raises:
+            sigma_exceptions.SigmaCorrelationRuleError: If the rule is listed by its name and by its identifier with different fields.
+        """
+        fields = {
+            field_name for rule_ref, field_name in self.mapping.items() if rule_ref.refers_to(rule)
+        }
+        if len(fields) > 1:
+            raise sigma_exceptions.SigmaCorrelationRuleError(
+                f"Alias '{self.alias}' has different fields for the same rule '{rule.name or rule.id}': "
+                + ", ".join(sorted(fields))
+            )
+        return fields.pop() if fields else None
+
     def resolve_rule_references(self: Self, rule_collection: SigmaCollection) -> None:
         """
         Resolves all rule references in the mapping property to actual Sigma rules.
@@ -430,12 +469,14 @@ class SigmaCorrelationFieldAliases:
         return len(self.aliases)
 
     @classmethod
-    def from_dict(cls: type[Self], d: dict[str, Any]) -> Self:
+    def from_dict(
+        cls: type[Self], d: dict[str, Any], source: SigmaRuleLocation | None = None
+    ) -> Self:
         aliases = {}
         for alias, mapping in d.items():
             if not isinstance(mapping, dict):
                 raise sigma_exceptions.SigmaCorrelationRuleError(
-                    "Sigma correlation field alias mapping must be a dict"
+                    "Sigma correlation field alias mapping must be a dict", source=source
                 )
 
             aliases[alias] = SigmaCorrelationFieldAlias(
@@ -544,6 +585,10 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
             }
             and isinstance(self.condition, SigmaCorrelationCondition)
             and self.condition.fieldref is None
+            and not any(
+                isinstance(error, sigma_exceptions.SigmaCorrelationConditionError)
+                for error in self.errors
+            )
         ):
             # Format type name for error message (special case for VALUE_COUNT to match existing tests)
             if self.type == SigmaCorrelationType.VALUE_COUNT:
@@ -563,11 +608,11 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
         source: SigmaRuleLocation | None = None,
         policy: "SigmaPolicy | None" = None,
     ) -> Self:
-        alias_error = cls.alias_expansion_error(
-            rule, collect_errors, source, sigma_exceptions.SigmaCorrelationRuleError
+        document_error = cls.document_error(
+            rule, collect_errors, source, sigma_exceptions.SigmaCorrelationRuleError, policy
         )
-        if alias_error is not None:
-            return cls(rules=[], errors=[alias_error], source=source)
+        if document_error is not None:
+            return cls(rules=[], errors=[document_error], source=source)
         kwargs, errors = super().from_dict_common_params(
             rule, collect_errors, source, policy=policy
         )
@@ -585,14 +630,20 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
         # Correlation type
         correlation_type = correlation_rule.get("type")
         if correlation_type is not None:
-            try:
+            if (
+                isinstance(correlation_type, str)
+                and correlation_type.upper() in SigmaCorrelationType.__members__
+            ):
                 correlation_type = SigmaCorrelationType[correlation_type.upper()]
-            except KeyError:
+            else:
                 errors.append(
                     sigma_exceptions.SigmaCorrelationTypeError(
                         f"'{ correlation_type }' is no valid Sigma correlation type", source=source
                     )
                 )
+                if not isinstance(correlation_type, str):
+                    # Values like lists or dicts can't be kept as type (e.g. they're unhashable).
+                    correlation_type = None
         else:  # no correlation type provided
             errors.append(
                 sigma_exceptions.SigmaCorrelationTypeError(
@@ -608,7 +659,18 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
                 # Simple rule reference
                 rules = [SigmaRuleReference(rules_value)]
             elif isinstance(rules_value, list):
-                rules = [SigmaRuleReference(rule) for rule in rules_value]
+                rules = []
+                for rule_ref in rules_value:
+                    if isinstance(rule_ref, str):
+                        rules.append(SigmaRuleReference(rule_ref))
+                    else:
+                        errors.append(
+                            sigma_exceptions.SigmaCorrelationRuleError(
+                                f"Rule reference '{ rule_ref }' must be a rule identifier or name"
+                                + " string",
+                                source=source,
+                            )
+                        )
             else:
                 errors.append(
                     sigma_exceptions.SigmaCorrelationRuleError(
@@ -671,7 +733,11 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
         aliases = correlation_rule.get("aliases")
         if aliases is not None:
             if isinstance(aliases, dict):
-                aliases = SigmaCorrelationFieldAliases.from_dict(aliases)
+                try:
+                    aliases = SigmaCorrelationFieldAliases.from_dict(aliases, source=source)
+                except sigma_exceptions.SigmaCorrelationRuleError as e:
+                    errors.append(e)
+                    aliases = SigmaCorrelationFieldAliases()
             else:
                 errors.append(
                     sigma_exceptions.SigmaCorrelationRuleError(
@@ -690,7 +756,10 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
         if condition_value is not None:
             if isinstance(condition_value, dict):
                 # Basic condition
-                condition = SigmaCorrelationCondition.from_dict(condition_value, source=source)
+                try:
+                    condition = SigmaCorrelationCondition.from_dict(condition_value, source=source)
+                except sigma_exceptions.SigmaCorrelationConditionError as e:
+                    errors.append(e)
             elif isinstance(condition_value, str):
                 # Extended condition - only valid for temporal types
                 if correlation_type not in (
@@ -705,10 +774,25 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
                     )
                 else:
                     # Extended condition - parse as SigmaExtendedCorrelationCondition
+                    from sigma.policy import default_policy
+
                     try:
-                        condition = SigmaExtendedCorrelationCondition(
+                        extended_condition = SigmaExtendedCorrelationCondition(
                             condition_value, source=source
                         )
+                        # Checked before anything else walks the parse tree, because these steps
+                        # call themselves for each level.
+                        depth = condition_depth(
+                            extended_condition.parsed, (CorrelationConditionItem,)
+                        )
+                        limit = (policy or default_policy).max_condition_depth
+                        if limit is not None and depth > limit:
+                            raise sigma_exceptions.SigmaCorrelationConditionError(
+                                f"Extended condition expression is nested more than {limit} levels"
+                                + " deep",
+                                source=source,
+                            )
+                        condition = extended_condition
                     except sigma_exceptions.SigmaCorrelationConditionError as e:
                         errors.append(e)
             else:
@@ -770,13 +854,15 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
 
     def to_dict(self: Self) -> dict[str, Any]:
         d = super().to_dict()
-        dc = {
+        dc: dict[str, Any] = {
             "type": self.type.name.lower(),
             "rules": [rule.reference for rule in self.rules] if self.rules is not None else [],
             "timespan": self.timespan.spec,
             "group-by": self.group_by,
             "aliases": self.aliases.to_dict() if self.aliases is not None else None,
         }
+        if self.generate:  # False is the default
+            dc["generate"] = self.generate
 
         # Serialize condition based on its type
         if self.condition is not None:
@@ -788,7 +874,7 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
 
     def resolve_rule_references(self: Self, rule_collection: SigmaCollection) -> None:
         """
-        Resolves all rule references in the rules property to actual Sigma rules.
+        Resolves rule references in the rules and aliases properties to actual Sigma rules.
         If rules is None and an extended condition is defined, extracts rule references
         from the condition. Populates the referenced_rules list with resolved references.
 
@@ -812,6 +898,8 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
             if not self.generate:
                 rule.disable_output()
 
+        self.aliases.resolve_rule_references(rule_collection)
+
     def flatten_rules(
         self: Self, include_correlations: bool = True
     ) -> list[SigmaRule | SigmaCorrelationRule]:
@@ -819,16 +907,31 @@ class SigmaCorrelationRule(SigmaRuleBase, ProcessingItemTrackingMixin):
         Flattens the rules in the correlation rule and returns a list of Sigma rules. If include_correlations
         is set to False, only the Sigma rules are returned, excluding nested correlation rules.
 
+        Each rule is returned only once, at the position of its first reference, even if several
+        correlation rules refer to it.
+
         Returns:
             List of Sigma rules.
         """
         rules: list[SigmaRule | SigmaCorrelationRule] = []
-        for rule_ref in self.referenced_rules:
+        # Visiting each rule only once keeps the effort linear. Following every path instead would
+        # grow exponentially with the nesting depth if correlation rules share referenced rules. A
+        # stack is used because a chain of rules can be longer than the recursion limit of Python.
+        visited: set[int] = {id(self)}
+        stack = [iter(self.referenced_rules)]
+        while stack:
+            rule_ref = next(stack[-1], None)
+            if rule_ref is None:
+                stack.pop()
+                continue
             rule = rule_ref.rule
+            if id(rule) in visited:
+                continue
+            visited.add(id(rule))
             if isinstance(rule, SigmaCorrelationRule):
                 if include_correlations:
                     rules.append(rule)
-                rules.extend(rule.flatten_rules())
+                stack.append(iter(rule.referenced_rules))
             else:
                 rules.append(rule)
         return rules

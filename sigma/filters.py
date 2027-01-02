@@ -11,6 +11,7 @@ from typing import Self
 
 from sigma import exceptions as sigma_exceptions
 from sigma.correlations import SigmaCorrelationRule, SigmaRuleReference
+from sigma.policy.regex_check import regex_check_scope
 from sigma.rule import SigmaDetection, SigmaDetections, SigmaLogSource, SigmaRule, SigmaRuleBase
 from sigma.rule.base import check_alias_expansion
 from sigma.rule.logsource import EmptyLogSource
@@ -51,10 +52,11 @@ class SigmaGlobalFilter(SigmaDetections):
         :param source: Location of the filter, used in error messages.
         :param policy: Policy used to parse the detections.
         :raises SigmaFilterConditionError: if the condition is missing or isn't a single string.
-        :raises SigmaFilterRuleReferenceError: if the ``rules`` field is missing or invalid.
+        :raises SigmaFilterRuleReferenceError: if the ``rules`` field is missing or invalid, or if a
+            rule reference in it isn't a string.
         :return: Parsed filter section.
         """
-        check_alias_expansion(detections, sigma_exceptions.SigmaFilterError, source)
+        check_alias_expansion(detections, sigma_exceptions.SigmaFilterError, source, policy=policy)
         try:
             if isinstance(detections["condition"], str):
                 condition = [detections["condition"]]
@@ -81,7 +83,15 @@ class SigmaGlobalFilter(SigmaDetections):
                 if not detections["rules"]:
                     rules = "any"
                 else:
-                    rules = [SigmaRuleReference(detection) for detection in detections["rules"]]
+                    for reference in detections["rules"]:
+                        if not isinstance(reference, str):
+                            # A non-string reference would be looked up by position (int) or
+                            # not looked up at all (e.g. a map) and match every rule.
+                            raise sigma_exceptions.SigmaFilterRuleReferenceError(
+                                f"Sigma filter rule reference '{reference}' must be a rule ID or name",
+                                source=source,
+                            )
+                    rules = [SigmaRuleReference(reference) for reference in detections["rules"]]
             else:
                 raise sigma_exceptions.SigmaFilterRuleReferenceError(
                     "Sigma filter rules field must be 'any', a rule ID/name, or a list of rule IDs/names",
@@ -94,8 +104,8 @@ class SigmaGlobalFilter(SigmaDetections):
                 source=source,
             )
 
-        return cls(
-            detections={
+        with regex_check_scope(policy):
+            parsed_detections = {
                 name: SigmaDetection.from_definition(definition, source, policy)
                 for name, definition in detections.items()
                 if name
@@ -103,7 +113,9 @@ class SigmaGlobalFilter(SigmaDetections):
                     "condition",
                     "rules",
                 )  # TODO Fix standard
-            },
+            }
+        return cls(
+            detections=parsed_detections,
             rules=rules,
             condition=condition,
             source=source,
@@ -183,14 +195,14 @@ class SigmaFilter(SigmaRuleBase):
         :raises SigmaFilterError: if the ``filter`` section is missing or isn't a map.
         :return: Parsed filter.
         """
-        alias_error = cls.alias_expansion_error(
-            sigma_filter, collect_errors, source, sigma_exceptions.SigmaFilterError
+        document_error = cls.document_error(
+            sigma_filter, collect_errors, source, sigma_exceptions.SigmaFilterError, policy
         )
-        if alias_error is not None:
+        if document_error is not None:
             return cls(
                 logsource=EmptyLogSource(),
                 filter=EmptySigmaGlobalFilter(),
-                errors=[alias_error],
+                errors=[document_error],
                 source=source,
             )
         kwargs, errors = super().from_dict_common_params(
@@ -269,6 +281,11 @@ class SigmaFilter(SigmaRuleBase):
 
         # Don't apply filters to correlation rules
         if isinstance(rule, SigmaCorrelationRule):
+            return False
+
+        # A filter without a valid log source, e.g. one that was rejected with collect_errors,
+        # matches no rule
+        if isinstance(self.logsource, EmptyLogSource):
             return False
 
         # Check if logsource matches

@@ -173,9 +173,7 @@ def test_generate_windows_logsource_items():
                 "Microsoft-Windows-Application-Experience/Program-Compatibility-Assistant",
             ],
         ),
-        ("hyper-v-worker", "Microsoft-Windows-Hyper-V-Worker"),
         ("iis-configuration", "Microsoft-IIS-Configuration/Operational"),
-        ("kernel-event-tracing", "Microsoft-Windows-Kernel-EventTracing"),
         (
             "kernel-shimengine",
             [
@@ -202,6 +200,43 @@ def test_windows_logsource_mapping_spec_services(service, channel):
     assert windows_logsource_mapping[service] == channel
 
 
+# Windows keeps two texts for a channel: its name, which every event has in Channel, and the one
+# that Event Viewer shows, which is translated. "wevtutil gp <provider> /gm:true" lists both.
+# The conditions need the name. The one of vhdmp changed with Windows 10 1511.
+@pytest.mark.parametrize(
+    ("service", "channel"),
+    [
+        ("dns-client", "Microsoft-Windows-DNS-Client/Operational"),
+        ("dns-server-analytic", "Microsoft-Windows-DNSServer/Analytical"),
+        ("dns-server-audit", "Microsoft-Windows-DNSServer/Audit"),
+        (
+            "hyper-v-worker",
+            [
+                "Microsoft-Windows-Hyper-V-Worker-Admin",
+                "Microsoft-Windows-Hyper-V-Worker-Operational",
+            ],
+        ),
+        ("kernel-event-tracing", "Microsoft-Windows-Kernel-EventTracing/Admin"),
+        (
+            "security-mitigations",
+            [
+                "Microsoft-Windows-Security-Mitigations/KernelMode",
+                "Microsoft-Windows-Security-Mitigations/UserMode",
+            ],
+        ),
+        (
+            "vhdmp",
+            [
+                "Microsoft-Windows-VHDMP-Operational",
+                "Microsoft-Windows-VHDMP/Operational",
+            ],
+        ),
+    ],
+)
+def test_windows_logsource_mapping_uses_channel_names(service, channel):
+    assert windows_logsource_mapping[service] == channel
+
+
 def test_windows_logsource_items_scope_spec_service_rule():
     """A rule with a spec-named service (here: ldap) must get its Channel condition."""
     from sigma.backends.test import TextQueryTestBackend
@@ -223,6 +258,18 @@ detection:
     assert TextQueryTestBackend(pipeline).convert(rules) == [
         'Channel="Microsoft-Windows-LDAP-Client/Debug" and EventID=30'
     ]
+
+
+# Services used by SigmaHQ rules that have no row in the Sigma specification taxonomy appendix.
+@pytest.mark.parametrize(
+    ("service", "channel"),
+    [
+        ("smbclient-connectivity", "Microsoft-Windows-SmbClient/Connectivity"),
+        ("smbserver-connectivity", "Microsoft-Windows-SMBServer/Connectivity"),
+    ],
+)
+def test_windows_logsource_mapping_smb_connectivity_services(service, channel):
+    assert windows_logsource_mapping[service] == channel
 
 
 def test_logsource_category():

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
+from copy import deepcopy
 from dataclasses import InitVar, dataclass, field
 from functools import reduce
 from pathlib import Path
@@ -18,6 +19,7 @@ from sigma.exceptions import (
     SigmaRuleNotFoundError,
 )
 from sigma.filters import SigmaFilter
+from sigma.policy.regex_check import regex_check_scope
 from sigma.rule import SigmaRule, SigmaRuleBase
 from sigma.rule.base import check_alias_expansion
 from sigma.rule.detection import EmptySigmaDetections
@@ -139,16 +141,23 @@ class SigmaCollection:
         ordered: list[SigmaRule | SigmaCorrelationRule] = []
         placed: set[int] = set()
 
-        def place(rule: SigmaRule | SigmaCorrelationRule) -> None:
-            if id(rule) in placed:
-                return
-            placed.add(id(rule))
-            for referenced in refers_to.get(id(rule), []):
-                place(referenced)
-            ordered.append(rule)
-
-        for rule in rules:
-            place(rule)
+        # Depth-first walk with a stack instead of recursion, because a chain of rules that refer to
+        # each other can be longer than the recursion limit of Python. Each entry is a rule and an
+        # iterator over the rules it refers to that still have to be placed before it.
+        for first in rules:
+            if id(first) in placed:
+                continue
+            placed.add(id(first))
+            stack = [(first, iter(refers_to.get(id(first), [])))]
+            while stack:
+                rule, remaining = stack[-1]
+                referenced = next(remaining, None)
+                if referenced is None:
+                    ordered.append(rule)
+                    stack.pop()
+                elif id(referenced) not in placed:
+                    placed.add(id(referenced))
+                    stack.append((referenced, iter(refers_to.get(id(referenced), []))))
         return ordered
 
     @classmethod
@@ -169,9 +178,25 @@ class SigmaCollection:
 
         If collect_filters is set, filters are only collected in the collection but not yet applied to the rules.
         """
+        with regex_check_scope(policy):
+            return cls._from_dicts(
+                rules, collect_errors, source, collect_filters, resolve_references, policy
+            )
+
+    @classmethod
+    def _from_dicts(
+        cls: type[Self],
+        rules: list[NestedDict],
+        collect_errors: bool,
+        source: SigmaRuleLocation | None,
+        collect_filters: bool,
+        resolve_references: bool,
+        policy: "SigmaPolicy | None",
+    ) -> Self:
+        """Implementation of from_dicts within a regex_check_scope."""
         errors: list[SigmaError] = []
         parsed_rules: list[SigmaRule | SigmaCorrelationRule | SigmaFilter] = list()
-        prev_rule = dict()
+        prev_rule: NestedDict = dict()
         global_rule: NestedDict = dict()
         from sigma.policy import default_policy
 
@@ -230,7 +255,9 @@ class SigmaCollection:
                     raise not_a_mapping
             else:
                 try:  # reject alias bombs before global/repeat merging walks the document
-                    rule_size = check_alias_expansion(rule, SigmaCollectionError, source)
+                    rule_size = check_alias_expansion(
+                        rule, SigmaCollectionError, source, policy=policy
+                    )
                 except SigmaCollectionError as expansion_error:
                     if collect_errors:
                         errors.append(expansion_error)
@@ -244,8 +271,12 @@ class SigmaCollection:
                                 rule,
                                 collect_errors,
                                 source,
+                                policy=policy,
                             )
                         )
+                        # The policy is only needed for parsing. It isn't kept in the rule, because
+                        # policies with the RE2 engine can't be copied with copy.deepcopy.
+                        parsed_correlation_rule.policy = None
                         parsed_rules.append(parsed_correlation_rule)
                         errors.extend(parsed_correlation_rule.errors)  # Propagate errors from rule
                     elif "filter" in rule:  # filter - no global rule merge
@@ -260,7 +291,11 @@ class SigmaCollection:
                     else:  # merge with global rule and parse as simple rule
                         if global_rule and expansion_exceeded(global_size):
                             continue
-                        merged_rule = deep_dict_update(rule, global_rule)
+                        # deep_dict_update writes into nested mappings. Leave the input documents
+                        # intact so they can be parsed again for another backend.
+                        merged_rule = (
+                            deep_dict_update(deepcopy(rule), global_rule) if global_rule else rule
+                        )
                         parsed_merged_rule = SigmaRule.from_dict(
                             merged_rule,
                             collect_errors,
@@ -269,11 +304,11 @@ class SigmaCollection:
                         )
                         parsed_rules.append(parsed_merged_rule)
                         errors.extend(parsed_merged_rule.errors)  # Propagate errors from rule
-                        prev_rule = rule
+                        prev_rule = merged_rule
                         prev_size = rule_size + global_size
                 elif action == "global":  # set global rule template
-                    del rule["action"]
-                    global_rule = rule
+                    global_rule = rule.copy()
+                    del global_rule["action"]
                     global_size = rule_size
                     prev_rule = global_rule
                     prev_size = global_size
@@ -285,9 +320,12 @@ class SigmaCollection:
                 ):  # add content of current rule to previous rule and parse it
                     if expansion_exceeded(prev_size):
                         continue
+                    repeated_rule = deep_dict_update(deepcopy(prev_rule), rule)
+                    del repeated_rule["action"]
                     if prev_rule is global_rule:  # repeat directly after global modifies global
+                        global_rule = repeated_rule
                         global_size += rule_size
-                    prev_rule = deep_dict_update(prev_rule, rule)
+                    prev_rule = repeated_rule
                     prev_size += rule_size
                     parsed_rule = SigmaRule.from_dict(
                         prev_rule, collect_errors, source, policy=policy
@@ -328,9 +366,23 @@ class SigmaCollection:
         in the errors property individually for each Sigma rule and the whole SigmaCollection.
 
         If collect_filters is set, filters are only collected in the collection but not yet applied to the rules.
+
+        A document that is nested more levels deep than max_yaml_depth of the policy allows is
+        rejected with a SigmaCollectionError and the other documents are loaded if collect_errors
+        is set. If the nesting is too deep for the YAML parser itself, none of the documents can
+        be loaded: the SigmaCollectionError is raised or the only content of the collection.
         """
+        try:
+            documents = list(yaml.safe_load_all(yaml_str))
+        except RecursionError:  # the YAML parser calls itself for each nesting level
+            nesting_error = SigmaCollectionError(
+                "YAML is nested too deeply to be parsed", source=source
+            )
+            if not collect_errors:
+                raise nesting_error from None
+            return cls(init_rules=[], errors=[nesting_error])
         return cls.from_dicts(
-            list(yaml.safe_load_all(yaml_str)),
+            documents,
             collect_errors,
             source,
             collect_filters,

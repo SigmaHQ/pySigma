@@ -163,18 +163,30 @@ def test_string_replace_with_placeholder():
     ]
 
 
-def test_string_placeholders_replace():
+@pytest.mark.parametrize("string_type", [SigmaString, SigmaCasedString])
+def test_string_placeholders_replace(string_type):
     def callback(p):
         yield from ["A", SpecialChars.WILDCARD_MULTI]
 
-    assert SigmaString("test%var1%something%var2%end").insert_placeholders().replace_placeholders(
-        callback
-    ) == [
-        SigmaString("testAsomethingAend"),
-        SigmaString("testAsomething*end"),
-        SigmaString("test*somethingAend"),
-        SigmaString("test*something*end"),
+    value = string_type("test%var1%something%var2%end").insert_placeholders()
+    results = value.replace_placeholders(callback)
+    # SigmaString equality alone does not distinguish the case-sensitive subclass.
+    assert all(type(result) is string_type for result in results)
+    assert results == [
+        string_type("testAsomethingAend"),
+        string_type("testAsomething*end"),
+        string_type("test*somethingAend"),
+        string_type("test*something*end"),
     ]
+
+
+def test_cased_string_placeholders_replace_in_stages():
+    value = SigmaCasedString("Blue%tail%").insert_placeholders()
+    kept = value.replace_placeholders(lambda placeholder: iter([placeholder]))
+    assert type(kept[0]) is SigmaCasedString
+    expanded = kept[0].replace_placeholders(lambda placeholder: iter([SpecialChars.WILDCARD_MULTI]))
+    assert type(expanded[0]) is SigmaCasedString
+    assert expanded[0] == SigmaCasedString("Blue*")
 
 
 def test_string_placeholders_replace_max_expansion():

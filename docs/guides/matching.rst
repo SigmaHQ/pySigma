@@ -80,6 +80,18 @@ objects are searched as well: ``users.name: bob`` matches
 ``{"users": [{"name": "alice"}, {"name": "bob"}]}``. Events without nested objects and lists are
 matched with a faster code path.
 
+The ``exists`` modifier checks whether a field is present, independently of its value.
+For example, ``tags|exists: true`` matches ``{"tags": []}`` and ``{"tags": None}``.
+For nested paths, ``users.tags|exists: true`` matches if at least one object in ``users``
+contains ``tags``, even if its value is an empty list. Conversely, ``exists: false`` only
+matches if the field is absent from every object along the path. An empty ``users`` list
+does not contain a ``users.tags`` field.
+
+Field values do not have to be typed. Events parsed from XML or text, like Windows event logs,
+usually carry every value as a string, so numeric values in rules (``EventID: 4688``) and the
+``|lt``, ``|lte``, ``|gt`` and ``|gte`` modifiers also match numeric strings like ``"4688"``, and
+boolean values match the strings ``"true"`` and ``"false"``.
+
 An optional ``raw`` string can be supplied when keyword (field-less) detection items need to
 search the raw log text:
 
@@ -96,8 +108,30 @@ Field references (``fieldref`` modifier) only match if both fields exist and are
 Like other values, the two fields are compared as strings and case-insensitively. Use
 ``field|cased|fieldref: other`` for a case-sensitive comparison.
 
+Nested paths and lists are supported on both sides of a field reference. For example,
+``actor.name|fieldref: target.name`` matches
+``{"actor": {"name": "alice"}, "target": {"name": "alice"}}``. If either field contains a list,
+the comparison matches when any pair of source and target values matches, including values in
+lists of objects. A literal dotted key takes precedence over a nested path with the same name,
+as with other field comparisons. Missing fields, ``None`` values and empty lists do not supply
+a matching pair.
+
 If ``raw`` is omitted, the matcher falls back to a JSON serialisation of ``data`` for keyword
-searches.
+searches. The values in it are not escaped, so keywords with backslashes, quotes or non-ASCII
+characters are found.
+
+Keyword searches are case-insensitive by default. Use a field-less ``|cased`` item to search
+case-sensitively, including when the value contains wildcards:
+
+.. code-block:: yaml
+
+    detection:
+        selection:
+            '|cased': 'Sensitive*Label'
+        condition: selection
+
+This matches ``prefix SensitiveLabel suffix`` but not ``prefix sensitivelabel suffix``. The
+same case-sensitivity applies to keyword searches in the JSON fallback when ``raw`` is omitted.
 
 A field that is missing in ``data`` or has the value ``None`` doesn't match any value
 comparison: ``field: ''`` only matches an empty string, and string, regular expression and
@@ -144,13 +178,13 @@ before matching:
 
 .. code-block:: python
 
-    from sigma.processing.pipeline import ProcessingPipeline
+    from sigma.processing.pipeline import ProcessingItem, ProcessingPipeline
     from sigma.processing.transformations import FieldMappingTransformation
     from sigma.processing.conditions import LogsourceCondition
 
     pipeline = ProcessingPipeline(
-        transformations=[
-            FieldMappingTransformation({"CommandLine": "process.command_line"}),
+        items=[
+            ProcessingItem(FieldMappingTransformation({"CommandLine": "process.command_line"})),
         ]
     )
 
@@ -170,6 +204,11 @@ can only be matched after the placeholders were replaced by a processing pipelin
 ``wildcard_placeholders`` transformation (match any value). Compiling a rule with unhandled
 placeholders raises a :class:`~sigma.exceptions.SigmaPlaceholderError`.
 
+Both transformations preserve the ``cased`` modifier. If ``value_placeholders`` expands
+``%label%`` to ``Blue``, the selection ``Label|cased|expand: '%label%'`` matches ``Blue``
+but rejects ``blue``. With ``wildcard_placeholders``, the literal text around the wildcard
+remains case-sensitive.
+
 Regular Expressions and Security Policy
 ---------------------------------------
 
@@ -181,6 +220,13 @@ resolved in this order: the ``policy`` argument of :class:`~sigma.matching.Sigma
 policy attached to the ``pipeline``, then the global default policy. By default this is
 ``SafePolicy``, which uses the linear-time RE2 engine. This protects matching workers against
 catastrophic backtracking caused by untrusted rules.
+
+The RE2 engine also limits the length of a pattern and the memory used to compile it (see the
+``regex_engine`` setting in :doc:`sigma_policy`). These limits apply to the patterns built from
+wildcard strings as well as to ``|re`` values, so a very long wildcard string is rejected as an
+invalid regular expression. A pattern with many counted repetitions that stays within the memory
+budget can match more slowly, because RE2 falls back to a slower matching method when the memory
+for its faster one runs out.
 
 RE2 does not support backreferences or lookaround assertions. Rules using these constructs
 raise an error when the matcher is constructed under ``SafePolicy``. Only for trusted rule sets,
@@ -254,7 +300,7 @@ Error Handling
 
 By default, errors are raised: a rule that can't be processed by the pipeline or compiled
 aborts the creation of the :class:`~sigma.matching.SigmaMatcher`, and an error raised while
-evaluating a rule (e.g. comparing a string event value with a number) aborts the matching of the
+evaluating a rule (e.g. comparing a non-numeric string with a number) aborts the matching of the
 event. With ``collect_errors=True``, errors are isolated per rule: rules that can't be compiled
 are skipped, and an error while evaluating a rule doesn't affect the other rules. The errors are
 collected as :class:`~sigma.matching.SigmaMatchError` objects in
@@ -291,6 +337,25 @@ by id.
 The correlation matcher maintains a sliding time window and emits a new
 :class:`~sigma.matching.SigmaMatch` whenever its condition is satisfied.
 
+If the base rules use different field names for the same value, define an alias in
+``correlation.aliases`` and use it in ``group-by``. For example, mapping ``user`` to
+``TargetUserName`` for one rule and ``User`` for another groups events by username.
+The resulting ``group_values`` uses the alias ``user`` as the key.
+
+The fields in ``group-by`` and ``condition.field`` are resolved like the fields of detection items:
+``source.ip`` also finds the value in ``{"source": {"ip": ...}}``. If a ``group-by`` field contains
+a list, the event belongs to the group of each distinct element. If ``condition.field`` contains a
+list, ``value_count`` counts its distinct elements, while the numeric aggregations (``value_sum``,
+``value_avg``, ``value_median`` and ``value_percentile``) use every element, including duplicates.
+Objects and lists within lists are treated like a missing value.
+
+For extended ``temporal_ordered`` conditions, positive operands of ``and`` must match in
+timestamp order, including operands within parentheses. Repeated events can provide a later
+valid occurrence: ``failed_logon and successful_logon`` matches a failure followed by a
+success even if another success occurred before that failure. An ``or`` expression uses any
+alternative that satisfies the surrounding order. Equal timestamps are allowed. Negated
+sub-expressions are checked against the whole window and do not advance the positive sequence.
+
 .. code-block:: python
 
     rules_yaml = """
@@ -326,6 +391,17 @@ The correlation matcher maintains a sliding time window and emits a new
         for m in matcher.match(event):
             if m.rule.name == "brute_force":
                 print(f"Brute force against: {m.group_values}")
+
+For ``value_count`` correlations, ``condition.field`` can be a single field name or a list of
+field names. A list counts distinct combinations: ``field: [TargetDomainName, TargetUserName]``
+counts the same user in two domains as two values, while repeated events with the same domain
+and user count only once. An event contributes a combination only if all its fields are present
+and aren't ``None``. Empty strings, zero and ``False`` are still values. Counts are kept separate
+for each ``group-by`` group and only include events in the correlation's time window.
+
+For ``value_percentile`` correlations, ``condition.percentile`` defaults to ``95`` only
+when omitted. An explicit ``0`` selects the smallest numeric value in the current group
+and time window; ``100`` selects the largest.
 
 Three constructor parameters control memory use for correlation state:
 

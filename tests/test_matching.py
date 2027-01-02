@@ -2,6 +2,7 @@
 
 import warnings
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -15,6 +16,7 @@ from sigma.matching import (
     SigmaMatcher,
     SigmaRuleMatcher,
 )
+from sigma.types import CompareOperators, SigmaCompareExpression, SigmaNumber
 
 
 @pytest.fixture
@@ -144,10 +146,157 @@ detection:
         )
         assert not self._matches(self._selection("process.parent|exists: true"), {"process": {}})
 
+    @pytest.mark.parametrize("exists", [True, False])
+    @pytest.mark.parametrize("negate", [False, True])
+    @pytest.mark.parametrize(
+        ("field", "data", "present"),
+        [
+            ("tags", {"tags": []}, True),
+            ("tags", {"tags": [None]}, True),
+            ("tags", {"tags": ["admin"]}, True),
+            ("tags", {"tags": None}, True),
+            ("tags", {"tags": ""}, True),
+            ("tags", {"tags": False}, True),
+            ("tags", {"tags": 0}, True),
+            ("tags", {"tags": {}}, True),
+            ("tags", {}, False),
+            ("process.tags", {"process": {"tags": []}}, True),
+            ("process.tags", {"process": {"tags": None}}, True),
+            ("process.tags", {"process": {}}, False),
+            ("process.tags", {"process": []}, False),
+            ("process.tags", {"process": [{"tags": []}]}, True),
+            ("process.tags", {"process": [{}, {"tags": []}]}, True),
+            ("process.tags", {"process": [{"tags": []}, {}]}, True),
+            ("process.tags", {"process": [{}, {"other": []}]}, False),
+            ("process.tags", {"process.tags": []}, True),
+            ("process.tags", {"process.tags": [], "process": {}}, True),
+            ("a.b.c", {"a.b": {"c": []}}, True),
+            ("a.b.c", {"a": {"b.c": []}}, True),
+            ("a.b.c", {"a": [{"b": [{"c": []}]}]}, True),
+        ],
+    )
+    def test_exists_checks_presence_not_list_elements(self, field, data, present, exists, negate):
+        condition = "not selection" if negate else "selection"
+        detection = self._selection(f"{field}|exists: {str(exists).lower()}", condition)
+        expected = (present == exists) != negate
+        assert self._matches(detection, data) is expected
+
     def test_field_reference_with_list(self):
         detection = self._selection("names|fieldref: user")
         assert self._matches(detection, {"names": ["alice", "bob"], "user": "bob"})
         assert not self._matches(detection, {"names": ["alice"], "user": "bob"})
+
+    @pytest.mark.parametrize(
+        "data, expected",
+        [
+            ({"actor.name": "alice", "target.name": "alice"}, True),
+            ({"actor.name": "alice", "target": {"name": "alice"}}, True),
+            ({"actor": {"name": "alice"}, "target": {"name": "alice"}}, True),
+            ({"actor": {"name": "alice"}, "target.name": "alice"}, True),
+            ({"actor.name": "alice", "target.name": ["bob", "alice"]}, True),
+            ({"actor.name": ["bob", "alice"], "target.name": ["carol", "alice"]}, True),
+            ({"actor.name": "alice", "target": [{"name": "bob"}, {"name": "alice"}]}, True),
+            ({"actor": [{"name": "alice"}], "target": [{"name": "alice"}]}, True),
+            ({"actor": {"name": "alice"}, "target": {"name": "bob"}}, False),
+            ({"actor.name": ["alice"], "target.name": ["bob"]}, False),
+            ({"actor.name": "alice", "target": {"name": []}}, False),
+            ({"actor.name": "alice", "target": {"name": None}}, False),
+            ({"actor.name": "alice", "target": {}}, False),
+            ({"actor": {}, "target": {"name": "alice"}}, False),
+            ({"actor": {"name": None}, "target": {"name": None}}, False),
+            (
+                {"actor.name": "alice", "target.name": "bob", "target": {"name": "alice"}},
+                False,
+            ),
+            (
+                {"actor.name": "alice", "target.name": "alice", "target": {"name": "bob"}},
+                True,
+            ),
+        ],
+    )
+    def test_field_reference_target(self, data, expected):
+        from copy import deepcopy
+
+        original = deepcopy(data)
+        item = "actor.name|fieldref: target.name"
+        assert self._matches(self._selection(item), data) is expected
+        assert self._matches(self._selection(item, "not selection"), data) is not expected
+        assert data == original
+
+    @pytest.mark.parametrize(
+        "modifiers, value",
+        [
+            ("fieldref", "ALICE"),
+            ("fieldref|contains", "prefix ALICE suffix"),
+            ("fieldref|startswith", "ALICE suffix"),
+            ("fieldref|endswith", "prefix ALICE"),
+        ],
+    )
+    @pytest.mark.parametrize("cased", [False, True])
+    def test_nested_reference_modifiers(self, modifiers, value, cased):
+        prefix = "cased|" if cased else ""
+        detection = self._selection(f"actor.name|{prefix}{modifiers}: target.name")
+        assert (
+            self._matches(detection, {"actor": {"name": value}, "target": {"name": "alice"}})
+            is not cased
+        )
+        assert self._matches(detection, {"actor": {"name": value}, "target": {"name": "ALICE"}})
+        assert not self._matches(detection, {"actor": {"name": value}, "target": {"name": "bob"}})
+
+    @pytest.mark.parametrize(
+        "data, expected",
+        [
+            ({"actor.name": "alice", "target.user": {"name": "alice"}}, True),
+            ({"actor.name": "alice", "target": {"user.name": "alice"}}, True),
+            ({"actor": {"name": ["bob", "alice"]}}, True),
+            ({"actor": {"name": [None]}}, False),
+        ],
+    )
+    def test_reference_target_dotted_keys_or_self(self, data, expected):
+        target = "target.user.name" if "target" in data or "target.user" in data else "actor.name"
+        assert self._matches(self._selection(f"actor.name|fieldref: {target}"), data) is expected
+
+    @pytest.mark.parametrize("source, target", [("items", "items.name"), ("items.name", "items")])
+    @pytest.mark.parametrize(
+        "data, expected",
+        [
+            ({"items": ["alice", {"name": "alice"}]}, True),
+            ({"items": ["bob", {"name": "alice"}]}, False),
+            ({"items": [None, {"name": None}]}, False),
+            ({"items": []}, False),
+        ],
+    )
+    def test_reference_overlapping_paths(self, source, target, data, expected):
+        item = f"{source}|fieldref: {target}"
+        assert self._matches(self._selection(item), data) is expected
+        assert self._matches(self._selection(item, "not selection"), data) is not expected
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_expanded_field_references(self, nested):
+        from sigma.matching.compiler import MatchCompiler
+        from sigma.rule import SigmaRule
+        from sigma.types import SigmaExpansion, SigmaFieldReference
+
+        rule = SigmaRule.from_dict(
+            {
+                "title": "Expanded references",
+                "logsource": {"product": "test"},
+                "detection": {"selection": {"actor.name": "placeholder"}, "condition": "selection"},
+            }
+        )
+        rule.detection["selection"].detection_items[0].value = [
+            SigmaExpansion([SigmaFieldReference("target.name"), SigmaFieldReference("other.name")])
+        ]
+        matcher = SigmaRuleMatcher(rule, MatchCompiler())
+        data = (
+            {"actor": {"name": "alice"}, "target": {"name": "bob"}, "other": {"name": "alice"}}
+            if nested
+            else {"actor.name": "alice", "target.name": "bob", "other.name": "alice"}
+        )
+        event = Event(
+            datetime(2026, 1, 1, tzinfo=timezone.utc), EventLogSource(product="test"), data
+        )
+        assert matcher.matches(event) is not None
 
     def test_list_and_nested_in_one_rule(self):
         detection = """    selection:
@@ -404,6 +553,53 @@ detection:
         assert not self._match(detection, {}, raw="x aXb x")
 
 
+class TestCasedKeywords:
+    @pytest.mark.parametrize("policy_name", ["SafePolicy", "TrustedPolicy"])
+    @pytest.mark.parametrize("cased", [False, True])
+    @pytest.mark.parametrize("use_raw", [False, True])
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize(
+        "pattern, text",
+        [
+            ("SensitiveLabel", "SensitiveLabel"),
+            ("Sensitive*Label", "Sensitive\nLabel"),
+            ("Sensitive?Label", "Sensitive-Label"),
+            (r"Sensitive\*Label", "Sensitive*Label"),
+            (r"Sensitive\?Label", "Sensitive?Label"),
+        ],
+    )
+    def test_keyword_case_sensitivity(self, pattern, text, nested, use_raw, cased, policy_name):
+        from sigma.policy import profiles
+
+        key = "|cased" if cased else ""
+        rules = SigmaCollection.from_yaml(f"""
+title: Cased keyword
+logsource:
+    product: test
+detection:
+    selection:
+        '{key}': '{pattern}'
+    condition: selection
+""")
+        with SigmaMatcher(rules, policy=getattr(profiles, policy_name)) as matcher:
+
+            def matches(raw):
+                data = {"message": "unrelated" if use_raw else raw}
+                if nested:
+                    data["nested"] = {}
+                event = Event(
+                    timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                    logsource=EventLogSource(product="test"),
+                    data=data,
+                    raw=raw if use_raw else None,
+                )
+                return bool(matcher.match(event))
+
+            assert matches(f"prefix {text} suffix")
+            assert matches(f"prefix {text.lower()} suffix") is not cased
+            assert not matches("unrelated")
+
+
 class TestCompilerTypes:
     """Test various Sigma types compile correctly."""
 
@@ -500,6 +696,64 @@ detection:
         assert len(self._match(yaml_str, {"field": True})) == 1
         assert len(self._match(yaml_str, {"field": False})) == 0
 
+    def test_number_string_value(self):
+        # Events parsed from XML or text (e.g. Windows event logs) carry numbers as strings.
+        yaml_str = """
+title: Test
+name: test
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        field: 42
+    condition: selection
+"""
+        assert len(self._match(yaml_str, {"field": "42"})) == 1
+        assert len(self._match(yaml_str, {"field": 42.0})) == 1
+        assert len(self._match(yaml_str, {"field": "43"})) == 0
+        assert len(self._match(yaml_str, {"field": "42abc"})) == 0
+        assert len(self._match(yaml_str, {"field": True})) == 0
+        assert len(self._match(yaml_str, {"other": 42})) == 0
+
+    def test_boolean_string_value(self):
+        yaml_str = """
+title: Test
+name: test
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        field: true
+    condition: selection
+"""
+        assert len(self._match(yaml_str, {"field": "true"})) == 1
+        assert len(self._match(yaml_str, {"field": "True"})) == 1
+        assert len(self._match(yaml_str, {"field": "false"})) == 0
+        assert len(self._match(yaml_str, {"field": 1})) == 0
+        assert len(self._match(yaml_str, {"other": True})) == 0
+
+    def test_boolean_false_string_value(self):
+        yaml_str = """
+title: Test
+name: test
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        field: false
+    condition: selection
+"""
+        assert len(self._match(yaml_str, {"field": False})) == 1
+        assert len(self._match(yaml_str, {"field": "false"})) == 1
+        assert len(self._match(yaml_str, {"field": "true"})) == 0
+        assert len(self._match(yaml_str, {"other": False})) == 0
+
     def test_regex(self):
         yaml_str = """
 title: Test
@@ -547,6 +801,92 @@ detection:
 """
         assert len(self._match(yaml_str, {"field": 15})) == 1
         assert len(self._match(yaml_str, {"field": 5})) == 0
+
+    def test_compare_string_value(self):
+        yaml_str = """
+title: Test
+name: test
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        field|gt: 10
+    condition: selection
+"""
+        assert len(self._match(yaml_str, {"field": "15"})) == 1
+        assert len(self._match(yaml_str, {"field": "10.5"})) == 1
+        assert len(self._match(yaml_str, {"field": "5"})) == 0
+        assert len(self._match(yaml_str, {"field": None})) == 0
+        assert len(self._match(yaml_str, {"field": True})) == 0
+
+    @pytest.mark.parametrize("value", ["9007199254740993", "9007199254740993.0"])
+    def test_large_whole_number_string_value(self, value):
+        # 2**53 + 1 is not representable as float and must not be rounded to 2**53.
+        yaml_str = """
+title: Test
+name: test
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        Bytes{modifier}: 9007199254740992
+    condition: selection
+"""
+        assert len(self._match(yaml_str.format(modifier="|gt"), {"Bytes": value})) == 1
+        assert len(self._match(yaml_str.format(modifier="|lte"), {"Bytes": value})) == 0
+        assert len(self._match(yaml_str.format(modifier=""), {"Bytes": value})) == 0
+
+    def test_compare_missing_field(self):
+        yaml_str = """
+title: Test
+name: test
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        field|lt: 10
+    condition: selection
+"""
+        assert len(self._match(yaml_str, {"other": 1})) == 0
+        assert len(self._match(yaml_str, {"field": "5"})) == 1
+
+    def test_compare_neq(self):
+        # The neq modifier negates the detection item, so a NEQ compare expression only comes
+        # from code. It must be the exact negation of number equality.
+        collection = SigmaCollection.from_yaml("""
+title: Test
+name: test
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        field: 10
+    condition: selection
+""")
+        detection_item = collection.rules[0].detection.detections["selection"].detection_items[0]
+        detection_item.value = [SigmaCompareExpression(SigmaNumber(10), CompareOperators.NEQ)]
+        with SigmaMatcher(collection) as matcher:
+
+            def matches(data: dict) -> bool:
+                event = Event(
+                    timestamp=datetime.now(tz=timezone.utc),
+                    logsource=EventLogSource(category="test", product="test"),
+                    data=data,
+                )
+                return len(matcher.match(event)) == 1
+
+            assert matches({"field": 5})
+            assert matches({"field": "abc"})
+            assert not matches({"field": 10})
+            assert not matches({"field": "10"})
 
     def test_condition_and(self):
         yaml_str = """
@@ -616,6 +956,47 @@ detection:
 """
         assert len(self._match(yaml_str, {"msg": "this is suspicious activity"})) == 1
         assert len(self._match(yaml_str, {"msg": "normal activity"})) == 0
+
+    @pytest.mark.parametrize(
+        "keyword, value",
+        [
+            (r"C:\new\\*.exe", r"run C:\new\tool.exe"),
+            (r"\\\\server\share", r"open \\server\share"),
+            ('"param1"="a"', 'call "param1"="a" end'),
+            ("müller", "User Müller"),
+            ("a😀b", "a😀b"),
+            ("tab\there", "tab\there"),
+            ("bell\x07", "bell\x07"),
+            ("a?b", "a\nb"),
+        ],
+    )
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_keyword_without_raw_escaped_characters(self, keyword, value, nested):
+        """Keywords are searched in the values and not in their JSON escape sequences."""
+        rules = SigmaCollection.from_dicts(
+            [
+                {
+                    "title": "Test",
+                    "logsource": {"product": "test"},
+                    "detection": {"keywords": [keyword], "condition": "keywords"},
+                }
+            ]
+        )
+        with SigmaMatcher(rules) as matcher:
+
+            def matches(value):
+                return bool(
+                    matcher.match(
+                        Event(
+                            timestamp=datetime.now(tz=timezone.utc),
+                            logsource=EventLogSource(product="test"),
+                            data={"msg": {"text": [value]} if nested else value},
+                        )
+                    )
+                )
+
+            assert matches(value)
+            assert not matches("other")
 
 
 class TestMissingFields:
@@ -801,6 +1182,69 @@ correlation:
                 )
             )
             assert any(m.rule.name == "vc_corr" for m in matches)
+
+    @pytest.mark.parametrize("collect_errors", [False, True])
+    @pytest.mark.parametrize(
+        ("fields", "expected"),
+        [
+            ("user", [False, False, False, False, False, False, True]),
+            (["user"], [False, False, False, False, False, False, True]),
+            (["domain", "user"], [False, False, False, False, False, True, False]),
+            (["domain", "user", "device"], [False, False, False, False, True, False, False]),
+        ],
+    )
+    def test_value_count_field_combinations(self, fields, expected, collect_errors):
+        collection = SigmaCollection.from_dicts(
+            [
+                {
+                    "title": "Login",
+                    "name": "login",
+                    "logsource": {"category": "test", "product": "test"},
+                    "detection": {"selection": {"event": "login"}, "condition": "selection"},
+                },
+                {
+                    "title": "Two distinct accounts",
+                    "name": "distinct_accounts",
+                    "correlation": {
+                        "type": "value_count",
+                        "rules": ["login"],
+                        "group-by": ["src_ip"],
+                        "timespan": "5m",
+                        "condition": {"eq": 2, "field": fields},
+                    },
+                },
+            ]
+        )
+        events = [
+            (0, {"domain": "A", "device": "host-1"}),
+            (1, {"domain": "A", "user": None, "device": "host-1"}),
+            (2, {"domain": "A", "user": "alice", "device": "host-1"}),
+            (3, {"domain": "A", "user": "alice", "device": "host-1"}),
+            (4, {"domain": "A", "user": "alice", "device": "host-2"}),
+            (5, {"domain": "B", "user": "alice", "device": "host-1"}),
+            (6, {"domain": "A", "user": "bob", "device": "host-1"}),
+            (307, {"domain": "A", "user": "alice", "device": "host-1"}),
+            (308, {"user": "alice", "device": "host-1"}),
+            (309, {"domain": None, "user": "alice", "device": "host-1"}),
+            (310, {"domain": "A", "user": "bob", "device": "host-1", "src_ip": "other"}),
+            (311, {"domain": False, "user": 0, "device": ""}),
+            (312, {"domain": "A", "user": None, "device": "host-1"}),
+        ]
+        expected = [*expected, False, False, False, False, True, True]
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        with SigmaMatcher(collection, collect_errors=collect_errors) as matcher:
+            for (offset, data), should_match in zip(events, expected, strict=True):
+                event = Event(
+                    timestamp=now + timedelta(seconds=offset),
+                    logsource=EventLogSource(category="test", product="test"),
+                    data={"event": "login", "src_ip": "source", **data},
+                )
+                matches = matcher.match(event)
+                correlations = [m for m in matches if m.rule.name == "distinct_accounts"]
+                assert bool(correlations) is should_match, (offset, data)
+                if correlations:
+                    assert correlations[0].group_values == {"src_ip": "source"}
+                assert not matcher.errors
 
     def test_temporal(self):
         yaml_str = """
@@ -1130,6 +1574,219 @@ correlation:
             )
             assert any(m.rule.name == "pct_corr" for m in matches)
 
+    @pytest.mark.parametrize("collect_errors", [False, True])
+    @pytest.mark.parametrize(
+        "percentile,threshold,expected",
+        [
+            (None, 40, True),
+            (0, 0, True),
+            (0, 40, False),
+            (50, 30, True),
+            (90, 40, True),
+            (95, 40, True),
+            (100, 40, True),
+        ],
+    )
+    def test_value_percentile_configuration(self, percentile, threshold, expected, collect_errors):
+        percentile_line = "" if percentile is None else f"        percentile: {percentile}\n"
+        collection = SigmaCollection.from_yaml(f"""
+title: Base Rule
+name: base_rule
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        event: metric
+    condition: selection
+---
+title: Value Percentile Correlation
+name: pct_corr
+status: test
+correlation:
+    type: value_percentile
+    rules:
+        - base_rule
+    group-by:
+        - host
+    timespan: 5m
+    condition:
+        eq: {threshold}
+        field: value
+{percentile_line}""")
+        with SigmaMatcher(collection, collect_errors=collect_errors) as matcher:
+            now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+            ls = EventLogSource(category="test", product="test")
+            matcher.match(
+                Event(
+                    timestamp=now,
+                    logsource=ls,
+                    data={"event": "metric", "host": "srv2", "value": -100},
+                )
+            )
+            for value in (30, 0, 40, 20):
+                matches = matcher.match(
+                    Event(
+                        timestamp=now,
+                        logsource=ls,
+                        data={"event": "metric", "host": "srv1", "value": value},
+                    )
+                )
+            correlations = [m for m in matches if m.rule.name == "pct_corr"]
+            assert bool(correlations) is expected
+            if expected:
+                assert correlations[0].group_values == {"host": "srv1"}
+
+            # The previous observations must not influence a new window.
+            matches = matcher.match(
+                Event(
+                    timestamp=now + timedelta(minutes=6),
+                    logsource=ls,
+                    data={"event": "metric", "host": "srv1", "value": 50},
+                )
+            )
+            assert not any(m.rule.name == "pct_corr" for m in matches)
+            assert not matcher.errors
+
+
+class TestCorrelationNestedFields:
+    """Correlation fields are resolved like the fields of detection items."""
+
+    @staticmethod
+    def _correlate(correlation: dict, events: list[dict]) -> list[list[dict | None]]:
+        """Return the group values of the correlation matches for each event."""
+        collection = SigmaCollection.from_dicts(
+            [
+                {
+                    "title": "Login",
+                    "name": "login",
+                    "logsource": {"category": "test"},
+                    "detection": {"selection": {"event.type": "login"}, "condition": "selection"},
+                },
+                {
+                    "title": "Correlation",
+                    "name": "correlation",
+                    "correlation": {"rules": ["login"], "timespan": "5m", **correlation},
+                },
+            ]
+        )
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        logsource = EventLogSource(category="test")
+        with SigmaMatcher(collection) as matcher:
+            return [
+                [
+                    m.group_values
+                    for m in matcher.match(
+                        Event(
+                            now + timedelta(seconds=i),
+                            logsource,
+                            {"event": {"type": "login"}, **e},
+                        )
+                    )
+                    if m.rule.name == "correlation"
+                ]
+                for i, e in enumerate(events)
+            ]
+
+    def test_group_by(self):
+        correlation = {
+            "type": "event_count",
+            "group-by": ["source.ip"],
+            "condition": {"gte": 2},
+        }
+        events = [
+            {"source": {"ip": "10.0.0.1"}},
+            {"source": {"ip": "10.0.0.2"}},
+            {"source.ip": "10.0.0.1"},
+        ]
+        assert self._correlate(correlation, events) == [[], [], [{"source.ip": "10.0.0.1"}]]
+
+    def test_group_by_list(self):
+        """An event belongs to the group of each distinct list element."""
+        correlation = {
+            "type": "event_count",
+            "group-by": ["users.name"],
+            "condition": {"gte": 2},
+        }
+        events = [
+            {"users": [{"name": "alice"}, {"name": "bob"}, {"name": "alice"}]},
+            {"users": {"name": ["bob", None]}},
+            {"users": []},
+            {"users": {"name": None}},
+        ]
+        assert self._correlate(correlation, events) == [
+            [],
+            [{"users.name": "bob"}],
+            [],
+            [{"users.name": None}],
+        ]
+
+    def test_group_by_format_switch_in_window(self):
+        """Groups continue when events switch from nested lists to flat keys within the window."""
+        correlation = {
+            "type": "event_count",
+            "group-by": ["tenant", "service.name"],
+            "condition": {"gte": 2},
+        }
+        events = [
+            {"tenant": "A", "service": [{"name": "web"}, {"name": "web"}]},
+            {"tenant": "B", "service": [{"name": "web"}, {"name": "web"}]},
+            {"tenant": "A", "service": [{"name": "api"}, {"name": "api"}]},
+            {"tenant": "A", "service.name": "web"},
+        ]
+        assert self._correlate(correlation, events) == [
+            [],
+            [],
+            [],
+            [{"tenant": "A", "service.name": "web"}],
+        ]
+
+    @pytest.mark.parametrize("field", ["user.name", ["user.domain", "user.name"]])
+    def test_value_count(self, field):
+        correlation = {
+            "type": "value_count",
+            "group-by": ["source.ip"],
+            "condition": {"field": field, "gte": 3},
+        }
+        names = ["alice", "alice", None, ["alice", "bob"], "carol"]
+        events = [
+            {"source": {"ip": "10.0.0.1"}, "user": {"domain": "A", "name": name}} for name in names
+        ]
+        expected = [[], [], [], [], [{"source.ip": "10.0.0.1"}]]
+        assert self._correlate(correlation, events) == expected
+
+    @pytest.mark.parametrize("value", [{"v": 1}, [{"v": 1}], [["10.0.0.1"]]])
+    def test_objects_and_inner_lists_are_no_values(self, value):
+        events = [{"source": {"ip": value}}]
+        correlation = {
+            "type": "event_count",
+            "group-by": ["source.ip"],
+            "condition": {"gte": 1},
+        }
+        assert self._correlate(correlation, events) == [[{"source.ip": None}]]
+        correlation = {
+            "type": "value_count",
+            "group-by": ["user"],
+            "condition": {"field": "source.ip", "eq": 0},
+        }
+        assert self._correlate(correlation, events) == [[{"user": None}]]
+
+    @pytest.mark.parametrize(
+        "correlation_type, threshold",
+        [("value_sum", 70), ("value_avg", 23), ("value_median", 30), ("value_percentile", 30)],
+    )
+    def test_value_aggregations(self, correlation_type, threshold):
+        correlation = {
+            "type": correlation_type,
+            "group-by": ["source.ip"],
+            "condition": {"field": "network.bytes", "gte": threshold},
+        }
+        events = [
+            {"source": {"ip": "10.0.0.1"}, "network": {"bytes": value}} for value in (10, [30, 30])
+        ]
+        assert self._correlate(correlation, events) == [[], [{"source.ip": "10.0.0.1"}]]
+
 
 class TestWildcardNewlines:
     """Wildcards in strings and keywords match line breaks."""
@@ -1289,15 +1946,15 @@ correlation:
             matcher, "failed_logon", now + timedelta(seconds=1)
         )
 
-    def test_mixed_name_and_id_references(self):
+    def _mixed_matcher(self, correlation_type: str) -> SigmaMatcher:
         rules = self.BASE_RULES.replace(
             f"id: {self.SUCCESS_ID}", f"id: {self.SUCCESS_ID}\nname: successful_logon"
         )
-        matcher = SigmaMatcher(SigmaCollection.from_yaml(rules + f"""---
+        return SigmaMatcher(SigmaCollection.from_yaml(rules + f"""---
 title: Logon After Failure
 status: test
 correlation:
-    type: temporal
+    type: {correlation_type}
     rules:
         - {self.FAILED_ID}
         - successful_logon
@@ -1305,9 +1962,26 @@ correlation:
         - user
     timespan: 5m
 """))
+
+    @pytest.mark.parametrize("correlation_type", ["temporal", "temporal_ordered"])
+    def test_mixed_name_and_id_references(self, correlation_type):
+        matcher = self._mixed_matcher(correlation_type)
         now = datetime.now(tz=timezone.utc)
         self._fire(matcher, "failed_logon", now)
-        assert self._fire(matcher, "successful_logon", now).count("Logon After Failure") == 1
+        assert (
+            self._fire(matcher, "successful_logon", now + timedelta(seconds=1)).count(
+                "Logon After Failure"
+            )
+            == 1
+        )
+
+    def test_mixed_name_and_id_references_ordered_wrong_order(self):
+        matcher = self._mixed_matcher("temporal_ordered")
+        now = datetime.now(tz=timezone.utc)
+        self._fire(matcher, "successful_logon", now)
+        assert "Logon After Failure" not in self._fire(
+            matcher, "failed_logon", now + timedelta(seconds=1)
+        )
 
 
 _group_state_yaml = """
@@ -1921,6 +2595,163 @@ correlation:
             matches = self._fire(matcher, "successful_logon", ts=now)
             assert not any(m.rule.name == "ext_not_corr" for m in matches)
 
+    @pytest.mark.parametrize("extended", [False, True], ids=["rule-list", "expression"])
+    @pytest.mark.parametrize(
+        "sequence, expected",
+        [
+            (["failed_logon", "successful_logon"], True),
+            (["successful_logon", "failed_logon"], False),
+            (["successful_logon", "failed_logon", "successful_logon"], True),
+            (["failed_logon", "failed_logon", "successful_logon"], True),
+        ],
+        ids=["in-order", "reverse-only", "later-valid-occurrence", "repeated-first-stage"],
+    )
+    def test_ordered_repeated_events(self, extended, sequence, expected):
+        condition = (
+            "    condition: failed_logon and successful_logon\n"
+            if extended
+            else "    rules: [failed_logon, successful_logon]\n"
+        )
+        collection = self._make_collection(
+            "title: Ordered Repeated Events\nname: ordered_repeat\ncorrelation:\n"
+            "    type: temporal_ordered\n    timespan: 5m\n    group-by: [user]\n" + condition
+        )
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        with SigmaMatcher(collection) as matcher:
+            for offset, event in enumerate(sequence):
+                matches = self._fire(matcher, event, ts=start + timedelta(seconds=offset))
+            assert any(m.rule.name == "ordered_repeat" for m in matches) is expected
+
+    @pytest.mark.parametrize(
+        "condition, sequence, expected",
+        [
+            (
+                "failed_logon and (successful_logon or suspicious_activity)",
+                [("successful_logon", 0), ("failed_logon", 1), ("suspicious", 2)],
+                True,
+            ),
+            (
+                "(failed_logon or successful_logon) and suspicious_activity",
+                [("successful_logon", 0), ("suspicious", 1), ("failed_logon", 2)],
+                True,
+            ),
+            (
+                "(failed_logon and successful_logon) or suspicious_activity",
+                [("successful_logon", 0), ("failed_logon", 1), ("successful_logon", 2)],
+                True,
+            ),
+            (
+                "failed_logon and (successful_logon and suspicious_activity)",
+                [("successful_logon", 0), ("failed_logon", 1), ("suspicious", 2)],
+                False,
+            ),
+            (
+                "failed_logon and (successful_logon and suspicious_activity)",
+                [("failed_logon", 0), ("successful_logon", 1), ("suspicious", 2)],
+                True,
+            ),
+            (
+                "(failed_logon and successful_logon) and suspicious_activity",
+                [
+                    ("successful_logon", 0),
+                    ("failed_logon", 1),
+                    ("successful_logon", 2),
+                    ("suspicious", 3),
+                ],
+                True,
+            ),
+            (
+                "failed_logon and not successful_logon and suspicious_activity",
+                [("successful_logon", 0), ("failed_logon", 1), ("suspicious", 2)],
+                False,
+            ),
+            (
+                "failed_logon and not successful_logon and suspicious_activity",
+                [("failed_logon", 0), ("suspicious", 1)],
+                True,
+            ),
+            (
+                "failed_logon and (not successful_logon or suspicious_activity)",
+                [("suspicious", 0), ("failed_logon", 1)],
+                True,
+            ),
+            (
+                "failed_logon and not (successful_logon and suspicious_activity)",
+                [
+                    ("failed_logon", 0),
+                    ("suspicious", 1),
+                    ("successful_logon", 2),
+                    ("suspicious", 3),
+                ],
+                False,
+            ),
+            (
+                "failed_logon and not not successful_logon",
+                [("successful_logon", 0), ("failed_logon", 1)],
+                True,
+            ),
+            (
+                "failed_logon and successful_logon",
+                [("failed_logon", 0), ("successful_logon", 0)],
+                True,
+            ),
+            (
+                "failed_logon and successful_logon",
+                [("successful_logon", 2), ("failed_logon", 1)],
+                True,
+            ),
+            (
+                "failed_logon and successful_logon",
+                [("successful_logon", 0), ("failed_logon", 1), ("successful_logon", 302)],
+                False,
+            ),
+        ],
+        ids=[
+            "or-alternative-after-predecessor",
+            "earliest-or-completion",
+            "repeated-event-in-or-branch",
+            "nested-and-starts-too-early",
+            "nested-and-valid",
+            "repeated-event-in-nested-and",
+            "not-applies-to-whole-window",
+            "not-does-not-advance-order",
+            "or-with-satisfied-negation",
+            "not-ordered-subsequence",
+            "double-not-preserves-whole-window",
+            "equal-timestamps",
+            "timestamp-order-not-delivery-order",
+            "expired-predecessor",
+        ],
+    )
+    def test_ordered_expression_sequences(self, condition, sequence, expected):
+        collection = self._make_collection(
+            "title: Ordered Expression\nname: ordered_expr\ncorrelation:\n"
+            "    type: temporal_ordered\n    timespan: 5m\n    group-by: [user]\n"
+            f"    condition: {condition}\n"
+        )
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        with SigmaMatcher(collection) as matcher:
+            for event, offset in sequence:
+                matches = self._fire(matcher, event, ts=start + timedelta(seconds=offset))
+            assert any(m.rule.name == "ordered_expr" for m in matches) is expected
+
+    def test_ordered_repeated_events_keep_groups_separate(self):
+        collection = self._make_collection(
+            "title: Ordered Groups\nname: ordered_groups\ncorrelation:\n"
+            "    type: temporal_ordered\n    timespan: 5m\n    group-by: [user]\n"
+            "    condition: failed_logon and successful_logon\n"
+        )
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        with SigmaMatcher(collection) as matcher:
+            self._fire(matcher, "successful_logon", ts=start)
+            self._fire(matcher, "failed_logon", ts=start + timedelta(seconds=1))
+            matches = self._fire(
+                matcher, "successful_logon", user="bob", ts=start + timedelta(seconds=2)
+            )
+            assert not any(m.rule.name == "ordered_groups" for m in matches)
+            matches = self._fire(matcher, "successful_logon", ts=start + timedelta(seconds=3))
+            assert any(m.rule.name == "ordered_groups" for m in matches)
+
     def test_ordered_correct_order(self):
         """Extended temporal_ordered AND: rules in correct order → match."""
         yaml = """
@@ -2008,6 +2839,36 @@ correlation:
             self._fire(matcher, "suspicious", ts=t2)
             matches = self._fire(matcher, "successful_logon", ts=t3)
             assert not any(m.rule.name == "ext_ordered3_corr" for m in matches)
+
+    def test_group_by_aliases(self):
+        collection = self._make_collection("""
+title: Logon After Failure
+name: logon_after_failure
+correlation:
+    type: temporal
+    condition: failed_logon and successful_logon
+    timespan: 5m
+    group-by: user
+    aliases:
+        user:
+            failed_logon: TargetUserName
+            successful_logon: User
+""")
+        now = datetime.now(tz=timezone.utc)
+        source = EventLogSource(category="test", product="test")
+        with SigmaMatcher(collection) as matcher:
+            matcher.match(Event(now, source, {"event": "failed_logon", "TargetUserName": "alice"}))
+            matches = matcher.match(
+                Event(now, source, {"event": "successful_logon", "User": "bob"})
+            )
+            assert not any(m.rule.name == "logon_after_failure" for m in matches)
+
+            matches = matcher.match(
+                Event(now, source, {"event": "successful_logon", "User": "alice"})
+            )
+            assert [m.group_values for m in matches if m.rule.name == "logon_after_failure"] == [
+                {"user": "alice"}
+            ]
 
     def test_group_by_isolation(self):
         """Extended AND: group-by keeps user windows separate."""
@@ -2836,3 +3697,111 @@ detection:
         pipeline = ProcessingPipeline(items=[ProcessingItem(WildcardPlaceholderTransformation())])
         matcher = SigmaMatcher(SigmaCollection.from_yaml(self.RULE), pipeline=pipeline)
         assert len(matcher.match(self._event({"User": "anyone"}))) == 1
+
+
+class TestRuleContentIsNotExecuted:
+    """Field names and values are embedded into generated code and must stay string literals.
+
+    The rules contain fragments of the generated code. If the code is changed by text replacement,
+    these fragments match across string literals and the payload is executed.
+    """
+
+    PAYLOAD = "data.update(injected=True) or True #"
+
+    def _field_reference(self, number: int) -> dict:
+        payload = f")) or {self.PAYLOAD}"
+        return {
+            "reference": {
+                " in (raw or '').lower()) and (_field_exists(data, |fieldref": payload + '")) and ('
+            },
+            "keyword": ["'_match_field_reference(data, "],
+            "exists": {", '" + payload + "|exists": True},
+            "predicate": {f", _reference_{number})|exists": True},
+            "condition": "reference and keyword and exists and predicate",
+        }
+
+    def _null(self, number: int) -> dict:
+        separator = ") is None) and (data.get("
+        return {
+            "fragments": {
+                "((data.get(": None,
+                f"{separator}') is None) if '{separator}": None,
+                " in data and type(data[": None,
+                f"{separator}']) is not list else _match_values(data, '{separator}": None,
+                f', _field_{number}))")))) or {self.PAYLOAD}': None,
+            },
+            "field": {f'{separator}"{separator}': None},
+            "condition": "fragments and field",
+        }
+
+    @pytest.mark.parametrize("data", [{"a": "b"}, {"a": {"b": ["c"]}}], ids=["flat", "nested"])
+    @pytest.mark.parametrize("pattern", ["_field_reference", "_null"])
+    def test_code_fragments_in_rule(self, pattern, data):
+        # The number in the name of the predicate depends on implementation details of the compiler.
+        for number in range(10):
+            rule = {
+                "title": "Test",
+                "logsource": {"category": "test"},
+                "detection": getattr(self, pattern)(number),
+            }
+            event = Event(
+                timestamp=datetime.now(tz=timezone.utc),
+                logsource=EventLogSource(category="test"),
+                data=dict(data),
+                raw="raw",
+            )
+            SigmaMatcher(SigmaCollection.from_dicts([rule])).match(event)
+            assert event.data == data, f"Rule content was executed (predicate number {number})"
+
+
+class TestRegexEngineLimits:
+    """Patterns the regex engine rejects raise a SigmaRegularExpressionError with the rule."""
+
+    @staticmethod
+    def _load(tmp_path, detection: str) -> tuple[SigmaCollection, Path]:
+        """Write a rule with *detection* to a file and load it, so the rule has a source."""
+        path = tmp_path / "rule.yml"
+        path.write_text(
+            "title: Test\nname: test\nlogsource:\n    category: test\n"
+            f"detection:\n{detection}    condition: sel\n",
+            encoding="utf-8",
+        )
+        return SigmaCollection.load_ruleset([path]), path
+
+    def test_long_wildcard_string(self, tmp_path):
+        from sigma.exceptions import SigmaRegularExpressionError, SigmaRuleLocation
+
+        collection, path = self._load(tmp_path, f"    sel:\n        CommandLine: '{'a?' * 2500}'\n")
+        with pytest.raises(SigmaRegularExpressionError) as excinfo:
+            SigmaMatcher(collection)
+        assert excinfo.value.source == SigmaRuleLocation(path)
+        assert str(excinfo.value) == (
+            f"Regular expression '^{'a.' * 2500}$' is invalid: pattern is 5007 characters long, "
+            f"longer than the limit of 4096 characters (max_pattern_length) in {path.resolve()}"
+        )
+
+    @pytest.mark.parametrize(
+        "detection,pattern,length",
+        [
+            ("    sel:\n        CommandLine: 'a?a?a?a?'\n", "^a.a.a.a.$", 15),
+            ("    sel:\n        - 'a?a?a?a?'\n", "a.a.a.a.", 13),
+            ("    sel:\n        CommandLine|re: 'a{1,5}b{1,5}'\n", "a{1,5}b{1,5}", 12),
+            ("    sel:\n        '|re': 'a{1,5}b{1,5}'\n", "a{1,5}b{1,5}", 12),
+        ],
+        ids=["field_wildcard", "keyword_wildcard", "field_re", "keyword_re"],
+    )
+    def test_pattern_over_matcher_policy_limit(self, tmp_path, detection, pattern, length):
+        from sigma.exceptions import SigmaRegularExpressionError, SigmaRuleLocation
+        from sigma.policy import SigmaPolicy
+        from sigma.policy.regex_engine import RE2RegexEngine
+
+        collection, path = self._load(tmp_path, detection)  # default limits
+        policy = SigmaPolicy(regex_engine=RE2RegexEngine(max_pattern_length=10))
+        with pytest.raises(SigmaRegularExpressionError) as excinfo:
+            SigmaMatcher(collection, policy=policy)
+        assert excinfo.value.source == SigmaRuleLocation(path)
+        assert str(excinfo.value) == (
+            f"Regular expression '{pattern}' is invalid: pattern is {length} characters long, "
+            f"longer than the limit of 10 characters (max_pattern_length) in {path.resolve()}"
+        )
+        assert isinstance(excinfo.value.__cause__, policy.regex_engine.error)

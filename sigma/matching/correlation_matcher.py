@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import defaultdict
+from datetime import datetime
+from itertools import product
 from statistics import median
 from typing import Any
 from uuid import UUID
@@ -18,6 +21,7 @@ from sigma.correlations import (
     SigmaRuleReference,
 )
 from sigma.exceptions import SigmaConfigurationError
+from sigma.matching.compiler import field_values
 from sigma.matching.event import Event
 from sigma.matching.match import SigmaMatch
 from sigma.matching.state import SlidingWindowState, normalize_timestamp
@@ -117,28 +121,31 @@ class SigmaCorrelationRuleMatcher:
 
     def receive_match(self, match: SigmaMatch, source_rule_name: str) -> list[SigmaMatch]:
         """Process an incoming match from a base rule and return correlation matches if any."""
-        group_key = self._extract_group_key(match)
-        self._state.add(group_key, match)
-
-        window_matches = self._state.get_window(group_key, match.timestamp)
-        result = self._evaluate(window_matches, group_key, match.timestamp)
+        result: list[SigmaMatch] = []
+        for group_key in self._extract_group_keys(match):
+            self._state.add(group_key, match)
+            window_matches = self._state.get_window(group_key, match.timestamp)
+            result.extend(self._evaluate(window_matches, group_key, match.timestamp))
         return result
 
-    def _extract_group_key(self, match: SigmaMatch) -> tuple[Any, ...]:
-        """Extract group-by field values from match events."""
-        if not self.rule.group_by:
-            return ()
+    def _extract_group_keys(self, match: SigmaMatch) -> list[tuple[Any, ...]]:
+        """Extract group-by field values from match events.
 
-        values: list[Any] = []
+        A match belongs to multiple groups if a group-by field has multiple values (lists).
+        """
+        if not self.rule.group_by:
+            return [()]
+
+        values: list[list[Any]] = []
         event = match.events[0] if match.events else None
         if event is None:
-            return tuple(None for _ in self.rule.group_by)
+            return [tuple(None for _ in self.rule.group_by)]
 
         for field_name in self.rule.group_by:
             # Check aliases
             resolved_field = self._resolve_alias(field_name, match)
-            values.append(event.data.get(resolved_field))
-        return tuple(values)
+            values.append(field_values(event.data, resolved_field) or [None])
+        return list(dict.fromkeys(product(*values)))
 
     def _resolve_alias(self, field_name: str, match: SigmaMatch) -> str:
         """Resolve field alias to actual field name based on source rule."""
@@ -249,13 +256,12 @@ class SigmaCorrelationRuleMatcher:
         field_ref = condition.fieldref
         if field_ref is None:
             return []
-        # Count distinct values of the field
-        values: set[Any] = set()
+        # Count complete field combinations, not the individual values of each field.
+        fields = [field_ref] if isinstance(field_ref, str) else field_ref
+        values: set[tuple[Any, ...]] = set()
         for m in matches:
             for e in m.events:
-                val = e.data.get(field_ref)  # type: ignore[arg-type]
-                if val is not None:
-                    values.add(val)
+                values.update(product(*(field_values(e.data, name) for name in fields)))
         if self._compare(condition.op, len(values), condition.count):
             return [
                 SigmaMatch(
@@ -284,36 +290,43 @@ class SigmaCorrelationRuleMatcher:
     def _eval_ordered_extended_expr(
         self,
         node: CorrelationConditionItem | SigmaRuleReference,
-        rule_first_fire: dict[str, Any],
-    ) -> tuple[bool, Any]:
+        rule_timestamps: dict[str, list[datetime]],
+        after: datetime | None = None,
+    ) -> tuple[bool, datetime | None]:
         """Evaluate a boolean expression with ordering constraints.
 
-        Returns (satisfied, last_timestamp) where last_timestamp is the timestamp of the
-        last positively matched rule in the sub-expression (None for negated sub-expressions).
-        For AND, each successive operand's first-fire timestamp must be >= previous operand's.
+        Return the earliest completion at or after ``after``, or None for a satisfied
+        expression without a positive match. AND passes the previous operand's completion
+        to the next operand; OR chooses the earliest valid alternative. Negated expressions
+        are evaluated over the whole window, independent of the preceding positive match.
         """
         if isinstance(node, SigmaRuleReference):
-            ts = rule_first_fire.get(reference_key(node.reference))
-            return ts is not None, ts
+            timestamps = rule_timestamps.get(reference_key(node.reference), [])
+            index = bisect_left(timestamps, after) if after is not None else 0
+            if index < len(timestamps):
+                return True, timestamps[index]
+            return False, None
         elif isinstance(node, CorrelationConditionAND):
-            last_ts: Any = None
+            last_ts = None
             for arg in node.args:
-                ok, ts = self._eval_ordered_extended_expr(arg, rule_first_fire)
+                ok, ts = self._eval_ordered_extended_expr(arg, rule_timestamps, after)
                 if not ok:
                     return False, None
-                if last_ts is not None and ts is not None and ts < last_ts:
-                    return False, None
                 if ts is not None:
-                    last_ts = ts
+                    after = last_ts = ts
             return True, last_ts
         elif isinstance(node, CorrelationConditionOR):
+            earliest = None
             for arg in node.args:
-                ok, ts = self._eval_ordered_extended_expr(arg, rule_first_fire)
+                ok, ts = self._eval_ordered_extended_expr(arg, rule_timestamps, after)
                 if ok:
-                    return True, ts
-            return False, None
+                    if ts is None:
+                        return True, None
+                    if earliest is None or ts < earliest:
+                        earliest = ts
+            return earliest is not None, earliest
         elif isinstance(node, CorrelationConditionNOT):
-            ok, _ = self._eval_ordered_extended_expr(node.args[0], rule_first_fire)
+            ok, _ = self._eval_ordered_extended_expr(node.args[0], rule_timestamps)
             return not ok, None
         return False, None
 
@@ -355,12 +368,11 @@ class SigmaCorrelationRuleMatcher:
     ) -> list[SigmaMatch]:
         """All referenced rules must fire in order within the time window."""
         if isinstance(self.rule.condition, SigmaExtendedCorrelationCondition):
-            rule_first_fire: dict[str, Any] = {}
+            rule_timestamps: dict[str, list[datetime]] = defaultdict(list)
             for m in sorted(matches, key=_match_timestamp):
                 for key in rule_keys(m.rule):
-                    if key not in rule_first_fire:
-                        rule_first_fire[key] = _match_timestamp(m)
-            ok, _ = self._eval_ordered_extended_expr(self.rule.condition.parsed, rule_first_fire)
+                    rule_timestamps[key].append(_match_timestamp(m))
+            ok, _ = self._eval_ordered_extended_expr(self.rule.condition.parsed, rule_timestamps)
             if ok:
                 return [
                     SigmaMatch(
@@ -407,8 +419,7 @@ class SigmaCorrelationRuleMatcher:
         values: list[float] = []
         for m in matches:
             for e in m.events:
-                val = e.data.get(field_ref)  # type: ignore[arg-type]
-                if val is not None:
+                for val in field_values(e.data, field_ref):  # type: ignore[arg-type]
                     try:
                         values.append(float(val))
                     except (ValueError, TypeError):
@@ -424,7 +435,7 @@ class SigmaCorrelationRuleMatcher:
         elif agg_type == "median":
             result = median(values)
         elif agg_type == "percentile":
-            percentile = condition.percentile or 95
+            percentile = condition.percentile if condition.percentile is not None else 95
             sorted_vals = sorted(values)
             idx = int(len(sorted_vals) * percentile / 100)
             idx = min(idx, len(sorted_vals) - 1)

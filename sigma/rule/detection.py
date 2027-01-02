@@ -27,6 +27,7 @@ from sigma.modifiers import (
     modifier_mapping,
     reverse_modifier_mapping,
 )
+from sigma.policy.regex_check import regex_check_scope
 from sigma.processing.tracking import ProcessingItemTrackingMixin
 from sigma.rule.base import check_alias_expansion
 from sigma.types import SigmaExpansion, SigmaNull, SigmaString, SigmaType, sigma_type
@@ -180,13 +181,24 @@ class SigmaDetectionItem(ProcessingItemTrackingMixin, ParentChainMixin):
         else:
             val_list = val
 
+        # Regular expressions are kept as raw strings, so they must be strings in the rule. Other
+        # types are rejected instead of converted because the conversion would be lossy, e.g. YAML
+        # true would become "True" and 1.50 would become "1.5".
+        if SigmaRegularExpressionModifier in modifiers:
+            for v in val_list:
+                if not isinstance(v, str):
+                    raise sigma_exceptions.SigmaTypeError(
+                        "Regular expression modifier requires a string value, got "
+                        + f"{type(v).__name__} value '{v}'. Quote the value to use it as "
+                        + "regular expression.",
+                        source=source,
+                    )
+
         # Map Python types to Sigma typing classes
         sigma_val = [
             (
-                SigmaString.from_str(
-                    cast("str", v),
-                )  # The string type is ensured previously by the 're' modifier.
-                if SigmaRegularExpressionModifier in modifiers
+                SigmaString.from_str(v)
+                if SigmaRegularExpressionModifier in modifiers and isinstance(v, str)
                 else sigma_type(v)
             )
             for v in val_list
@@ -237,7 +249,7 @@ class SigmaDetectionItem(ProcessingItemTrackingMixin, ParentChainMixin):
                 return value.to_plain(escape_backslash=True)
             return value.to_plain()
 
-        if len(self.original_value) > 1:
+        if len(self.original_value) != 1:  # multiple values or an empty list
             value: str | int | float | bool | None | list[str | int | float | bool | None] = [
                 value_to_plain(value) for value in self.original_value
             ]
@@ -478,7 +490,23 @@ class SigmaDetection(ParentChainMixin):
                             if k not in merged_dict:  # key doesn't exists in merged dict: just add
                                 merged_dict[k] = v
                             else:  # key collision, now things get complicated...
-                                if "|all" in k:  # key contains 'all' modifier
+                                modifiers = k.split("|")[1:]
+                                existing = merged_dict[k]
+                                # An empty list means null and would get lost in a merged list.
+                                if [] in (existing, v) or {"neq", "all"}.issubset(modifiers):
+                                    raise sigma_exceptions.SigmaValueError(
+                                        f"Can't merge value lists '{k}' into one item due to different logical linking.",
+                                        source=self.source,
+                                    )
+                                if "neq" in modifiers:  # "not a and not b" is "not (a or b)"
+                                    merged_dict[k] = [
+                                        value
+                                        for values in (existing, v)
+                                        for value in (
+                                            values if isinstance(values, list) else [values]
+                                        )
+                                    ]
+                                elif "|all" in k:  # key contains 'all' modifier
                                     mk = merged_dict[k]
                                     if not isinstance(
                                         mk, list
@@ -517,6 +545,11 @@ class SigmaDetection(ParentChainMixin):
                                         ak in merged_dict
                                     ):  # 'all' key already exist, append to this key if possible
                                         mak = merged_dict[ak]
+                                        if mak == []:  # null, see above
+                                            raise sigma_exceptions.SigmaValueError(
+                                                f"Can't merge value lists '{ak}' into one item due to different logical linking.",
+                                                source=self.source,
+                                            )
                                         if not isinstance(
                                             mak, list
                                         ):  # ensure that existing 'all' key is a list
@@ -610,14 +643,22 @@ class SigmaDetections:
             raise sigma_exceptions.SigmaConditionError(
                 "Sigma rule must contain at least one condition", source=source
             )
+        if not all(isinstance(cond, str) for cond in condition):
+            raise sigma_exceptions.SigmaConditionError(
+                "Sigma rule condition must be a string or a list of strings", source=source
+            )
 
-        check_alias_expansion(detections, sigma_exceptions.SigmaDetectionError, source)
-        return cls(
-            detections={
+        check_alias_expansion(
+            detections, sigma_exceptions.SigmaDetectionError, source, policy=policy
+        )
+        with regex_check_scope(policy):
+            parsed_detections = {
                 name: SigmaDetection.from_definition(definition, source, policy)
                 for name, definition in detections.items()
                 if name not in ("condition",)
-            },
+            }
+        return cls(
+            detections=parsed_detections,
             condition=condition,
             source=source,
             policy=policy,
@@ -652,5 +693,4 @@ class EmptySigmaDetections(SigmaDetections):
     condition: list[str] = field(default_factory=list)
 
     def __post_init__(self: Self) -> None:
-        # Skip all checks and initializations
-        pass
+        self.parsed_condition = []

@@ -67,17 +67,17 @@ structure:
 
        # String quoting
        str_quote: ClassVar[str] = '"'
-       escape_char: ClassVar[str] = "\\\\"
+       escape_char: ClassVar[str] = "\\"
        wildcard_multi: ClassVar[str] = "*"
        wildcard_single: ClassVar[str] = "?"
 
        # Field quoting
        field_quote: ClassVar[str] = "'"
-       field_quote_pattern: ClassVar[re.Pattern] = re.compile("^\\\\w+$")
+       field_quote_pattern: ClassVar[re.Pattern] = re.compile("^\\w+$")
 
        # Regular expressions
        re_expression: ClassVar[str] = "{field} matches /{regex}/"
-       re_escape_char: ClassVar[str] = "\\\\"
+       re_escape_char: ClassVar[str] = "\\"
        re_escape: ClassVar[list[str]] = ["/"]
 
        # Null/exists expressions
@@ -95,10 +95,10 @@ structure:
        }
 
        # CIDR expressions
-       cidr_expression: ClassVar[str] = "cidrmatch({field}, \\"{value}\\")"
+       cidr_expression: ClassVar[str] = "cidrmatch({field}, \"{value}\")"
 
        # Unbound (keyword) expressions
-       unbound_value_str_expression: ClassVar[str] = "\\"{value}\\""
+       unbound_value_str_expression: ClassVar[str] = "\"{value}\""
        unbound_value_num_expression: ClassVar[str] = "{value}"
        unbound_value_re_expression: ClassVar[str] = "/{value}/"
 
@@ -169,6 +169,9 @@ Here are the most important categories:
 * ``convert_or_as_in``: Convert OR-linked same-field values to in-expressions.
 * ``convert_and_as_in``: Convert AND-linked same-field values to in-expressions.
 * ``in_expressions_allow_wildcards``: Allow wildcards in in-expressions.
+* ``in_expressions_allow_cased``: Allow lists of case-sensitive values (``cased`` modifier) in
+  in-expressions. Set it only if the in-expression generated for them is case-sensitive. By default
+  such values are converted into separate conditions.
 * ``field_in_list_expression``: Format string with ``{field}``, ``{op}``, ``{list}``.
 * ``or_in_operator``: Operator string for OR in-expressions (e.g., ``"in"``).
 * ``and_in_operator``: Operator string for AND in-expressions (e.g., ``"contains-all"``).
@@ -212,9 +215,9 @@ Here's an example using a query postprocessing transformation for Splunk savedse
            """Generate Splunk savedsearches.conf content."""
            configs = []
            for i, q in enumerate(queries):
-               config = f"[search_{i}]\\nquery = {q}\\ndescription = {kwargs.get('description', '')}\\n"
+               config = f"[search_{i}]\nquery = {q}\ndescription = {kwargs.get('description', '')}\n"
                configs.append(config)
-           return "\\n".join(configs)
+           return "\n".join(configs)
 
    class MyBackend(TextQueryBackend):
        # Savedsearch format via processing pipeline
@@ -258,8 +261,8 @@ methods, though this approach is no longer recommended:
            """Return queries wrapped in saved search config."""
            configs = []
            for i, q in enumerate(queries):
-               configs.append(f"[search_{i}]\\nquery = {q}")
-           return "\\n\\n".join(configs)
+               configs.append(f"[search_{i}]\nquery = {q}")
+           return "\n\n".join(configs)
 
 Using ``finalize_query`` for Per-Rule Wrapping
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -391,6 +394,15 @@ When building a backend, follow these conventions:
 8. **Document supported features**: Clearly indicate which Sigma features your backend supports
    and which ones it doesn't.
 
+9. **Raise SigmaFeatureNotSupportedByBackendError for unsupported features**: If a rule uses a
+   feature that can't be expressed in the target query language, raise
+   :class:`~sigma.exceptions.SigmaFeatureNotSupportedByBackendError` instead of a generic exception.
+   Only errors derived from :class:`~sigma.exceptions.SigmaError` are collected if the backend is
+   used with ``collect_errors=True`` (e.g. ``--skip-unsupported`` in Sigma CLI), so the affected
+   rule is skipped and the conversion of the remaining rules continues. Other exceptions abort the
+   whole conversion. The error class is also a subclass of ``NotImplementedError``, which was used
+   for this purpose by earlier pySigma versions.
+
 Testing Your Backend
 --------------------
 
@@ -408,7 +420,7 @@ Use pytest to test your backend. A typical test structure:
        return MyBackend()
 
    def test_basic_query(backend):
-       rule = SigmaRule.from_yaml(\"\"\"
+       rule = SigmaRule.from_yaml("""
            title: Test Rule
            status: test
            logsource:
@@ -418,12 +430,12 @@ Use pytest to test your backend. A typical test structure:
                selection:
                    CommandLine|contains: test
                condition: selection
-       \"\"\")
-       result = backend.convert(SigmaCollection(rules=[rule]))
+       """)
+       result = backend.convert(SigmaCollection([rule]))
        assert result == ['CommandLine contains "test"']
 
    def test_and_condition(backend):
-       rule = SigmaRule.from_yaml(\"\"\"
+       rule = SigmaRule.from_yaml("""
            title: Test Rule
            status: test
            logsource:
@@ -434,8 +446,8 @@ Use pytest to test your backend. A typical test structure:
                    CommandLine|contains: test
                    Image|endswith: .exe
                condition: selection
-       \"\"\")
-       result = backend.convert(SigmaCollection(rules=[rule]))
+       """)
+       result = backend.convert(SigmaCollection([rule]))
        assert "AND" in result[0]
 
 Plugin Registration

@@ -1,3 +1,5 @@
+import sys
+
 import pytest
 from sigma.collection import SigmaCollection
 from sigma.correlations import (
@@ -14,6 +16,7 @@ from sigma.exceptions import (
     SigmaCorrelationRuleError,
     SigmaCorrelationTypeError,
     SigmaRuleNotFoundError,
+    SigmaRuleLocation,
     SigmaTimespanError,
 )
 
@@ -232,6 +235,103 @@ def test_correlation_invalid_rule_reference():
                 },
             }
         )
+
+
+def correlation_rule_dict(**correlation):
+    """Valid event_count correlation rule dict with the given correlation items replaced."""
+    return {
+        "title": "Correlation",
+        "correlation": {
+            "type": "event_count",
+            "rules": "failed_login",
+            "group-by": ["user"],
+            "timespan": "10m",
+            "condition": {"gte": 10},
+            **correlation,
+        },
+    }
+
+
+@pytest.mark.parametrize("correlation_type", [5, True, ["event_count"], {"a": "b"}])
+def test_correlation_non_string_type(correlation_type):
+    with pytest.raises(SigmaCorrelationTypeError, match="is no valid Sigma correlation type"):
+        SigmaCorrelationRule.from_dict(correlation_rule_dict(type=correlation_type))
+
+
+@pytest.mark.parametrize("correlation_type", [5, ["event_count"]])
+def test_correlation_non_string_type_collect_errors(correlation_type):
+    rule = SigmaCorrelationRule.from_dict(
+        correlation_rule_dict(type=correlation_type), collect_errors=True
+    )
+    assert [error.__class__ for error in rule.errors] == [SigmaCorrelationTypeError]
+
+
+@pytest.mark.parametrize("rule_ref", [0, None, {"a": "b"}, ["failed_login"]])
+def test_correlation_non_string_rule_reference(rule_ref):
+    with pytest.raises(SigmaCorrelationRuleError, match="must be a rule identifier or name string"):
+        SigmaCorrelationRule.from_dict(correlation_rule_dict(rules=["failed_login", rule_ref]))
+
+
+def test_correlation_non_string_rule_reference_collect_errors(rule_collection):
+    rule = SigmaCorrelationRule.from_dict(
+        correlation_rule_dict(rules=["failed_login", 0, {"a": "b"}]), collect_errors=True
+    )
+    assert [error.__class__ for error in rule.errors] == [SigmaCorrelationRuleError] * 2
+    assert rule.rules == [SigmaRuleReference("failed_login")]
+    # The remaining references can still be resolved.
+    rule.resolve_rule_references(rule_collection)
+    assert rule.rules[0].rule is rule_collection["failed_login"]
+
+
+def test_correlation_integer_rule_reference_not_resolved_by_position():
+    """An integer rule reference must not silently reference the rule at that list position."""
+    with pytest.raises(SigmaCorrelationRuleError, match="must be a rule identifier or name string"):
+        SigmaCollection.from_yaml("""
+title: Failed login
+name: failed_login
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 4625
+    condition: selection
+---
+title: Correlation
+correlation:
+    type: event_count
+    rules:
+        - 0
+    group-by: user
+    timespan: 10m
+    condition:
+        gte: 10
+""")
+
+
+@pytest.mark.parametrize(
+    "condition,message",
+    [
+        ({"gte": 10, "lte": 20}, "must have exactly one condition item"),
+        ({"gte": "test"}, "is no valid Sigma correlation condition count"),
+    ],
+)
+def test_correlation_invalid_condition_collect_errors(condition, message):
+    rule = SigmaCorrelationRule.from_dict(
+        correlation_rule_dict(condition=condition), collect_errors=True
+    )
+    assert len(rule.errors) == 1
+    assert isinstance(rule.errors[0], SigmaCorrelationConditionError)
+    assert message in str(rule.errors[0])
+
+
+def test_correlation_alias_invalid_mapping_collect_errors():
+    rule = SigmaCorrelationRule.from_dict(
+        correlation_rule_dict(aliases={"user": "username"}), collect_errors=True
+    )
+    assert len(rule.errors) == 1
+    assert isinstance(rule.errors[0], SigmaCorrelationRuleError)
+    assert "field alias mapping must be a dict" in str(rule.errors[0])
+    assert len(rule.aliases) == 0
 
 
 def test_correlation_without_rule_reference():
@@ -623,6 +723,26 @@ def test_correlation_rule_generate():
     )
 
 
+@pytest.mark.parametrize("generate", [True, False])
+def test_correlation_rule_generate_to_dict(generate):
+    rule = SigmaCorrelationRule.from_dict(
+        {
+            "title": "Valid correlation",
+            "correlation": {
+                "type": "event_count",
+                "rules": "failed_login",
+                "generate": generate,
+                "group-by": "user",
+                "timespan": "10m",
+                "condition": {"gte": 10},
+            },
+        }
+    )
+    rule_dict = rule.to_dict()
+    assert ("generate" in rule_dict["correlation"]) is generate
+    assert SigmaCorrelationRule.from_dict(rule_dict).generate is generate
+
+
 def test_correlation_invalid_generate():
     with pytest.raises(
         SigmaCorrelationRuleError, match="Sigma correlation generate definition must be a boolean"
@@ -735,6 +855,80 @@ def test_correlation_reference_flattening_without_correlations(nested_correlatio
         )
     ]
     assert flattened_rule_ids == ["rule_a", "rule_b", "rule_c", "rule_d"]
+
+
+def _layered_correlation_rules(layers: int, width: int) -> SigmaCollection:
+    """Each correlation rule refers to all rules of the next layer, the last layer to one rule."""
+    documents = [
+        {
+            "title": "Base",
+            "name": "base",
+            "logsource": {"category": "test"},
+            "detection": {"sel": {"field": "value"}, "condition": "sel"},
+        }
+    ]
+    for layer in range(layers):
+        last = layer == layers - 1
+        documents.extend(
+            {
+                "title": f"Layer {layer} rule {i}",
+                "name": f"c{layer}_{i}",
+                "correlation": {
+                    "type": "temporal",
+                    "rules": ["base"] if last else [f"c{layer + 1}_{j}" for j in range(width)],
+                    "group-by": ["user"],
+                    "timespan": "5m",
+                },
+            }
+            for i in range(width)
+        )
+    return SigmaCollection.from_dicts(documents)
+
+
+def test_correlation_reference_flattening_shared_rules():
+    """Shared rules are returned once and in the order of their first reference."""
+    rule = _layered_correlation_rules(3, 2)["c0_0"]
+    assert [r.name for r in rule.flatten_rules()] == ["c1_0", "c2_0", "base", "c2_1", "c1_1"]
+    assert [r.name for r in rule.flatten_rules(include_correlations=False)] == ["base"]
+
+
+def test_correlation_reference_flattening_visits_shared_rules_once(monkeypatch):
+    """The effort must not grow exponentially with the nesting depth (denial of service)."""
+    layers = 12
+    rule = _layered_correlation_rules(layers, 2)["c0_0"]
+    accesses = 0
+    get_attribute = SigmaRuleReference.__getattribute__
+
+    def count_rule_access(self, name):
+        nonlocal accesses
+        if name == "rule":
+            accesses += 1
+        return get_attribute(self, name)
+
+    monkeypatch.setattr(SigmaRuleReference, "__getattribute__", count_rule_access)
+    flattened = rule.flatten_rules()
+    monkeypatch.undo()
+    assert len(flattened) == 2 * (layers - 1) + 1
+    # Two references of each correlation rule, except for one in each rule of the last layer
+    assert accesses == 2 + 4 * (layers - 2) + 2
+
+
+def test_correlation_reference_flattening_long_chain():
+    """A chain of correlation rules can be longer than the recursion limit."""
+    rules = [
+        SigmaCorrelationRule(
+            title=str(i),
+            type=SigmaCorrelationType.TEMPORAL,
+            rules=[],
+            timespan=SigmaCorrelationTimespan("5m"),
+        )
+        for i in range(sys.getrecursionlimit() + 100)
+    ]
+    for rule, referenced in zip(rules, rules[1:]):
+        reference = SigmaRuleReference(referenced.title)
+        reference.rule = referenced
+        rule.referenced_rules = [reference]
+    assert [r.title for r in rules[0].flatten_rules()] == [r.title for r in rules[1:]]
 
 
 # Tests for new correlation types field validation
@@ -1417,12 +1611,73 @@ def test_extended_condition_parse_deeply_nested():
     }
 
 
-def test_correlation_condition_invalid_percentile():
+@pytest.mark.parametrize("percentile", ["not_a_number", None, [], {}, float("inf"), float("-inf")])
+def test_correlation_condition_invalid_percentile(percentile):
     """Test that invalid percentile value raises error."""
-    with pytest.raises(SigmaCorrelationConditionError, match="no valid.*percentile"):
+    source = SigmaRuleLocation("correlation.yml")
+    with pytest.raises(SigmaCorrelationConditionError, match="no valid.*percentile") as exc:
         SigmaCorrelationCondition.from_dict(
-            {"gte": 10, "field": "testfield", "percentile": "not_a_number"}
+            {"gte": 10, "field": "testfield", "percentile": percentile}, source=source
         )
+    assert exc.value.source is source
+
+
+@pytest.mark.parametrize("percentile", [None, [], {}, float("inf"), float("-inf")])
+@pytest.mark.parametrize("collect_errors", [False, True])
+def test_correlation_invalid_percentile_error_handling(percentile, collect_errors):
+    rule_dict = correlation_rule_dict(
+        type="value_percentile",
+        condition={"gte": 10, "field": "testfield", "percentile": percentile},
+    )
+    if collect_errors:
+        rule = SigmaCorrelationRule.from_dict(rule_dict, collect_errors=True)
+        assert len(rule.errors) == 1
+        assert isinstance(rule.errors[0], SigmaCorrelationConditionError)
+        assert "no valid Sigma correlation condition percentile" in str(rule.errors[0])
+    else:
+        with pytest.raises(SigmaCorrelationConditionError, match="no valid.*percentile"):
+            SigmaCorrelationRule.from_dict(rule_dict)
+
+
+def test_correlation_invalid_percentile_collection_continues(rule_collection):
+    invalid_rule = correlation_rule_dict(
+        type="value_percentile",
+        condition={"gte": 10, "field": "testfield", "percentile": None},
+    )
+    collection = SigmaCollection.from_dicts(
+        [invalid_rule, rule_collection.rules[0].to_dict()], collect_errors=True
+    )
+    assert len(collection.rules) == 2
+    assert len(collection.errors) == 1
+    assert isinstance(collection.errors[0], SigmaCorrelationConditionError)
+    healthy_rule = next(rule for rule in collection.rules if rule.name == "failed_login")
+    assert healthy_rule.errors == []
+
+
+@pytest.mark.parametrize(
+    "correlation_type",
+    ["value_count", "value_sum", "value_avg", "value_median", "value_percentile"],
+)
+def test_correlation_invalid_aggregate_condition_collect_errors(correlation_type):
+    rule = SigmaCorrelationRule.from_dict(
+        correlation_rule_dict(
+            type=correlation_type, condition={"gte": "invalid", "field": "testfield"}
+        ),
+        collect_errors=True,
+    )
+    assert len(rule.errors) == 1
+    assert isinstance(rule.errors[0], SigmaCorrelationConditionError)
+    assert "no valid Sigma correlation condition count" in str(rule.errors[0])
+
+
+@pytest.mark.parametrize(
+    "percentile,expected", [(None, None), (0, 0), (50, 50), (100, 100), ("95", 95)]
+)
+def test_correlation_condition_valid_percentile(percentile, expected):
+    condition = {"gte": 10, "field": "testfield"}
+    if percentile is not None:
+        condition["percentile"] = percentile
+    assert SigmaCorrelationCondition.from_dict(condition).percentile == expected
 
 
 def test_correlation_condition_to_dict_with_percentile():
@@ -1485,3 +1740,37 @@ correlation:
     timespan: 5m
     condition: "count() > 5"
         """)
+
+
+def test_correlation_flatten_rules_without_correlations_deeply_nested():
+    def correlation(name, rule):
+        return {
+            "title": name,
+            "name": name,
+            "correlation": {
+                "type": "event_count",
+                "rules": [rule],
+                "group-by": ["user"],
+                "timespan": "1m",
+                "condition": {"gte": 1},
+            },
+        }
+
+    rules = SigmaCollection.from_dicts(
+        [
+            {
+                "title": "base",
+                "name": "base",
+                "logsource": {"category": "test"},
+                "detection": {"selection": {"field": "value"}, "condition": "selection"},
+            },
+            correlation("level_1", "base"),
+            correlation("level_2", "level_1"),
+            correlation("level_3", "level_2"),
+        ]
+    )
+    rules.resolve_rule_references()
+
+    flattened = rules["level_3"].flatten_rules(include_correlations=False)
+
+    assert [rule.name for rule in flattened] == ["base"]

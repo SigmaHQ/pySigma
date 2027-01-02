@@ -16,6 +16,7 @@ from sigma.exceptions import (
     SigmaError,
     SigmaFeatureNotSupportedByBackendError,
     SigmaPlaceholderError,
+    SigmaRegularExpressionError,
 )
 from sigma.rule.rule import SigmaRule
 from sigma.types import (
@@ -38,7 +39,7 @@ from sigma.types import (
 
 if TYPE_CHECKING:
     from sigma.policy import SigmaPolicy
-    from sigma.policy.regex_engine import RegexEngine
+    from sigma.policy.regex_engine import RegexEngine, RegexPattern
 # Type for compiled matcher callable: (data_dict, raw_log_or_none) -> bool
 CompiledMatcher = Callable[[dict[str, Any], str | None], bool]
 
@@ -61,10 +62,30 @@ class MatchCompiler:
         import sigma.policy as _policy
 
         self.policy: "SigmaPolicy" = policy or _policy.default_policy
+        # Compiled patterns. Rules can use the same pattern many times, e.g. with YAML aliases.
+        self._patterns: dict[tuple[str, int], RegexPattern] = {}
 
     @property
     def _engine(self) -> "RegexEngine":
         return self.policy.regex_engine
+
+    def _compile_regex(self, pattern: str, flags: int) -> "RegexPattern":
+        """Compile *pattern* with the regex engine of the policy.
+
+        Raises:
+            SigmaRegularExpressionError: if the engine rejects the pattern, e.g. because it is
+                invalid or exceeds a limit of the engine.
+        """
+        key = (pattern, int(flags))
+        if key in self._patterns:
+            return self._patterns[key]
+        engine = self._engine
+        try:
+            return self._patterns.setdefault(key, engine.compile(pattern, flags))
+        except engine.error as error:
+            raise SigmaRegularExpressionError(
+                f"Regular expression '{pattern}' is invalid: {error}"
+            ) from error
 
     def compile_rule(self, rule: SigmaRule) -> CompiledMatcher:
         """Compile a SigmaRule's conditions into a single callable matcher.
@@ -78,6 +99,9 @@ class MatchCompiler:
                 handled by a processing pipeline.
             SigmaFeatureNotSupportedByBackendError: if the rule contains a detection item that
                 can't be matched.
+            SigmaRegularExpressionError: if the regex engine rejects a ``|re`` value or the
+                pattern built from a wildcard string, e.g. because it exceeds a limit of the
+                engine.
         """
         return self.compile_rule_variants(rule)[1]
 
@@ -115,9 +139,11 @@ class MatchCompiler:
             expr = "(" + " or ".join(parts) + ")"
 
         # The flat variant evaluates the field comparisons directly on the event data.
-        flat_expr = expr
-        for wrapped, expression in closures.pop("_wrapped"):
-            flat_expr = flat_expr.replace(wrapped, expression)
+        # Markers contain NUL characters, which repr() always escapes. Therefore, field names and
+        # values from the rule can't contain a marker.
+        variants = closures.pop("_wrapped")
+        flat_expr = _MARKER_RE.sub(lambda m: variants[int(m[1])][1], expr)
+        expr = _MARKER_RE.sub(lambda m: variants[int(m[1])][0], expr)
 
         func_code = (
             f"def _match_flat(data, raw):\n    return {flat_expr}\n"
@@ -155,6 +181,16 @@ class MatchCompiler:
         the comparison matches if it matches one of these values.
         """
         expression = self._compile_field_value(field_name, value, closures)
+        # References must resolve both paths before a source candidate overlays the event.
+        if isinstance(value, (SigmaFieldReference, SigmaExpansion)):
+            return expression
+        if isinstance(value, SigmaExists):
+            if "." not in field_name:
+                return expression
+            closures["_field_exists"] = _field_exists
+            lookup = f"_field_exists(data, {field_name!r})"
+            wrapped = f"({lookup})" if value.exists else f"(not {lookup})"
+            return _add_variants(closures, wrapped, expression)
         predicate = f"_field_{len(closures)}"
         closures[predicate] = _compile_predicate(expression, closures)
         closures["_match_values"] = _match_values
@@ -165,8 +201,7 @@ class MatchCompiler:
         wrapped = (
             f"({expression} if {fast_path} else _match_values(data, {field_name!r}, {predicate}))"
         )
-        closures["_wrapped"].append((wrapped, expression))
-        return wrapped
+        return _add_variants(closures, wrapped, expression)
 
     def _compile_field_value(self, field_name: str, value: Any, closures: dict[str, Any]) -> str:
         if isinstance(value, SigmaNull):
@@ -174,7 +209,8 @@ class MatchCompiler:
 
         elif isinstance(value, SigmaBool):
             bool_val = bool(value)
-            return f"(data.get({field_name!r}) is {bool_val})"
+            closures["_bool_equals"] = _bool_equals
+            return f"_bool_equals(data.get({field_name!r}), {bool_val})"
 
         elif isinstance(value, SigmaExists):
             if value.exists:
@@ -201,10 +237,15 @@ class MatchCompiler:
                 comparison = f"{field_str}.endswith({ref_str})"
             else:
                 comparison = f"{field_str} == {ref_str}"
-            return (
+            expression = (
                 f"(data.get({field_name!r}) is not None"
                 f" and data.get({ref_field!r}) is not None and {comparison})"
             )
+            predicate = f"_reference_{len(closures)}"
+            closures[predicate] = _compile_predicate(expression, closures)
+            closures["_match_field_reference"] = _match_field_reference
+            wrapped = f"_match_field_reference(data, {field_name!r}, {ref_field!r}, {predicate})"
+            return _add_variants(closures, wrapped, expression)
 
         elif isinstance(value, SigmaCompareExpression):
             num_val = value.number.number
@@ -216,7 +257,8 @@ class MatchCompiler:
                 CompareOperators.NEQ: "!=",
             }
             op_str = op_map[value.op]
-            return _present(field_name, f"data[{field_name!r}] {op_str} {num_val!r}")
+            closures["_to_number"] = _to_number
+            return _present(field_name, f"_to_number(data[{field_name!r}]) {op_str} {num_val!r}")
 
         elif isinstance(value, SigmaCIDRExpression):
             var_name = f"_cidr_{len(closures)}"
@@ -228,7 +270,7 @@ class MatchCompiler:
             # OR over all expansion values
             sub_parts = []
             for sub_val in value.values:
-                sub_parts.append(self._compile_field_value(field_name, sub_val, closures))
+                sub_parts.append(self._compile_field_item(field_name, sub_val, closures))
             return "(" + " or ".join(sub_parts) + ")"
 
         elif isinstance(value, SigmaRegularExpression):
@@ -236,7 +278,7 @@ class MatchCompiler:
             flags = 0
             for flag in value.flags:
                 flags |= value.sigma_to_python_flags[flag]
-            closures[var_name] = self._engine.compile(str(value.regexp), flags)
+            closures[var_name] = self._compile_regex(str(value.regexp), flags)
             closures["_search"] = _search
             return _present(field_name, f"_search({var_name}, data[{field_name!r}])")
 
@@ -249,7 +291,8 @@ class MatchCompiler:
 
         elif isinstance(value, SigmaNumber):
             num = value.number
-            return f"(data.get({field_name!r}) == {num!r})"
+            closures["_to_number"] = _to_number
+            return f"(_to_number(data.get({field_name!r})) == {num!r})"
 
         elif isinstance(value, SigmaCasedString):
             # Case-sensitive matching
@@ -287,7 +330,7 @@ class MatchCompiler:
             # Sigma wildcards also match line breaks
             flags = re.DOTALL if case_sensitive else re.DOTALL | re.IGNORECASE
             var_name = f"_pat_{len(closures)}"
-            closures[var_name] = self._engine.compile(regex_str, flags)
+            closures[var_name] = self._compile_regex(regex_str, flags)
             # fullmatch, because "$" also matches before a trailing newline in Python's re
             closures["_search"] = _search
             return _present(field_name, f"_search({var_name}, data[{field_name!r}], True)")
@@ -331,15 +374,20 @@ class MatchCompiler:
         """Compile a keyword (value-only) expression that searches in raw log."""
         if isinstance(value, SigmaString):
             self._check_placeholders(value)
+            case_sensitive = isinstance(value, SigmaCasedString)
             if not value.contains_special():
-                plain = value.to_plain_regex().lower()
-                return f"({plain!r} in (raw or '').lower())"
+                plain = value.to_plain_regex()
+                if case_sensitive:
+                    return f"({plain!r} in (raw or ''))"
+                else:
+                    return f"({plain.lower()!r} in (raw or '').lower())"
             else:
                 # Keywords are searched anywhere. Anchors must not be stripped from the finished
                 # pattern: this would also cut off an escaped literal "$" at the end of the value.
                 regex_str = self._sigma_string_to_regex(value, anchored=False)
                 var_name = f"_kw_{len(closures)}"
-                closures[var_name] = self._engine.compile(regex_str, re.IGNORECASE | re.DOTALL)
+                flags: int = re.DOTALL if case_sensitive else re.IGNORECASE | re.DOTALL
+                closures[var_name] = self._compile_regex(regex_str, flags)
                 closures["_search"] = _search
                 return f"_search({var_name}, raw or '')"
         elif isinstance(value, SigmaRegularExpression):
@@ -347,7 +395,7 @@ class MatchCompiler:
             flags = 0
             for flag in value.flags:
                 flags |= value.sigma_to_python_flags[flag]
-            closures[var_name] = self._engine.compile(str(value.regexp), flags)
+            closures[var_name] = self._compile_regex(str(value.regexp), flags)
             closures["_search"] = _search
             return f"_search({var_name}, raw or '')"
         elif isinstance(value, SigmaExpansion):
@@ -361,6 +409,15 @@ class MatchCompiler:
     def _unsupported(self, message: str) -> str:
         """Raise an error for a detection item that can't be matched."""
         raise SigmaFeatureNotSupportedByBackendError(f"Matching: {message}")
+
+
+_MARKER_RE = re.compile("\x00([0-9]+)\x00")
+
+
+def _add_variants(closures: dict[str, Any], nested: str, flat: str) -> str:
+    """Register the nested and flat variant of an expression and return a marker for them."""
+    closures["_wrapped"].append((nested, flat))
+    return f"\x00{len(closures['_wrapped']) - 1}\x00"
 
 
 def _present(field_name: str, expression: str) -> str:
@@ -389,23 +446,65 @@ def _compile_predicate(
     return namespace["_predicate"]  # type: ignore[no-any-return]
 
 
-def _nested_values(value: Any, parts: list[str]) -> list[Any]:
+def _nested_values(value: Any, parts: list[str], flatten_lists: bool = True) -> list[Any]:
     """Values at the path ``parts`` in nested dicts and lists.
 
     Keys can contain dots themselves, e.g. ``{"a.b": {"c": 1}}`` for the field ``a.b.c``.
+    Set ``flatten_lists`` to False to retain a final list value, including an empty list.
     """
     if not parts:
-        return value if isinstance(value, list) else [value]
+        return value if flatten_lists and isinstance(value, list) else [value]
     if isinstance(value, list):
-        return [found for item in value for found in _nested_values(item, parts)]
+        return [found for item in value for found in _nested_values(item, parts, flatten_lists)]
     if not isinstance(value, dict):
         return []
     values: list[Any] = []
     for i in range(1, len(parts) + 1):
         key = ".".join(parts[:i])
         if key in value:
-            values.extend(_nested_values(value[key], parts[i:]))
+            values.extend(_nested_values(value[key], parts[i:], flatten_lists))
     return values
+
+
+def _match_field_reference(
+    data: dict[str, Any],
+    field_name: str,
+    ref_field: str,
+    predicate: Callable[[dict[str, Any]], bool],
+) -> bool:
+    """Resolve both fields on the original event before comparing their values."""
+    values: list[list[Any]] = []
+    for name in (field_name, ref_field):
+        value = data.get(name, _MISSING)
+        values.append(
+            _nested_values(data, name.split("."))
+            if value is _MISSING
+            else _nested_values(value, [])
+        )
+    return any(
+        predicate({**data, field_name: source, ref_field: target})
+        for source in values[0]
+        for target in values[1]
+    )
+
+
+def _field_exists(data: dict[str, Any], field_name: str) -> bool:
+    """Check field presence without inspecting or expanding the final value."""
+    return field_name in data or bool(_nested_values(data, field_name.split("."), False))
+
+
+def field_values(data: dict[str, Any], field_name: str) -> list[Any]:
+    """Scalar values of a field, resolved like the field of a detection item.
+
+    A top-level key with the field name takes precedence over nested objects. Lists are expanded to
+    their elements. None, objects and lists within lists are skipped, they can't be grouped or
+    counted.
+    """
+    if field_name in data:
+        values = _nested_values(data[field_name], [])
+    else:
+        values = _nested_values(data, field_name.split("."))
+    return [value for value in values if value is not None and not isinstance(value, (dict, list))]
 
 
 def _match_values(
@@ -443,6 +542,35 @@ def _search(pattern: Any, value: Any, full: bool = False) -> bool:
     except UnicodeEncodeError:
         text = text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
         return (pattern.fullmatch(text) if full else pattern.search(text)) is not None
+
+
+def _to_number(value: Any) -> Any:
+    """Convert a numeric string to a number and return any other value unchanged.
+
+    Events parsed from XML or text, like Windows event logs, carry numbers as strings.
+    """
+    if not isinstance(value, str):
+        return value
+    # Parse whole numbers as int, also if written like "42.0": float() rounds large ones.
+    whole, _, fraction = value.strip().partition(".")
+    if not fraction.strip("0"):
+        try:
+            return int(whole)
+        except ValueError:
+            pass
+    try:
+        return float(value)
+    except ValueError:
+        return value
+
+
+def _bool_equals(value: Any, expected: bool) -> bool:
+    """Check if an event value equals a Sigma boolean, accepting "true" and "false" strings."""
+    if isinstance(value, bool):
+        return value is expected
+    if isinstance(value, str):
+        return value.strip().lower() == ("true" if expected else "false")
+    return False
 
 
 def _try_cidr(value: Any, network: Any) -> bool:

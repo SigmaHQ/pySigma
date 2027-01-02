@@ -164,6 +164,24 @@ def test_nested_finalizer_no_type():
         NestedFinalizer.from_dict({"finalizers": [{"foo": "bar"}]})
 
 
+def test_nested_finalizer_unknown_type():
+    with pytest.raises(SigmaConfigurationError, match="Finalizer 'nonexistent_type' is unknown"):
+        NestedFinalizer.from_dict({"finalizers": [{"type": "nonexistent_type"}]})
+
+
+@pytest.mark.parametrize("finalizers", [None, "concat", {"type": "concat"}])
+def test_nested_finalizer_finalizers_not_a_list(finalizers):
+    with pytest.raises(
+        SigmaConfigurationError, match="Nested finalizer 'finalizers' must be a list"
+    ):
+        NestedFinalizer.from_dict({"finalizers": finalizers})
+
+
+def test_nested_finalizer_finalizer_not_a_mapping():
+    with pytest.raises(SigmaConfigurationError, match="Finalizer must be a mapping"):
+        NestedFinalizer.from_dict({"finalizers": ["concat"]})
+
+
 def test_nested_finalizer_apply(nested_finalizer):
     assert (
         nested_finalizer.apply(

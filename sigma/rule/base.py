@@ -35,14 +35,9 @@ class SigmaYAMLLoader(yaml.CSafeLoader):
         return super().construct_mapping(node, deep)
 
 
-# Maximum number of nodes that YAML anchors/aliases may add on top of the parsed document when it
-# is expanded into a tree. Parsed YAML keeps aliases as shared references, but rule parsing walks
-# the structure as a tree, so a chain of aliases ("billion laughs") expands exponentially.
-MAX_ALIAS_EXPANSION = 10000
-
-# Strings weigh one node plus one node per this many characters, so that repeating a long anchored
-# string through many aliases counts against MAX_ALIAS_EXPANSION.
-ALIAS_EXPANSION_CHARS_PER_NODE = 100
+# Strings from this length on are searched only once by check_lone_surrogates, no matter how often
+# they are used. For shorter ones, remembering them isn't worth the effort.
+_LONG_STRING = 100
 
 # Containers that the YAML safe loaders produce: mappings, sequences, !!pairs/!!omap (lists of
 # tuples) and !!set.
@@ -50,6 +45,7 @@ _YAML_CONTAINER_TYPES = (dict, list, tuple, set, frozenset)
 
 
 METADATA_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1F\x7F-\x9F\u2028\u2029]")
+METADATA_WHITESPACE_RE = re.compile(r"\r\n|[\t\n\v\f\r\x1c-\x1e\x85\u2028\u2029]")
 
 
 def sanitize_metadata_string(value: str) -> str:
@@ -70,24 +66,53 @@ def sanitize_metadata_value(value: Any) -> Any:
     return value
 
 
+def _sanitize_metadata_text(value: Any) -> Any:
+    """Replace line breaks and tabs in descriptive metadata with spaces and remove other controls."""
+    if isinstance(value, str):
+        return sanitize_metadata_string(METADATA_WHITESPACE_RE.sub(" ", value))
+    if isinstance(value, list):
+        return [_sanitize_metadata_text(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_metadata_text(item) for item in value)
+    return sanitize_metadata_value(value)
+
+
 def check_alias_expansion(
     obj: Any,
     error_class: type[sigma_exceptions.SigmaError] = sigma_exceptions.SigmaError,
     source: sigma_exceptions.SigmaRuleLocation | None = None,
     max_expansion: int | None = None,
+    policy: "SigmaPolicy | None" = None,
+    limit_depth: bool = True,
 ) -> int:
     """
     Raise error_class if the parsed YAML structure obj contains reference cycles or if expanding
     shared (aliased) containers (mappings, lists, tuples and sets) and strings into a tree adds
-    more than max_expansion nodes (default: MAX_ALIAS_EXPANSION). A string weighs one node plus
-    one node per ALIAS_EXPANSION_CHARS_PER_NODE characters. Structures without shared references
-    always pass. Runs in time linear in the size of the parsed structure.
+    more than max_expansion nodes (default: max_alias_expansion of the policy). A string weighs
+    one node plus one node per alias_expansion_chars_per_node characters (setting of the policy), so
+    that repeating a long anchored string through many aliases counts against the limit. Structures
+    without shared references always pass this check.
+
+    Raise error_class as well if the containers of obj are nested more levels deep than
+    max_yaml_depth of the policy allows, where obj itself is the first level. Parsing a rule and
+    many later steps call themselves for each nesting level and would exceed the recursion limit of
+    Python for a deeper document. limit_depth=False disables this check.
+
+    The global default policy is used if no policy is given.
+
+    Runs without recursion and in time linear in the size of the parsed structure.
 
     Returns the number of nodes of obj expanded as a tree.
     """
+    from sigma.policy import default_policy
+
+    effective_policy = policy or default_policy
     if max_expansion is None:
-        max_expansion = MAX_ALIAS_EXPANSION
+        max_expansion = effective_policy.max_alias_expansion
+    max_depth = effective_policy.max_yaml_depth if limit_depth else None
+    chars_per_node = effective_policy.alias_expansion_chars_per_node
     expanded: dict[int, int] = {}  # id of container -> size of its expansion as a tree
+    depths: dict[int, int] = {}  # id of container -> number of nested levels, itself included
     unique = 0  # size of the structure counting every distinct container and string only once
     seen_strings: set[int] = set()  # ids of strings counted in unique with their full weight
     on_stack: set[int] = set()
@@ -102,22 +127,29 @@ def check_alias_expansion(
         children = list(node.values()) if isinstance(node, dict) else node
         if children_done:
             size = 1
+            depth = 1
             unique += 1
             for child in children:
                 if isinstance(child, _YAML_CONTAINER_TYPES):
                     size += expanded[id(child)]
+                    depth = max(depth, depths[id(child)] + 1)
                     continue
                 size += 1
                 unique += 1
-                if isinstance(child, (str, bytes)):
-                    weight = len(child) // ALIAS_EXPANSION_CHARS_PER_NODE
+                if chars_per_node is not None and isinstance(child, (str, bytes)):
+                    weight = len(child) // chars_per_node
                     size += weight
                     if weight and id(child) not in seen_strings:
                         seen_strings.add(id(child))
                         unique += weight
             expanded[node_id] = size
+            depths[node_id] = depth
             on_stack.discard(node_id)
-            if size - unique > max_expansion:
+            if max_depth is not None and depth > max_depth:
+                raise error_class(
+                    f"YAML structure is nested more than {max_depth} levels deep", source=source
+                )
+            if max_expansion is not None and size - unique > max_expansion:
                 raise error_class(
                     "YAML aliases expand to too many nodes (possible 'billion laughs' attack)",
                     source=source,
@@ -139,6 +171,53 @@ def check_alias_expansion(
                         pushed.add(child_id)
                         stack.append((child, False))
     return expanded.get(id(obj), 1)
+
+
+_LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+
+# Number of characters shown on each side of a lone surrogate in the error message.
+_SURROGATE_CONTEXT = 20
+
+
+def check_lone_surrogates(
+    obj: Any,
+    error_class: type[sigma_exceptions.SigmaError] = sigma_exceptions.SigmaError,
+    source: sigma_exceptions.SigmaRuleLocation | None = None,
+) -> None:
+    """
+    Raise error_class if a string in the parsed YAML structure obj, including the keys of
+    mappings, contains a lone surrogate (U+D800 to U+DFFF).
+
+    The YAML escape ``"\\uD800"`` gives such a string. It can't be encoded as UTF-8, so regular
+    expression matching with RE2, the encoding modifiers and writing the converted query would
+    raise UnicodeEncodeError, which isn't a SigmaError. Visits every container and searches every
+    long string once, no matter how often aliases reference it, and therefore runs in time linear
+    in the size of the parsed structure.
+    """
+    visited: set[int] = set()  # ids of containers and long strings
+    stack: list[Any] = [obj]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            if len(node) >= _LONG_STRING:
+                if id(node) in visited:
+                    continue
+                visited.add(id(node))
+            match = _LONE_SURROGATE_RE.search(node)
+            if match is not None:
+                start = max(0, match.start() - _SURROGATE_CONTEXT)
+                raise error_class(
+                    f"Text {node[start : match.end() + _SURROGATE_CONTEXT]!r} contains the lone "
+                    f"surrogate U+{ord(match[0]):04X}, which can't be encoded as UTF-8",
+                    source=source,
+                )
+        elif isinstance(node, _YAML_CONTAINER_TYPES) and id(node) not in visited:
+            visited.add(id(node))
+            if isinstance(node, dict):
+                stack.extend(node.keys())
+                stack.extend(node.values())
+            else:
+                stack.extend(node)
 
 
 @dataclass
@@ -186,7 +265,7 @@ class SigmaRuleBase:
         ):  # Try to convert rule id into UUID object, but keep it if not possible
             try:
                 self.id = UUID(self.id)
-            except ValueError:
+            except (ValueError, TypeError, AttributeError):
                 pass
 
         # Sanitize all metadata strings once at rule creation.
@@ -202,7 +281,11 @@ class SigmaRuleBase:
             "falsepositives",
             "scope",
         ):
-            self.__setattr__(field, sanitize_metadata_value(self.__getattribute__(field)))
+            value = self.__getattribute__(field)
+            if field in ("description", "falsepositives"):
+                self.__setattr__(field, _sanitize_metadata_text(value))
+            else:
+                self.__setattr__(field, sanitize_metadata_value(value))
 
         self.tags = [
             (
@@ -226,6 +309,7 @@ class SigmaRuleBase:
         collect_errors: bool = False,
         source: SigmaRuleLocation | None = None,
         error_class: type[SigmaError] = sigma_exceptions.SigmaError,
+        policy: "SigmaPolicy | None" = None,
     ) -> SigmaError | None:
         """
         Check the whole parsed document with :func:`check_alias_expansion` before any part of it
@@ -234,7 +318,33 @@ class SigmaRuleBase:
         document would expand the aliases.
         """
         try:
-            check_alias_expansion(rule, error_class, source)
+            check_alias_expansion(rule, error_class, source, policy=policy)
+        except sigma_exceptions.SigmaError as e:
+            if not collect_errors:
+                raise
+            return e
+        return None
+
+    @classmethod
+    def document_error(
+        cls: type[Self],
+        rule: Any,
+        collect_errors: bool = False,
+        source: SigmaRuleLocation | None = None,
+        error_class: type[SigmaError] = sigma_exceptions.SigmaError,
+        policy: "SigmaPolicy | None" = None,
+    ) -> SigmaError | None:
+        """
+        Check the whole parsed document before any part of it is parsed: with
+        :meth:`alias_expansion_error` first, then with :func:`check_lone_surrogates`. Raise the
+        error if collect_errors is False, else return it. The from_dict methods return an object
+        that only carries this error.
+        """
+        error = cls.alias_expansion_error(rule, collect_errors, source, error_class, policy)
+        if error is not None:
+            return error
+        try:
+            check_lone_surrogates(rule, error_class, source)
         except sigma_exceptions.SigmaError as e:
             if not collect_errors:
                 raise
@@ -306,12 +416,13 @@ class SigmaRuleBase:
         if rule_id is not None:
             try:
                 rule_id = UUID(rule_id)
-            except ValueError:
+            except (ValueError, TypeError, AttributeError):
                 errors.append(
                     sigma_exceptions.SigmaIdentifierError(
                         "Sigma rule identifier must be an UUID", source=source
                     )
                 )
+                rule_id = None
 
         # Rule name
         rule_name = rule.get("name")
@@ -322,6 +433,9 @@ class SigmaRuleBase:
                         "Sigma rule name must be a string", source=source
                     )
                 )
+                # Don't keep the invalid value: rule names are used as keys for rule lookups and
+                # values like lists or dicts aren't hashable.
+                rule_name = None
             else:
                 if rule_name == "":
                     errors.append(
@@ -362,7 +476,7 @@ class SigmaRuleBase:
                 )
             else:
                 try:
-                    rule_related = SigmaRelated.from_dict(rule_related)
+                    rule_related = SigmaRelated.from_dict(rule_related, source)
                 except sigma_exceptions.SigmaRelatedError as e:
                     errors.append(e)
 
@@ -424,7 +538,7 @@ class SigmaRuleBase:
                         )
                         continue
                     try:
-                        rule_tags.append(SigmaRuleTag.from_str(tag))
+                        rule_tags.append(SigmaRuleTag.from_str(tag, source))
                     except sigma_exceptions.SigmaValueError as e:
                         errors.append(e)
 
@@ -443,6 +557,14 @@ class SigmaRuleBase:
                     source=source,
                 )
             )
+        elif rule_fields is not None and not all(isinstance(field, str) for field in rule_fields):
+            errors.append(
+                sigma_exceptions.SigmaFieldsError(
+                    "Sigma rule fields must be a list of strings",
+                    source=source,
+                )
+            )
+            rule_fields = None
 
         # Rule falsepositives validation
         rule_falsepositives = rule.get("falsepositives")
@@ -596,14 +718,31 @@ class SigmaRuleBase:
         # Convert to string where possible
         for field in ("id", "status", "level", "author", "description", "name"):
             if (s := self.__getattribute__(field)) is not None:
-                d[field] = sanitize_metadata_string(str(s))
+                if field == "description":
+                    d[field] = _sanitize_metadata_text(str(s))
+                else:
+                    d[field] = sanitize_metadata_string(str(s))
 
         # copy list of strings
         for field in ("references", "fields", "falsepositives", "scope"):
             if (l := self.__getattribute__(field)) is not None and len(l) > 0:
-                d[field] = sanitize_metadata_value(l.copy())
+                if field == "falsepositives":
+                    d[field] = _sanitize_metadata_text(l.copy())
+                else:
+                    d[field] = sanitize_metadata_value(l.copy())
 
-        # the special cases
+        # With collect_errors=True these attributes may still hold invalid input.
+        if isinstance(self.license, str):
+            d["license"] = sanitize_metadata_string(self.license)
+        if isinstance(self.taxonomy, str):
+            taxonomy = sanitize_metadata_string(self.taxonomy)
+            if taxonomy and taxonomy != "sigma":
+                d["taxonomy"] = taxonomy
+        if isinstance(self.related, SigmaRelated):
+            d["related"] = [
+                {"id": str(item.id), "type": str(item.type)} for item in self.related.related
+            ]
+
         if len(self.tags) > 0:
             d["tags"] = [sanitize_metadata_string(str(tag)) for tag in self.tags]
         if self.date is not None:

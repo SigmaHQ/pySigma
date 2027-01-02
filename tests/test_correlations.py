@@ -743,6 +743,28 @@ def test_correlation_rule_generate_to_dict(generate):
     assert SigmaCorrelationRule.from_dict(rule_dict).generate is generate
 
 
+def test_correlation_rule_generate_top_level():
+    # The Sigma correlation specification documents "generate" as a top-level rule attribute,
+    # sibling of the "correlation" section. It must not be silently ignored there.
+    rule = SigmaCorrelationRule.from_dict(
+        {
+            "title": "Valid correlation",
+            "generate": True,
+            "correlation": {
+                "type": "event_count",
+                "rules": "failed_login",
+                "group-by": "user",
+                "timespan": "10m",
+                "condition": {"gte": 10},
+            },
+        }
+    )
+    assert rule.generate is True
+
+    # The option must survive a to_dict/from_dict round trip.
+    assert SigmaCorrelationRule.from_dict(rule.to_dict()).generate is True
+
+
 def test_correlation_invalid_generate():
     with pytest.raises(
         SigmaCorrelationRuleError, match="Sigma correlation generate definition must be a boolean"

@@ -117,7 +117,8 @@ as with other field comparisons. Missing fields, ``None`` values and empty lists
 a matching pair.
 
 If ``raw`` is omitted, the matcher falls back to a JSON serialisation of ``data`` for keyword
-searches.
+searches. The values in it are not escaped, so keywords with backslashes, quotes or non-ASCII
+characters are found.
 
 Keyword searches are case-insensitive by default. Use a field-less ``|cased`` item to search
 case-sensitively, including when the value contains wildcards:

@@ -134,6 +134,45 @@ def test_deferred_conversion_not(test_backend: TextQueryTestBackend):
         """)) == ['fieldB="foo" and fieldC="bar" | mappedA!="foo.*bar"']
 
 
+def test_deferred_conversion_not_as_not_eq(test_backend: TextQueryTestBackend, monkeypatch):
+    monkeypatch.setattr(test_backend, "convert_not_as_not_eq", True)
+    monkeypatch.setattr(test_backend, "not_eq_token", "!=")
+    assert test_backend.convert(SigmaCollection.from_yaml("""
+            title: Test
+            status: test
+            logsource:
+                category: test_category
+                product: test_product
+            detection:
+                sel1:
+                    fieldB: foo
+                    fieldC: bar
+                sel2:
+                    fieldA|re: foo.*bar
+                condition: sel1 and not sel2
+        """)) == ['fieldB="foo" and fieldC="bar" | mappedA!="foo.*bar"']
+
+
+def test_deferred_conversion_not_as_not_eq_group_unsupported(
+    test_backend: TextQueryTestBackend, monkeypatch
+):
+    monkeypatch.setattr(test_backend, "convert_not_as_not_eq", True)
+    monkeypatch.setattr(test_backend, "not_eq_token", "!=")
+    with pytest.raises(SigmaFeatureNotSupportedByBackendError, match="deferred"):
+        test_backend.convert(SigmaCollection.from_yaml("""
+            title: Test
+            status: test
+            logsource:
+                category: test_category
+                product: test_product
+            detection:
+                sel:
+                    fieldA|re: foo.*bar
+                    fieldB: foo
+                condition: not sel
+        """))
+
+
 def test_deferred_only_conversion(test_backend: TextQueryTestBackend):
     assert test_backend.convert(SigmaCollection.from_yaml("""
             title: Test

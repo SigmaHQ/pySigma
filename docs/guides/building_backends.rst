@@ -117,6 +117,21 @@ Here are the most important categories:
 * ``group_expression``: Format string for grouping with ``{expr}`` placeholder (e.g., ``"({expr})"``).
 * ``token_separator``: Separator between tokens (default: ``" "``).
 
+**Negation with Negated Expressions:**
+
+* ``convert_not_as_not_eq``: Set to ``True`` to move negations into the expressions instead of
+  writing ``not_token`` in front of the negated condition. Negated AND and OR conditions are
+  converted according to De Morgan's laws (``not (a and b)`` becomes ``a!=1 or b!=2``) and a
+  double negation is removed.
+* ``not_eq_token``: Token used instead of ``eq_token`` in negated expressions (e.g., ``"!="``).
+* ``not_eq_expression``, ``not_startswith_expression``, ``not_endswith_expression``,
+  ``not_contains_expression``, ``not_re_expression``, ``not_cidr_expression`` and the
+  ``case_sensitive_not_*`` variants: negated counterparts of the respective expressions.
+
+Expressions without a negated counterpart (e.g. null checks or numeric comparisons) are still
+negated with ``not_token``. If the backend defines no ``not_token``, the conversion of such a
+condition raises a ``SigmaFeatureNotSupportedByBackendError``.
+
 **Operator Precedence:**
 
 * ``precedence``: Tuple of ``(ConditionNOT, ConditionAND, ConditionOR)`` defining precedence

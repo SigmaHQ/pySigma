@@ -3407,7 +3407,8 @@ def test_convert_not_cidr(test_backend, monkeypatch):
 
 
 def test_convert_not_and_group(test_backend, monkeypatch):
-    """Test that NOT with AND group is handled correctly when convert_not_as_not_eq is True"""
+    """Test that a negated AND is converted into an OR of negated expressions (De Morgan) when
+    convert_not_as_not_eq is True"""
     monkeypatch.setattr(test_backend, "convert_not_as_not_eq", True)
     monkeypatch.setattr(test_backend, "not_eq_token", "!=")
     monkeypatch.setattr(test_backend, "not_eq_expression", "{field}{backend.not_eq_token}{value}")
@@ -3423,11 +3424,12 @@ def test_convert_not_and_group(test_backend, monkeypatch):
                         sel2:
                             fieldB: value2
                         condition: not (sel1 and sel2)
-                """)) == ['(mappedA!="value1" and mappedB!="value2")']
+                """)) == ['(mappedA!="value1" or mappedB!="value2")']
 
 
 def test_convert_not_or_group(test_backend, monkeypatch):
-    """Test that NOT with OR group is handled correctly when convert_not_as_not_eq is True"""
+    """Test that a negated OR is converted into an AND of negated expressions (De Morgan) when
+    convert_not_as_not_eq is True"""
     monkeypatch.setattr(test_backend, "convert_not_as_not_eq", True)
     monkeypatch.setattr(test_backend, "not_eq_token", "!=")
     monkeypatch.setattr(test_backend, "not_eq_expression", "{field}{backend.not_eq_token}{value}")
@@ -3443,7 +3445,290 @@ def test_convert_not_or_group(test_backend, monkeypatch):
                         sel2:
                             fieldB: value2
                         condition: not (sel1 or sel2)
-                """)) == ['(mappedA!="value1" or mappedB!="value2")']
+                """)) == ['(mappedA!="value1" and mappedB!="value2")']
+
+
+@pytest.fixture
+def not_eq_backend(test_backend, monkeypatch):
+    monkeypatch.setattr(test_backend, "convert_not_as_not_eq", True)
+    monkeypatch.setattr(test_backend, "not_eq_token", "!=")
+    monkeypatch.setattr(test_backend, "not_contains_expression", "{field} not_contains {value}")
+    return test_backend
+
+
+@pytest.mark.parametrize(
+    "detection,expected",
+    [
+        pytest.param(
+            """
+                        sel:
+                            fieldA: value1
+                        condition: not (not sel)
+            """,
+            'mappedA="value1"',
+            id="double_negation",
+        ),
+        pytest.param(
+            """
+                        sel1:
+                            fieldA: value1
+                        sel2:
+                            fieldB: value2
+                        condition: not (not (sel1 or sel2))
+            """,
+            '(mappedA="value1" or mappedB="value2")',
+            id="double_negation_group",
+        ),
+        pytest.param(
+            """
+                        sel1:
+                            fieldA: value1
+                        sel2:
+                            fieldB: value2
+                        sel3:
+                            fieldC: value3
+                        condition: not (sel1 or (sel2 and sel3))
+            """,
+            '(mappedA!="value1" and (mappedB!="value2" or fieldC!="value3"))',
+            id="nested_and_in_or",
+        ),
+        pytest.param(
+            """
+                        sel1:
+                            fieldA: value1
+                        sel2:
+                            fieldB: value2
+                        sel3:
+                            fieldC: value3
+                        condition: sel1 and not (sel2 and not sel3)
+            """,
+            'mappedA="value1" and (mappedB!="value2" or fieldC="value3")',
+            id="nested_negation",
+        ),
+        pytest.param(
+            """
+                        sel:
+                            fieldA:
+                                - value1
+                                - value2
+                        condition: not sel
+            """,
+            '(mappedA!="value1" and mappedA!="value2")',
+            id="value_list",
+        ),
+        pytest.param(
+            """
+                        sel:
+                            fieldA: 123
+                        condition: not sel
+            """,
+            "mappedA!=123",
+            id="number",
+        ),
+        pytest.param(
+            """
+                        sel:
+                            fieldA: true
+                        condition: not sel
+            """,
+            "mappedA!=1",
+            id="bool",
+        ),
+        pytest.param(
+            """
+                        sel:
+                            fieldA: null
+                        condition: not sel
+            """,
+            "not mappedA is null",
+            id="null",
+        ),
+        pytest.param(
+            """
+                        sel:
+                            fieldA|exists: true
+                        condition: not sel
+            """,
+            "notexists(mappedA)",
+            id="exists",
+        ),
+        pytest.param(
+            """
+                        sel:
+                            fieldA|exists: false
+                        condition: not sel
+            """,
+            "exists(mappedA)",
+            id="not_exists",
+        ),
+        pytest.param(
+            """
+                        sel:
+                            fieldA|gt: 5
+                        condition: not sel
+            """,
+            "not mappedA>5",
+            id="compare",
+        ),
+        pytest.param(
+            """
+                        sel:
+                            fieldA|fieldref: fieldB
+                        condition: not sel
+            """,
+            "not mappedA=fieldref(mappedB)",
+            id="fieldref",
+        ),
+        pytest.param(
+            """
+                        sel:
+                            fieldA: val*ue
+                        condition: not sel
+            """,
+            'not mappedA match "val*ue"',
+            id="wildcard_match",
+        ),
+        pytest.param(
+            """
+                        sel:
+                            fieldA|cased: value
+                        condition: not sel
+            """,
+            'not mappedA casematch "value"',
+            id="cased",
+        ),
+        pytest.param(
+            """
+                        sel:
+                            fieldA|re: val.*ue
+                        condition: not sel
+            """,
+            "not mappedA=/val.*ue/",
+            id="regex_without_negated_expression",
+        ),
+        pytest.param(
+            """
+                        sel:
+                            fieldA|cidr: 192.168.0.0/16
+                        condition: not sel
+            """,
+            "not cidrmatch('mappedA', \"192.168.0.0/16\")",
+            id="cidr_without_negated_expression",
+        ),
+        pytest.param(
+            """
+                        keywords:
+                            - value1
+                            - value2
+                        condition: not keywords
+            """,
+            '(not _="value1" and not _="value2")',
+            id="keywords",
+        ),
+        pytest.param(
+            """
+                        sel:
+                            fieldA|windash|contains: " -a"
+                        condition: not sel
+            """,
+            '(mappedA not_contains " -a" and mappedA not_contains " /a" and '
+            'mappedA not_contains " –a" and mappedA not_contains " —a" and '
+            'mappedA not_contains " ―a")',
+            id="expansion",
+        ),
+    ],
+)
+def test_convert_not_as_not_eq_conditions(not_eq_backend, detection, expected):
+    assert not_eq_backend.convert(SigmaCollection.from_yaml(f"""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:{detection}
+                """)) == [expected]
+
+
+def test_convert_not_as_not_eq_cidr_expansion(not_eq_backend, monkeypatch):
+    monkeypatch.setattr(not_eq_backend, "cidr_expression", None)
+    monkeypatch.setattr(
+        not_eq_backend, "not_startswith_expression", "{field} not_startswith {value}"
+    )
+    assert (
+        not_eq_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA|cidr: 192.168.0.0/15
+                        condition: not sel
+                """))
+        == ['(mappedA not_startswith "192.168." and mappedA not_startswith "192.169.")']
+    )
+
+
+def test_convert_not_as_not_eq_without_not_eq_token(test_backend, monkeypatch):
+    """Expressions are negated with the not_token if the backend defines no not_eq_token."""
+    monkeypatch.setattr(test_backend, "convert_not_as_not_eq", True)
+    assert test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA: value
+                            fieldB: 123
+                        condition: not sel
+                """)) == ['(not mappedA="value" or not mappedB=123)']
+
+
+def test_convert_not_as_not_eq_unsupported(test_backend, monkeypatch):
+    """An expression without negated counterpart can't be negated without not_token."""
+    monkeypatch.setattr(test_backend, "convert_not_as_not_eq", True)
+    monkeypatch.setattr(test_backend, "not_eq_token", "!=")
+    monkeypatch.setattr(test_backend, "not_token", None)
+    with pytest.raises(SigmaFeatureNotSupportedByBackendError, match="Negation"):
+        test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA: null
+                        condition: not sel
+                """))
+
+
+def test_not_equals_context_manager_changes_only_backend_object(test_backend, monkeypatch):
+    """The negated expressions must not be visible for other backend objects, e.g. in threads."""
+    monkeypatch.setattr(test_backend, "not_eq_token", "!=")
+    monkeypatch.setattr(test_backend, "contains_expression", "{field} custom_contains {value}")
+    other_backend = TextQueryTestBackend()
+    eq_expression = TextQueryTestBackend.eq_expression
+
+    with test_backend.not_equals_context_manager(use_negated_expressions=True):
+        assert test_backend.eq_expression == test_backend.not_eq_expression
+        assert test_backend.eq_token == "!="
+        assert test_backend.contains_expression is None
+        assert TextQueryTestBackend.eq_expression == eq_expression
+        assert other_backend.eq_expression == eq_expression
+        assert other_backend.eq_token == "="
+        # Nested usage keeps the negated expressions.
+        with test_backend.not_equals_context_manager(use_negated_expressions=True):
+            assert test_backend.eq_expression == test_backend.not_eq_expression
+        assert test_backend.eq_expression == test_backend.not_eq_expression
+
+    assert test_backend.eq_expression == eq_expression
+    assert test_backend.eq_token == "="
+    assert test_backend.contains_expression == "{field} custom_contains {value}"
+    assert "eq_expression" not in vars(test_backend)
 
 
 def test_convert_timestamp_part_modifiers(test_backend, monkeypatch):

@@ -4,7 +4,7 @@ from abc import ABC, abstractmethod
 from collections import ChainMap, defaultdict
 from contextlib import contextmanager
 from itertools import pairwise
-from typing import Any, Callable, ClassVar, Iterator, cast
+from typing import Any, Callable, ClassVar, Iterator, Sequence, cast
 
 from typing import Self
 
@@ -62,6 +62,7 @@ from sigma.types import (
     SigmaRegularExpressionFlag,
     SigmaString,
     SigmaTimestampPart,
+    SigmaType,
     SpecialChars,
     TimestampPart,
 )
@@ -1554,61 +1555,75 @@ class TextQueryBackend(Backend):
         cls.explicit_not_exists_expression = cls.field_not_exists_expression is not None
         return c
 
+    def negated_expressions(self) -> dict[str, str | None]:
+        """
+        Return the expression templates and tokens that are used instead of the regular ones
+        while a negated condition is converted with convert_not_as_not_eq. String matching
+        expressions that have no negated counterpart (e.g. wildcard_match_expression) are negated
+        with the not_token if the backend defines one.
+        """
+        not_token: str | None = getattr(self, "not_token", None)
+
+        def negate(expression: str | None) -> str | None:
+            if expression is None or not_token is None:
+                return None
+            return not_token + self.token_separator + expression
+
+        # The default not_eq_expression only works if a not_eq_token is defined.
+        not_eq_usable = (
+            self.not_eq_token is not None or "{backend.not_eq_token}" not in self.not_eq_expression
+        )
+        return {
+            "eq_token": self.not_eq_token if self.not_eq_token is not None else self.eq_token,
+            "eq_expression": (
+                self.not_eq_expression if not_eq_usable else negate(self.eq_expression)
+            ),
+            "re_expression": self.not_re_expression,
+            "cidr_expression": self.not_cidr_expression,
+            "startswith_expression": self.not_startswith_expression,
+            "endswith_expression": self.not_endswith_expression,
+            "contains_expression": self.not_contains_expression,
+            "wildcard_match_expression": negate(self.wildcard_match_expression),
+            "case_sensitive_match_expression": negate(self.case_sensitive_match_expression),
+            "case_sensitive_startswith_expression": self.case_sensitive_not_startswith_expression,
+            "case_sensitive_endswith_expression": self.case_sensitive_not_endswith_expression,
+            "case_sensitive_contains_expression": self.case_sensitive_not_contains_expression,
+        }
+
     @contextmanager
     def not_equals_context_manager(self, use_negated_expressions: bool = False) -> Iterator[None]:
-        """Context manager to temporarily swap expressions with their negated versions."""
-        if not use_negated_expressions:
+        """
+        Context manager to temporarily swap expressions with their negated versions, see
+        negated_expressions().
+
+        The expressions are swapped in the backend object and not in its class, so that other
+        backend objects of the same class are not affected, e.g. if they are used in another
+        thread.
+        """
+        instance_attributes = vars(self)
+        if not use_negated_expressions or instance_attributes.get(
+            "_negated_expressions_active", False
+        ):
             yield
             return
 
-        # Store original expressions
+        negated_expressions = self.negated_expressions()
         original_expressions = {
-            "eq_expression": self.eq_expression,
-            "re_expression": self.re_expression,
-            "cidr_expression": self.cidr_expression,
-            "startswith_expression": self.startswith_expression,
-            "case_sensitive_startswith_expression": self.case_sensitive_startswith_expression,
-            "endswith_expression": self.endswith_expression,
-            "case_sensitive_endswith_expression": self.case_sensitive_endswith_expression,
-            "contains_expression": self.contains_expression,
-            "case_sensitive_contains_expression": self.case_sensitive_contains_expression,
+            name: instance_attributes[name]
+            for name in negated_expressions
+            if name in instance_attributes
         }
-
-        # Swap to negated versions
         try:
-            self.__class__.eq_expression = self.not_eq_expression
-            self.__class__.re_expression = self.not_re_expression
-            self.__class__.cidr_expression = self.not_cidr_expression
-            self.__class__.startswith_expression = self.not_startswith_expression
-            self.__class__.case_sensitive_startswith_expression = (
-                self.case_sensitive_not_startswith_expression
-            )
-            self.__class__.endswith_expression = self.not_endswith_expression
-            self.__class__.case_sensitive_endswith_expression = (
-                self.case_sensitive_not_endswith_expression
-            )
-            self.__class__.contains_expression = self.not_contains_expression
-            self.__class__.case_sensitive_contains_expression = (
-                self.case_sensitive_not_contains_expression
-            )
+            instance_attributes["_negated_expressions_active"] = True
+            instance_attributes.update(negated_expressions)
             yield
         finally:
-            # Restore original expressions
-            self.__class__.eq_expression = cast(str, original_expressions["eq_expression"])
-            self.__class__.re_expression = original_expressions["re_expression"]
-            self.__class__.cidr_expression = original_expressions["cidr_expression"]
-            self.__class__.startswith_expression = original_expressions["startswith_expression"]
-            self.__class__.case_sensitive_startswith_expression = original_expressions[
-                "case_sensitive_startswith_expression"
-            ]
-            self.__class__.endswith_expression = original_expressions["endswith_expression"]
-            self.__class__.case_sensitive_endswith_expression = original_expressions[
-                "case_sensitive_endswith_expression"
-            ]
-            self.__class__.contains_expression = original_expressions["contains_expression"]
-            self.__class__.case_sensitive_contains_expression = original_expressions[
-                "case_sensitive_contains_expression"
-            ]
+            for name in negated_expressions:
+                if name in original_expressions:
+                    instance_attributes[name] = original_expressions[name]
+                else:
+                    instance_attributes.pop(name, None)
+            instance_attributes.pop("_negated_expressions_active", None)
 
     def expand_cidr_condition(self, cond: ConditionFieldEqualsValueExpression) -> ConditionOR:
         """
@@ -1892,7 +1907,9 @@ class TextQueryBackend(Backend):
         if arg is None:
             return None
         try:
-            if arg.__class__ in self.precedence or self.converts_to_or_condition(
+            if self.convert_not_as_not_eq:
+                return self.convert_condition_not_as_not_eq(cond, state)
+            elif arg.__class__ in self.precedence or self.converts_to_or_condition(
                 arg
             ):  # group if AND or OR condition or a condition converted into an OR is negated
                 combined_deferred_count = len(state.combined_deferred)
@@ -1915,7 +1932,7 @@ class TextQueryBackend(Backend):
                     # "not sel" of "not (not sel)" (ConditionNOT is part of self.precedence, so a
                     # negated NOT is handled by this branch): negate it in place.
                     return converted_group.negate()
-                if self.convert_not_as_not_eq or converted_group is None:
+                if converted_group is None:
                     return converted_group
                 return self.not_token + self.token_separator + converted_group
             else:
@@ -1925,14 +1942,142 @@ class TextQueryBackend(Backend):
                 ):  # negate deferred expression and pass it to parent
                     return expr.negate()
                 else:  # convert negated expression to string
-                    if self.convert_not_as_not_eq:
-                        return expr
-                    else:
-                        return self.not_token + self.token_separator + expr
+                    return self.not_token + self.token_separator + expr
         except TypeError:  # pragma: no cover
             raise SigmaFeatureNotSupportedByBackendError(
                 "Operator 'not' not supported by the backend"
             )
+
+    def convert_condition_not_as_not_eq(
+        self, cond: ConditionNOT, state: ConversionState
+    ) -> str | DeferredQueryExpression | None:
+        """
+        Conversion of NOT conditions if convert_not_as_not_eq is set. The negation is not
+        converted into a not_token in front of the negated condition, but is moved to the
+        expressions the condition consists of:
+
+        * Negated AND and OR conditions are converted according to De Morgan's laws into an OR
+          or AND of the negated arguments. The same applies to conditions that are converted
+          into an OR (see converts_to_or_condition).
+        * A double negation is removed.
+        * Field value expressions are converted with the negated expressions of the backend
+          (not_eq_expression, not_startswith_expression, etc., see negated_expressions).
+        * Expressions without a negated counterpart are negated with the not_token.
+        """
+        arg = cond.args[0]
+        if isinstance(arg, ConditionNOT):  # double negation
+            inner = arg.args[0]
+            if inner.__class__ in (ConditionAND, ConditionOR) or self.converts_to_or_condition(
+                inner
+            ):  # the parent expects an expression with the precedence of a NOT
+                return self.convert_condition_group(inner, state)
+            return self.convert_condition(inner, state)
+        elif isinstance(arg, ConditionAND):
+            return self.convert_negated_condition_arguments(ConditionOR, arg.args, cond, state)
+        elif isinstance(arg, ConditionOR):
+            return self.convert_negated_condition_arguments(ConditionAND, arg.args, cond, state)
+        elif isinstance(
+            arg, (ConditionFieldEqualsValueExpression, ConditionValueExpression)
+        ) and isinstance(arg.value, SigmaExpansion):
+            # A SigmaExpansion is converted into an OR of its values.
+            return self.convert_negated_condition_arguments(
+                ConditionAND,
+                [
+                    (
+                        ConditionFieldEqualsValueExpression(arg.field, value, arg.source)
+                        if isinstance(arg, ConditionFieldEqualsValueExpression)
+                        else ConditionValueExpression(value, arg.source)
+                    )
+                    for value in arg.value.values
+                ],
+                cond,
+                state,
+            )
+        elif (
+            isinstance(arg, ConditionFieldEqualsValueExpression)
+            and isinstance(arg.value, SigmaCIDRExpression)
+            and self.cidr_expression is None
+        ):  # No native CIDR support: the CIDR is expanded into an OR of string matches.
+            return self.convert_negated_condition_arguments(
+                ConditionAND, self.expand_cidr_condition(arg).args, cond, state
+            )
+        elif (
+            isinstance(arg, ConditionFieldEqualsValueExpression)
+            and isinstance(arg.value, SigmaExists)
+            and self.explicit_not_exists_expression
+        ):  # Backend has expressions for field existence and non-existence: use the other one.
+            return self.convert_condition(
+                ConditionFieldEqualsValueExpression(
+                    arg.field, SigmaExists(not arg.value.exists), arg.source
+                ),
+                state,
+            )
+
+        negated_expression = isinstance(
+            arg, ConditionFieldEqualsValueExpression
+        ) and self.has_negated_expression(arg.value)
+        with self.not_equals_context_manager(use_negated_expressions=negated_expression):
+            expr = self.convert_condition(arg, state)
+        if isinstance(expr, DeferredQueryExpression):
+            return expr.negate()
+        elif expr is None or negated_expression:
+            return expr
+        else:  # no negated expression available: negate the expression
+            not_token: str | None = getattr(self, "not_token", None)
+            if not_token is None:
+                raise SigmaFeatureNotSupportedByBackendError(
+                    "Negation of this condition is not supported by the backend",
+                    source=cond.source,
+                )
+            return not_token + self.token_separator + expr
+
+    def has_negated_expression(self, value: SigmaType) -> bool:
+        """
+        Return True if the conversion of a field value expression with the given value uses one
+        of the expressions or tokens that are swapped by not_equals_context_manager.
+        """
+        if isinstance(value, SigmaString):
+            return True
+        if isinstance(value, SigmaRegularExpression):
+            return self.not_re_expression is not None
+        if isinstance(value, SigmaCIDRExpression):
+            return self.not_cidr_expression is not None
+        if isinstance(value, (SigmaNumber, SigmaBool)):  # converted with the eq_token
+            return self.not_eq_token is not None
+        return False
+
+    def convert_negated_condition_arguments(
+        self,
+        condition_class: type[ConditionAND] | type[ConditionOR],
+        args: Sequence[
+            ConditionItem | ConditionFieldEqualsValueExpression | ConditionValueExpression | None
+        ],
+        cond: ConditionNOT,
+        state: ConversionState,
+    ) -> str | DeferredQueryExpression | None:
+        """
+        Negate each of the given condition arguments, link them with the given condition class
+        and convert the result as group. This implements De Morgan's laws for the conversion of
+        negated AND and OR conditions with convert_not_as_not_eq.
+        """
+        negated_args: list[Any] = [
+            ConditionNOT([arg], cond.source) for arg in args if arg is not None
+        ]
+        if len(negated_args) == 1:
+            return self.convert_condition(negated_args[0], state)
+
+        combined_deferred_count = len(state.combined_deferred)
+        converted_group = self.convert_condition_group(
+            condition_class(negated_args, cond.source), state
+        )
+        if len(state.combined_deferred) > combined_deferred_count:
+            raise SigmaFeatureNotSupportedByBackendError(
+                "Negation of an AND/OR condition containing deferred query expressions"
+                " (e.g. regular expressions or field references that are applied after"
+                " the main query) is not supported by the backend",
+                source=cond.source,
+            )
+        return converted_group
 
     def escape_and_quote_field(self, field_name: str) -> str:
         """
@@ -2036,35 +2181,14 @@ class TextQueryBackend(Backend):
     def convert_condition_field_eq_val(
         self, cond: ConditionFieldEqualsValueExpression, state: ConversionState
     ) -> str | DeferredQueryExpression:
-        """Uses context manager with parent class method to swap expressions with their negated versions
-        if convert_not_as_not_eq is set and the parent of the condition is a ConditionNOT.
         """
-
-        # Determine if negation is needed
-
-        def is_parent_not(
-            cond: (
-                ConditionItem
-                | ConditionFieldEqualsValueExpression
-                | ConditionValueExpression
-                | SigmaDetection
-                | SigmaDetectionItem
-            ),
-        ) -> bool:
-            if cond.parent is None:
-                return False
-            if isinstance(cond.parent, ConditionNOT):
-                return True
-            return is_parent_not(cond.parent)
-
-        negation = is_parent_not(cond) and self.convert_not_as_not_eq
-
-        # Use context manager to handle negation
-        with self.not_equals_context_manager(use_negated_expressions=negation):
-            return cast(
-                str | DeferredQueryExpression,
-                super().convert_condition_field_eq_val(cond, state),
-            )
+        Conversion dispatcher of field = value conditions. Negated conditions are handled by
+        convert_condition_not.
+        """
+        return cast(
+            str | DeferredQueryExpression,
+            super().convert_condition_field_eq_val(cond, state),
+        )
 
     def convert_condition_field_eq_val_str(
         self, cond: ConditionFieldEqualsValueExpression, state: ConversionState

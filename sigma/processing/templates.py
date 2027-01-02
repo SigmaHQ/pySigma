@@ -15,6 +15,7 @@ from jinja2.runtime import Context, Undefined
 
 from sigma.exceptions import (
     SigmaConfigurationError,
+    SigmaError,
     SigmaSecurityError,
     SigmaTransformationError,
 )
@@ -174,6 +175,10 @@ def format_simple_template(
         raise SigmaSecurityError(f"Access denied in simple template: {e}") from e
     except UndefinedError as e:
         raise SigmaConfigurationError(f"Undefined value in simple template: {e}") from e
+    except SigmaError:
+        raise
+    except (ValueError, LookupError, TypeError) as e:  # invalid format string or unknown field
+        raise SigmaConfigurationError(f"Invalid simple template: {e}") from e
 
 
 @dataclass

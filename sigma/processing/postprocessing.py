@@ -58,6 +58,10 @@ class EmbedQueryTransformation(QueryPostprocessingTransformation):
     prefix: str = ""
     suffix: str = ""
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.prefix, str) or not isinstance(self.suffix, str):
+            raise SigmaConfigurationError("Query embedding prefix and suffix must be strings.")
+
     def apply(self, rule: SigmaRule | SigmaCorrelationRule, query: Any) -> Any:
         super().apply(rule, query)
         if isinstance(query, str):
@@ -83,6 +87,10 @@ class QuerySimpleTemplateTransformation(QueryPostprocessingTransformation):
     """
 
     template: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.template, str):
+            raise SigmaConfigurationError("Simple query template must be a string.")
 
     def apply(self, rule: SigmaRule | SigmaCorrelationRule, query: Any) -> Any:
         super().apply(rule, query)
@@ -149,7 +157,14 @@ class EmbedQueryInJSONTransformation(QueryPostprocessingTransformation):
         return int(isinstance(v, str) and v == "%QUERY%")
 
     def __post_init__(self) -> None:
-        self.parsed_json = json.loads(self.json_template)
+        try:
+            self.parsed_json = json.loads(self.json_template)
+        except (TypeError, ValueError) as e:
+            raise SigmaConfigurationError(f"JSON template is invalid: {e}") from e
+        except RecursionError:
+            raise SigmaConfigurationError(
+                "JSON template is nested too deeply to be parsed"
+            ) from None
         self.placeholder_count = self._count_placeholders(self.parsed_json)
 
     def apply(self, rule: SigmaRule | SigmaCorrelationRule, query: Any) -> Any:

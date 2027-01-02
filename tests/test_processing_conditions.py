@@ -925,3 +925,12 @@ def test_rule_contains_detection_item_condition_invalid_type():
     condition = RuleContainsDetectionItemCondition(field="fieldA", value="value")
     with pytest.raises(TypeError, match="SigmaDetection or SigmaDetectionItem expected"):
         condition.find_detection_item("not a detection")
+
+
+def test_processing_state_condition_incomparable_types(dummy_processing_pipeline, sigma_rule):
+    """Comparing state values of incompatible types is a configuration error."""
+    dummy_processing_pipeline.state["key"] = "value"
+    condition = RuleProcessingStateCondition("key", 5, "gte")
+    condition.set_pipeline(dummy_processing_pipeline)
+    with pytest.raises(SigmaConfigurationError, match="can't be compared"):
+        condition.match(sigma_rule)

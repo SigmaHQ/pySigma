@@ -26,6 +26,7 @@ from sigma.processing.templates import TemplateBase
 from sigma.processing.tracking import FieldMappingTracking
 from sigma.processing.transformations import transformations
 from sigma.processing.transformations.external import ExternalSourceBaseTransformation
+from sigma.processing.transformations.meta import NestedProcessingTransformation
 from sigma.rule import SigmaDetectionItem, SigmaRule
 from sigma.rule.base import check_alias_expansion
 from sigma.correlations import SigmaCorrelationRule
@@ -45,6 +46,7 @@ from sigma.processing.conditions import (
 )
 from sigma.exceptions import (
     SigmaConfigurationError,
+    SigmaError,
     SigmaPolicyError,
     SigmaProcessingItemError,
     SigmaPipelineConditionError,
@@ -52,6 +54,7 @@ from sigma.exceptions import (
     SigmaPipelineParsingError,
 )
 import yaml
+from jinja2.exceptions import TemplateError
 
 from sigma.policy import check_output_size
 from sigma.types import SigmaFieldReference, SigmaType
@@ -59,6 +62,18 @@ from sigma.types import SigmaFieldReference, SigmaType
 if TYPE_CHECKING:
     from sigma.policy.regex_engine import RegexEngine
     from sigma.policy import SigmaPolicy
+
+
+# Errors that the instantiation of a transformation, condition or finalizer raises for an invalid
+# definition, besides SigmaError: wrong parameter names and types, invalid JSON, templates that
+# can't be loaded or compiled and definitions nested too deeply.
+_definition_errors: tuple[type[Exception], ...] = (
+    TypeError,
+    ValueError,
+    AttributeError,
+    RecursionError,
+    TemplateError,
+)
 
 
 @dataclass
@@ -105,8 +120,13 @@ class ProcessingItemBase:
             rule_cond_expr = parse_condition_expression(rule_cond_expr_str)
         else:
             rule_cond_expr = None
+        identifier = d.get("id", None)
+        if identifier is not None and not isinstance(identifier, str):
+            raise SigmaConfigurationError(
+                f"Processing item identifier must be a string, not {type(identifier).__name__}"
+            )
         return {
-            "identifier": d.get("id", None),
+            "identifier": identifier,
             "rule_conditions": rule_conds,
             "rule_condition_expression": rule_cond_expr,
             "rule_condition_linking": cls._parse_condition_linking(d, "rule_cond_op"),
@@ -252,6 +272,10 @@ class ProcessingItemBase:
         cond_def: dict[str, Any],
         ref: str,
     ) -> ProcessingCondition:
+        if not isinstance(cond_def, dict):
+            raise SigmaConfigurationError(
+                f"Condition {ref} must be a mapping, not {type(cond_def).__name__}"
+            )
         try:
             cond_type = cond_def["type"]
         except KeyError:
@@ -259,7 +283,7 @@ class ProcessingItemBase:
 
         try:
             cond_class = condition_class_mapping[cond_type]
-        except KeyError:
+        except (KeyError, TypeError):  # TypeError: the type is not hashable, e.g. a list
             raise SigmaConfigurationError(
                 f"Unknown condition type '{cond_type}' in condition {ref}"
             )
@@ -267,7 +291,11 @@ class ProcessingItemBase:
         cond_params = {k: v for k, v in cond_def.items() if k != "type"}
         try:
             return cond_class(**cond_params)
-        except (SigmaConfigurationError, TypeError) as e:
+        except SigmaConfigurationError as e:
+            raise SigmaConfigurationError(f"Error in condition {ref}: {str(e)}") from e
+        except SigmaError:
+            raise
+        except _definition_errors as e:
             raise SigmaConfigurationError(f"Error in condition {ref}: {str(e)}") from e
 
     @classmethod
@@ -326,7 +354,7 @@ class ProcessingItemBase:
 
         try:
             transformation_class = transformations[transformation_class_name]
-        except KeyError:
+        except (KeyError, TypeError):  # TypeError: the type is not hashable, e.g. a list
             raise SigmaConfigurationError(
                 f"Unknown transformation type '{transformation_class_name}'"
             )
@@ -381,8 +409,24 @@ class ProcessingItemBase:
                     )
                     for item in params["items"]
                 ]
+            if transformation_class is NestedProcessingTransformation and isinstance(
+                params.get("items"), list
+            ):
+                # Parse the nested items here, so that they are loaded with the policy.
+                params["items"] = [
+                    (
+                        ProcessingItem.from_dict(item, policy=policy)
+                        if isinstance(item, dict)
+                        else item
+                    )
+                    for item in params["items"]
+                ]
             return transformation_class(**params)
-        except (SigmaConfigurationError, TypeError) as e:
+        except SigmaConfigurationError as e:
+            raise SigmaConfigurationError("Error in transformation: " + str(e)) from e
+        except SigmaError:
+            raise
+        except _definition_errors as e:
             raise SigmaConfigurationError("Error in transformation: " + str(e)) from e
 
     def match_rule_conditions(self, rule: SigmaRule | SigmaCorrelationRule) -> bool:
@@ -864,6 +908,10 @@ class ProcessingPipeline:
         effective_policy = policy or _sigma.policy.default_policy
 
         vars = d.get("vars", dict())  # default: no variables
+        if not isinstance(vars, dict):
+            raise SigmaConfigurationError(
+                f"Processing pipeline vars must be a mapping, not {type(vars).__name__}"
+            )
 
         items = cls._get_list(d, "transformations")  # default: no transformation
         processing_items = list()
@@ -909,7 +957,7 @@ class ProcessingPipeline:
 
             try:
                 finalizer_cls = finalizers[finalizer_type]
-            except KeyError:
+            except (KeyError, TypeError):  # TypeError: the type is not hashable, e.g. a list
                 raise SigmaConfigurationError(f"Finalizer '{finalizer_type}' is unknown")
 
             if issubclass(finalizer_cls, TemplateBase):
@@ -927,8 +975,23 @@ class ProcessingPipeline:
                 fs.append(finalizer_cls.from_dict(fd))
 
         priority = d.get("priority", 0)
+        if not isinstance(priority, int) or isinstance(priority, bool):
+            raise SigmaConfigurationError(
+                f"Processing pipeline priority must be an integer, not {type(priority).__name__}"
+            )
         name = d.get("name", None)
-        allowed_backends = frozenset(d.get("allowed_backends", frozenset()))
+        if name is not None and not isinstance(name, str):
+            raise SigmaConfigurationError(
+                f"Processing pipeline name must be a string, not {type(name).__name__}"
+            )
+        allowed_backends_def = d.get("allowed_backends", list())
+        if not isinstance(allowed_backends_def, (list, tuple, set, frozenset)) or not all(
+            isinstance(backend, str) for backend in allowed_backends_def
+        ):
+            raise SigmaConfigurationError(
+                "Processing pipeline allowed_backends must be a list of backend identifiers"
+            )
+        allowed_backends = frozenset(allowed_backends_def)
 
         for finalizer in fs:
             finalizer.check_policy(policy or default_policy)

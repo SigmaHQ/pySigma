@@ -63,9 +63,11 @@ class ProcessingPipelineResolver:
         except KeyError:  # identifier not found, try it as path
             try:
                 with open(spec, "r", encoding="utf-8") as f:
-                    resolved_pipeline = ProcessingPipeline.from_yaml(f.read(), source_path=spec)
+                    pipeline_definition = f.read()
             except OSError as e:
-                raise SigmaPipelineNotFoundError(spec)
+                raise SigmaPipelineNotFoundError(spec) from e
+            # Errors in the pipeline definition must not be reported as missing pipeline file.
+            resolved_pipeline = ProcessingPipeline.from_yaml(pipeline_definition, source_path=spec)
 
         if target is not None and not (
             len(resolved_pipeline.allowed_backends) == 0

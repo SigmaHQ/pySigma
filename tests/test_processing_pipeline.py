@@ -1721,3 +1721,129 @@ def test_processingitem_set_pipeline_twice():
     item.set_pipeline(pipeline)
     with pytest.raises(SigmaProcessingItemError, match="Pipeline.*already set"):
         item.set_pipeline(pipeline)
+
+
+SIMPLE_RULE = """
+title: Test
+status: test
+logsource:
+    category: test
+detection:
+    sel:
+        field: value
+    condition: sel
+"""
+
+
+@pytest.mark.parametrize(
+    "pipeline",
+    [
+        "postprocessing:\n  - type: json\n    json_template: '{'\n",
+        "postprocessing:\n  - type: json\n    json_template: '" + "[" * 100000 + "'\n",
+        "postprocessing:\n  - type: template\n    template: '{% for %}'\n",
+        "postprocessing:\n  - type: simple_template\n    template: 5\n",
+        "postprocessing:\n  - type: embed\n    prefix: 5\n",
+        "postprocessing:\n  - type: [embed]\n",
+        "finalizers:\n  - type: template\n    template: '{% for %}'\n",
+        "finalizers:\n  - type: concat\n    separator: 5\n",
+        "finalizers:\n  - type: yaml\n    indent: abc\n",
+        "finalizers:\n  - type: [concat]\n",
+        "transformations:\n  - id: [1, 2]\n    type: add_field\n    field: a\n",
+        "transformations:\n  - type: [add_field]\n    field: a\n",
+        "transformations:\n  - type: field_name_mapping\n    mapping: [a, b]\n",
+        "transformations:\n  - type: field_name_mapping\n    mapping: {field: {x: y}}\n",
+        "transformations:\n  - type: add_field\n    field: a\n    rule_conditions: [foo]\n",
+        "transformations:\n  - type: add_field\n    field: a\n    rule_conditions: [{type: [tag]}]\n",
+        "transformations:\n  - type: add_field\n    field: a\n    rule_conditions: [{type: tag, tag: 5}]\n",
+        "transformations:\n  - type: add_field\n    field: a\n    rule_cond_expr: 5\n"
+        "    rule_conditions: {a: {type: is_sigma_rule}}\n",
+        "transformations:\n  - type: add_field\n    field: a\n    rule_cond_expr: '"
+        + "not " * 5000
+        + "a'\n    rule_conditions: {a: {type: is_sigma_rule}}\n",
+        "vars: [1, 2]\n",
+        "priority: abc\n",
+        "priority: true\n",
+        "name: [a]\n",
+        "allowed_backends: 5\n",
+        "allowed_backends: backend\n",
+        "allowed_backends: [5]\n",
+    ],
+    ids=lambda pipeline: pipeline[:60],
+)
+def test_processingpipeline_invalid_definition_is_sigma_error(pipeline):
+    """Invalid definitions are reported as configuration errors when the pipeline is loaded."""
+    with pytest.raises(SigmaConfigurationError):
+        ProcessingPipeline.from_yaml(pipeline)
+
+
+def test_processingpipeline_simple_template_invalid_format():
+    pipeline = ProcessingPipeline.from_yaml(
+        "postprocessing:\n  - type: simple_template\n    template: '{query:zz}'\n"
+    )
+    with pytest.raises(SigmaConfigurationError, match="Invalid simple template"):
+        pipeline.postprocess_query(SigmaRule.from_yaml(SIMPLE_RULE), "query")
+
+
+def test_processingpipeline_simple_template_unknown_field():
+    pipeline = ProcessingPipeline.from_yaml(
+        "postprocessing:\n  - type: simple_template\n    template: '{unknown}'\n"
+    )
+    with pytest.raises(SigmaConfigurationError, match="Invalid simple template"):
+        pipeline.postprocess_query(SigmaRule.from_yaml(SIMPLE_RULE), "query")
+
+
+def test_processingpipeline_nested_items_loaded_with_policy(monkeypatch, tmp_path):
+    """Items of a nested pipeline get the policy the pipeline is loaded with."""
+    from sigma.policy import SigmaPolicy
+    from sigma.processing.transformations import FilePlaceholderTransformation
+
+    monkeypatch.delenv("PYSIGMA_ALLOW_EXTERNAL_SOURCES", raising=False)
+    values = tmp_path / "values.txt"
+    values.write_text("value1\nvalue2\n")
+    policy = SigmaPolicy(allow_external_sources=True)
+    pipeline = ProcessingPipeline.from_dict(
+        {
+            "transformations": [
+                {"type": "nest", "items": [{"type": "file_placeholders", "path": str(values)}]}
+            ]
+        },
+        policy=policy,
+    )
+    nested = pipeline.items[0].transformation._nested_pipeline.items[0].transformation
+    assert isinstance(nested, FilePlaceholderTransformation)
+    assert nested.policy is policy
+    rule = SigmaRule.from_yaml(SIMPLE_RULE.replace("field: value", "field|expand: '%var%'"))
+    pipeline.apply(rule)
+    assert rule.detection.detections["sel"].detection_items[0].value == [
+        SigmaString("value1"),
+        SigmaString("value2"),
+    ]
+
+
+def test_processingpipeline_nested_items_policy_keys_stripped(monkeypatch, tmp_path):
+    """A nested item can't enable external sources by itself."""
+    from sigma.exceptions import SigmaSecurityError
+
+    monkeypatch.delenv("PYSIGMA_ALLOW_EXTERNAL_SOURCES", raising=False)
+    values = tmp_path / "values.txt"
+    values.write_text("value\n")
+    pipeline = ProcessingPipeline.from_dict(
+        {
+            "transformations": [
+                {
+                    "type": "nest",
+                    "items": [
+                        {
+                            "type": "file_placeholders",
+                            "path": str(values),
+                            "allow_external_sources": True,
+                            "policy": None,
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+    rule = SigmaRule.from_yaml(SIMPLE_RULE.replace("field: value", "field|expand: '%var%'"))
+    with pytest.raises(SigmaSecurityError, match="disabled by default"):
+        pipeline.apply(rule)

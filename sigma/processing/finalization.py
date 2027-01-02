@@ -6,7 +6,8 @@ import json
 from typing import Any, Type, TYPE_CHECKING
 
 import yaml
-from sigma.exceptions import SigmaConfigurationError, SigmaTransformationError
+from jinja2.exceptions import TemplateError
+from sigma.exceptions import SigmaConfigurationError, SigmaError, SigmaTransformationError
 
 from sigma.processing.templates import TemplateBase
 
@@ -25,8 +26,10 @@ class Finalizer:
     def from_dict(cls, d: dict[str, Any]) -> "Finalizer":
         try:
             return cls(**d)
-        except TypeError as e:
-            raise SigmaConfigurationError("Error in instantiation of finalizer: " + str(e))
+        except SigmaError:
+            raise
+        except (TypeError, ValueError, RecursionError, TemplateError) as e:
+            raise SigmaConfigurationError("Error in instantiation of finalizer: " + str(e)) from e
 
     def set_pipeline(self, pipeline: "ProcessingPipeline") -> None:
         if self._pipeline is None:
@@ -66,6 +69,11 @@ class ConcatenateQueriesFinalizer(Finalizer):
     separator: str = "\n"
     prefix: str = ""
     suffix: str = ""
+
+    def __post_init__(self) -> None:
+        for name in ("separator", "prefix", "suffix"):
+            if not isinstance(getattr(self, name), str):
+                raise SigmaConfigurationError(f"Concatenation finalizer {name} must be a string.")
 
     def apply(self, queries: list[str] | str) -> str:
         if isinstance(queries, str):
@@ -130,6 +138,12 @@ class JSONFinalizer(Finalizer):
 @dataclass
 class YAMLFinalizer(Finalizer):
     indent: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.indent is not None and (
+            not isinstance(self.indent, int) or isinstance(self.indent, bool)
+        ):
+            raise SigmaConfigurationError("YAML finalizer indent must be an integer.")
 
     def apply(self, queries: list[Any]) -> str:
         return yaml.safe_dump(queries, indent=self.indent)
@@ -204,7 +218,7 @@ class NestedFinalizer(Finalizer):
 
             try:
                 finalizer_cls = finalizers[finalizer_type]
-            except KeyError:
+            except (KeyError, TypeError):  # TypeError: the type is not hashable, e.g. a list
                 raise SigmaConfigurationError(f"Finalizer '{finalizer_type}' is unknown")
             import sigma as _sigma
 

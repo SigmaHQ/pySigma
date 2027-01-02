@@ -1,5 +1,6 @@
 import pytest
 from sigma.exceptions import (
+    SigmaConfigurationError,
     SigmaPipelineNotAllowedForBackendError,
     SigmaPipelineNotFoundError,
 )
@@ -279,3 +280,19 @@ def test_resolve_directory_path_form_same_name_as_identifier(
     assert processing_pipeline_resolver.resolve(["./pipeline-1"]).items == [
         ProcessingItem(AddFieldnamePrefixTransformation("dir."), identifier="from-directory"),
     ]
+
+
+def test_resolve_file_with_invalid_definition(tmp_path):
+    """An error in a pipeline file must not be reported as missing pipeline file."""
+    pipeline_file = tmp_path / "pipeline.yml"
+    pipeline_file.write_text(
+        "postprocessing:\n  - type: template\n    path: " + str(tmp_path) + "\n"
+        "    template: missing.j2\n"
+    )
+    with pytest.raises(SigmaConfigurationError, match="missing.j2"):
+        ProcessingPipelineResolver().resolve_pipeline(str(pipeline_file))
+
+
+def test_resolve_missing_file():
+    with pytest.raises(SigmaPipelineNotFoundError):
+        ProcessingPipelineResolver().resolve_pipeline("does/not/exist.yml")

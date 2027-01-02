@@ -25,6 +25,7 @@ from sigma.matching.compiler import field_values
 from sigma.matching.event import Event
 from sigma.matching.match import SigmaMatch
 from sigma.matching.state import SlidingWindowState, normalize_timestamp
+from sigma.rule.rule import SigmaRule
 
 
 def reference_key(reference: str) -> str:
@@ -149,13 +150,11 @@ class SigmaCorrelationRuleMatcher:
 
     def _resolve_alias(self, field_name: str, match: SigmaMatch) -> str:
         """Resolve field alias to actual field name based on source rule."""
-        if field_name in self.rule.aliases.aliases:
-            alias = self.rule.aliases.aliases[field_name]
-            # Try to find mapping for the source rule
-            for ref, mapped_field in alias.mapping.items():
-                if hasattr(ref, "rule") and ref.rule is match.rule:
-                    return mapped_field
-        return field_name
+        alias = self.rule.aliases.aliases.get(field_name)
+        if alias is None or not isinstance(match.rule, (SigmaRule, SigmaCorrelationRule)):
+            return field_name
+        mapped_field = alias.field_of(match.rule)
+        return mapped_field if mapped_field is not None else field_name
 
     def _evaluate(
         self,

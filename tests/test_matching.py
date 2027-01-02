@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from sigma.collection import SigmaCollection
-from sigma.exceptions import SigmaConfigurationError
+from sigma.exceptions import SigmaConfigurationError, SigmaCorrelationRuleError
 from sigma.matching import (
     CorrelationStateStatistics,
     Event,
@@ -1999,6 +1999,142 @@ correlation:
         assert "Logon After Failure" not in self._fire(
             matcher, "failed_logon", now + timedelta(seconds=1)
         )
+
+
+class TestCorrelationAliases:
+    """Correlation group-by aliases resolve by rule name or id."""
+
+    RULE_IDS = (
+        "8a5b6a14-9f0a-4c31-8f6e-1b6f4e3f0a11",
+        "8a5b6a14-9f0a-4c31-8f6e-1b6f4e3f0a12",
+    )
+    NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    SOURCE = EventLogSource(category="test", product="test")
+
+    @classmethod
+    def _collection(
+        cls,
+        rules: list[str],
+        user_aliases: dict[str, str],
+        resolve_references: bool = True,
+    ) -> SigmaCollection:
+        return SigmaCollection.from_dicts(
+            [
+                {
+                    "title": name,
+                    "name": name,
+                    "id": rule_id,
+                    "logsource": {"category": "test", "product": "test"},
+                    "detection": {"selection": {"event": name}, "condition": "selection"},
+                }
+                for name, rule_id in zip(("failed_logon", "successful_logon"), cls.RULE_IDS)
+            ]
+            + [
+                {
+                    "title": "Logon After Failure",
+                    "name": "logon_after_failure",
+                    "correlation": {
+                        "type": "temporal",
+                        "rules": rules,
+                        "timespan": "5m",
+                        "group-by": ["user"],
+                        "aliases": {"user": user_aliases},
+                    },
+                }
+            ],
+            resolve_references=resolve_references,
+        )
+
+    @pytest.mark.parametrize(
+        ("failed_ref", "success_ref"),
+        [
+            ("failed_logon", "successful_logon"),
+            RULE_IDS,
+            tuple(rule_id.upper() for rule_id in RULE_IDS),
+        ],
+        ids=["names", "ids", "ids-uppercase"],
+    )
+    def test_unresolved_references(self, failed_ref, success_ref):
+        """Aliases resolve by rule name or id even when resolve_references=False."""
+        collection = self._collection(
+            [failed_ref, success_ref],
+            {failed_ref: "TargetUserName", success_ref: "User"},
+            resolve_references=False,
+        )
+        with SigmaMatcher(collection) as matcher:
+            matcher.match(
+                Event(self.NOW, self.SOURCE, {"event": "failed_logon", "TargetUserName": "alice"})
+            )
+            matches = matcher.match(
+                Event(self.NOW, self.SOURCE, {"event": "successful_logon", "User": "bob"})
+            )
+            assert not any(m.rule.name == "logon_after_failure" for m in matches)
+
+            matches = matcher.match(
+                Event(self.NOW, self.SOURCE, {"event": "successful_logon", "User": "alice"})
+            )
+            assert [m.group_values for m in matches if m.rule.name == "logon_after_failure"] == [
+                {"user": "alice"}
+            ]
+
+    @pytest.mark.parametrize("name_first", [True, False], ids=["name-first", "id-first"])
+    def test_rule_listed_by_name_and_id(self, name_first):
+        """A rule can be listed by name and id with the same field, but not conflicting fields."""
+        failed_id = self.RULE_IDS[0]
+
+        def aliases(field_by_name: str, field_by_id: str) -> dict[str, str]:
+            entries = [("failed_logon", field_by_name), (failed_id, field_by_id)]
+            if not name_first:
+                entries.reverse()
+            return dict(entries + [("successful_logon", "User")])
+
+        same = self._collection(
+            ["failed_logon", "successful_logon"], aliases("TargetUserName", "TargetUserName")
+        )
+        with SigmaMatcher(same) as matcher:
+            matcher.match(
+                Event(self.NOW, self.SOURCE, {"event": "failed_logon", "TargetUserName": "alice"})
+            )
+            matches = matcher.match(
+                Event(self.NOW, self.SOURCE, {"event": "successful_logon", "User": "alice"})
+            )
+            assert [m.group_values for m in matches if m.rule.name == "logon_after_failure"] == [
+                {"user": "alice"}
+            ]
+
+        conflict = self._collection(
+            ["failed_logon", "successful_logon"], aliases("TargetUserName", "SubjectUserName")
+        )
+        with SigmaMatcher(conflict) as matcher:
+            with pytest.raises(
+                SigmaCorrelationRuleError,
+                match="Alias 'user' has different fields for the same rule 'failed_logon': SubjectUserName, TargetUserName",
+            ):
+                matcher.match(
+                    Event(
+                        self.NOW, self.SOURCE, {"event": "failed_logon", "TargetUserName": "alice"}
+                    )
+                )
+
+    def test_conflicting_fields_collected(self):
+        """Conflicting alias fields are collected as match errors in collect_errors mode."""
+        collection = self._collection(
+            ["failed_logon", "successful_logon"],
+            {
+                "failed_logon": "TargetUserName",
+                self.RULE_IDS[0]: "SubjectUserName",
+                "successful_logon": "User",
+            },
+        )
+        with SigmaMatcher(collection, collect_errors=True) as matcher:
+            matches = matcher.match(
+                Event(self.NOW, self.SOURCE, {"event": "failed_logon", "TargetUserName": "alice"})
+            )
+            assert [m.rule.name for m in matches] == ["failed_logon"]
+            assert len(matcher.errors) == 1
+            assert matcher.errors[0].rule.name == "logon_after_failure"
+            assert matcher.errors[0].phase == "match"
+            assert isinstance(matcher.errors[0].error, SigmaCorrelationRuleError)
 
 
 _group_state_yaml = """

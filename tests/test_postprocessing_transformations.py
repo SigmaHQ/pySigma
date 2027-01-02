@@ -15,7 +15,9 @@ from sigma.processing.postprocessing import (
 from sigma.rule import SigmaRule
 from .test_processing_transformations import dummy_pipeline, sigma_rule
 
-_ALLOW_VARS_POLICY = SigmaPolicy(regex_engine=RE2RegexEngine(), allow_template_vars=True)
+_ALLOW_VARS_POLICY = SigmaPolicy(
+    regex_engine=RE2RegexEngine(), allow_template_vars=True, allow_jinja_templates=True
+)
 
 
 def test_embed_query_transformation(dummy_pipeline, sigma_rule):
@@ -84,7 +86,10 @@ def test_query_templates_track_applied_items(sigma_rule, template_type, template
             ],
         },
     ]
-    postprocessing_items = [QueryPostprocessingItem.from_dict(item) for item in items]
+    policy = SigmaPolicy(allow_jinja_templates=True)
+    postprocessing_items = [
+        QueryPostprocessingItem.from_dict(item, policy=policy) for item in items
+    ]
     if nested:
         postprocessing_items = [
             QueryPostprocessingItem(NestedQueryPostprocessingTransformation(postprocessing_items))

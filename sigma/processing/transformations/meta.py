@@ -63,6 +63,7 @@ class NestedProcessingTransformation(PreprocessingTransformation):
             # Nested pipelines of nested items are attached before the enclosing pipeline gets
             # its policy, so refresh it here: apply() runs from the outermost pipeline inwards.
             self._nested_pipeline.policy = self._pipeline.policy
+            self._nested_pipeline._regex_work_parent = self._pipeline
         self._nested_pipeline.apply(rule)
         if self._pipeline is None:
             raise SigmaConfigurationError("Nested pipeline has not enclosing pipeline.")

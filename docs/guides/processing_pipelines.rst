@@ -690,6 +690,21 @@ Finalizers operate on the complete list of generated queries.
 Templates
 ^^^^^^^^^
 
+Jinja2 templates (``template``) in pipelines that are loaded from YAML or dictionaries must be
+enabled with ``allow_jinja_templates=True`` in the policy that is passed to the loader or to the
+``ProcessingPipelineResolver``, see :doc:`sigma_policy`. Without it, loading such a pipeline fails
+with a ``SigmaSecurityError``. ``simple_template`` and template objects that are created by Python
+code don't need it:
+
+.. code-block:: python
+
+   from sigma.policy import SigmaPolicy
+   from sigma.processing.pipeline import ProcessingPipeline
+
+   pipeline = ProcessingPipeline.from_yaml(
+       yaml_text, policy=SigmaPolicy(allow_jinja_templates=True)
+   )
+
 Templates only get plain data: strings, numbers, dates, UUIDs, lists, sets and dictionaries. They
 have no access to the Python objects of pySigma, so methods like ``rule.to_dict()`` are not
 available. Changes that a template makes to the data don't affect the rule or the pipeline. The
@@ -738,6 +753,27 @@ trusted source than the ``vars`` file:
 * Exported values are converted into plain data in the same way as the variables above.
 * Modules and classes can't be exported and cause a ``SigmaSecurityError``. Export a function that
   returns the required data instead.
+
+The resources that a ``template`` consumes are limited, so that a template from a pipeline can't
+block the conversion or exhaust the memory:
+
+* Nothing is evaluated when the pipeline is loaded, also not constant expressions.
+* One rendering may execute at most ``max_template_operations`` operations of the policy (see
+  :doc:`sigma_policy`). Loop iterations, calls, filters, tests and operators are counted, the
+  processing of long lists and strings with a higher weight.
+* One rendering may create at most ten times the characters its result is allowed to have
+  (``max_query_size`` for postprocessing, ``max_output_size`` for finalizers), as output and in
+  intermediate values.
+* Integers are limited to 16,384 bits, the widths and precisions of format specifications to
+  ``max_format_spec_number`` and the indentation of the ``tojson`` filter to ``max_json_indent``.
+  A variable width like in ``'%*d'`` is not allowed.
+* The ``lipsum`` function of Jinja2 is not available.
+
+A template that exceeds a limit fails with a ``SigmaTransformationError`` or
+``SigmaConfigurationError``. These limits make it much harder to misuse a template, but they are
+not a complete protection against a template that is written to waste resources. This is one of
+the reasons why templates must be enabled in the policy. Don't enable them for pipelines from
+sources that you don't trust at all.
 
 Complete YAML Example
 ---------------------
@@ -872,8 +908,8 @@ This pipeline selects ``one.example`` as the replacement for ``%myvar%``:
          kind: '^domain$'
 
 External-source access still requires an explicit policy with
-``allow_external_sources=True`` or ``PYSIGMA_ALLOW_EXTERNAL_SOURCES=1``;
-see :doc:`sigma_policy`. The example URL is illustrative, not a live feed.
+``allow_external_sources=True`` (or ``allow_http_sources=True`` for HTTP sources only) or
+``PYSIGMA_ALLOW_EXTERNAL_SOURCES=1``; see :doc:`sigma_policy`. The example URL is illustrative, not a live feed.
 
 ``csv_filters`` requires ``format: csv`` and ``csv_has_header: true`` (the default).
 ``csv_column`` can still be a header name or a zero-based integer index. Missing
@@ -902,3 +938,8 @@ Additionally, the backend automatically sets these pipeline variables:
 * ``backend``: Name of the current backend.
 * ``output_format``: Current output format.
 * ``backend_<option>``: Backend options passed by the user.
+
+These variables are not available to rules by default: the ``value_placeholders`` transformation
+only replaces a placeholder like ``%backend_<option>%`` if its name is listed in the ``include``
+parameter of the transformation. Otherwise a rule could read backend options, which might contain
+sensitive values, by simply using the placeholder.

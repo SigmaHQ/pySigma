@@ -1,8 +1,11 @@
 import pytest
 from sigma.exceptions import (
+    SigmaConfigurationError,
     SigmaPipelineNotAllowedForBackendError,
     SigmaPipelineNotFoundError,
+    SigmaSecurityError,
 )
+from sigma.policy import SigmaPolicy
 from sigma.processing.resolver import ProcessingPipelineResolver
 from sigma.processing.pipeline import ProcessingPipeline, ProcessingItem
 from sigma.processing.transformations import (
@@ -279,3 +282,35 @@ def test_resolve_directory_path_form_same_name_as_identifier(
     assert processing_pipeline_resolver.resolve(["./pipeline-1"]).items == [
         ProcessingItem(AddFieldnamePrefixTransformation("dir."), identifier="from-directory"),
     ]
+
+
+def test_resolve_file_with_invalid_definition(tmp_path):
+    """An error in a pipeline file must not be reported as missing pipeline file."""
+    pipeline_file = tmp_path / "pipeline.yml"
+    pipeline_file.write_text(
+        "postprocessing:\n  - type: template\n    path: " + str(tmp_path) + "\n"
+        "    template: missing.j2\n"
+    )
+    resolver = ProcessingPipelineResolver(policy=SigmaPolicy(allow_jinja_templates=True))
+    with pytest.raises(SigmaConfigurationError, match="missing.j2"):
+        resolver.resolve_pipeline(str(pipeline_file))
+
+
+def test_resolve_file_with_policy(tmp_path):
+    """Pipeline files are loaded with the policy of the resolver."""
+    pipeline_file = tmp_path / "pipeline.yml"
+    pipeline_file.write_text("postprocessing:\n  - type: template\n    template: '{{ query }}'\n")
+    with pytest.raises(SigmaSecurityError, match="allow_jinja_templates"):
+        ProcessingPipelineResolver().resolve_pipeline(str(pipeline_file))
+    with pytest.raises(SigmaSecurityError, match="allow_jinja_templates"):
+        ProcessingPipelineResolver().resolve([str(pipeline_file)])
+
+    policy = SigmaPolicy(allow_jinja_templates=True)
+    resolver = ProcessingPipelineResolver(policy=policy)
+    assert resolver.resolve_pipeline(str(pipeline_file)).policy.allow_jinja_templates is True
+    assert len(resolver.resolve([str(pipeline_file)]).postprocessing_items) == 1
+
+
+def test_resolve_missing_file():
+    with pytest.raises(SigmaPipelineNotFoundError):
+        ProcessingPipelineResolver().resolve_pipeline("does/not/exist.yml")

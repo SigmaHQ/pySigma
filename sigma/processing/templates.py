@@ -15,8 +15,14 @@ from jinja2.runtime import Context, Undefined
 
 from sigma.exceptions import (
     SigmaConfigurationError,
+    SigmaError,
     SigmaSecurityError,
     SigmaTransformationError,
+)
+from sigma.processing.template_sandbox import (
+    CHARACTER_BUDGET_FACTOR,
+    LimitedSandboxedEnvironment,
+    TemplateBudget,
 )
 
 if TYPE_CHECKING:
@@ -105,20 +111,60 @@ def _export_to_template(name: str, value: Any) -> Any:
     return call
 
 
+def _hidden_path_component(path: str, base: str) -> str | None:
+    """Return the first component of *path* below the directory *base* that is hidden, i.e. its
+    name begins with a dot, or None if there is none."""
+    for component in os.path.relpath(path, base).split(os.sep):
+        if component.startswith(".") and component not in (".", ".."):
+            return component
+    return None
+
+
 class _ConfinedFileSystemLoader(FileSystemLoader):
     """File system loader that refuses templates that resolve (e.g. via symbolic links) to a
-    location outside of the search path."""
+    location outside of the search path, and hidden files and files in hidden directories below
+    the search path (e.g. ``.env`` or ``.git/config``). A template file is rendered into the
+    output, so a pipeline must not be able to choose such files as its template."""
 
     def get_source(
         self, environment: Environment, template: str
     ) -> tuple[str, str, Callable[[], bool]]:
         source, filename, uptodate = super().get_source(environment, template)
         real_filename = os.path.realpath(filename)
-        if not any(
-            real_filename.startswith(os.path.realpath(base) + os.sep) for base in self.searchpath
-        ):
-            raise TemplateNotFound(template)
+        bases = [
+            base
+            for base in map(os.path.realpath, self.searchpath)
+            if real_filename.startswith(base + os.sep)
+        ]
+        if not bases:
+            raise TemplateNotFound(
+                template, f"Template '{template}' is outside of the template directory."
+            )
+        if all(_hidden_path_component(real_filename, base) for base in bases):
+            raise TemplateNotFound(
+                template,
+                f"Template '{template}' is a hidden file or in a hidden directory, which is "
+                "not allowed.",
+            )
         return source, filename, uptodate
+
+
+def check_jinja_templates_allowed(policy: "SigmaPolicy | None") -> None:
+    """
+    Raise a SigmaSecurityError if *policy* (default: the global default policy) doesn't allow
+    Jinja2 templates in processing pipeline definitions. Called when a ``template`` query
+    postprocessing item or finalizer is loaded from YAML or a dictionary. Template objects that
+    are created by Python code are not restricted.
+    """
+    import sigma.policy
+
+    if (policy or sigma.policy.default_policy).allow_jinja_templates is not True:
+        raise SigmaSecurityError(
+            "Jinja2 templates in processing pipeline definitions are disabled by default for "
+            "security reasons: a template can read the data of rules and the pipeline, render "
+            "files from the template path and consume considerable resources. To enable them, "
+            "set allow_jinja_templates=True in the SigmaPolicy used for the pipeline."
+        )
 
 
 class _SigmaSimpleTemplateFormatter(SandboxedFormatter):
@@ -174,6 +220,10 @@ def format_simple_template(
         raise SigmaSecurityError(f"Access denied in simple template: {e}") from e
     except UndefinedError as e:
         raise SigmaConfigurationError(f"Undefined value in simple template: {e}") from e
+    except SigmaError:
+        raise
+    except (ValueError, LookupError, TypeError) as e:  # invalid format string or unknown field
+        raise SigmaConfigurationError(f"Invalid simple template: {e}") from e
 
 
 @dataclass
@@ -194,10 +244,22 @@ class TemplateBase:
     of) one of the listed base directories. If ``vars_allowed_paths`` is ``None`` no path
     restriction is applied.
 
+    Templates in pipelines that are loaded from YAML or dictionaries must be enabled with
+    ``SigmaPolicy.allow_jinja_templates``, otherwise loading such a pipeline fails with a
+    ``SigmaSecurityError``. Template objects created by Python code don't need this.
+
     Templates are rendered by :meth:`render_template`, which passes only plain data to the
     template, see :func:`sigma.processing.template_data.to_template_data`. Live pySigma objects
     are never accessible from a template. In addition, templates are rendered in the Jinja2
     sandbox, which denies the access to internal attributes of the data.
+
+    The resources a template consumes are limited, see
+    :mod:`sigma.processing.template_sandbox`: one rendering may execute at most
+    ``SigmaPolicy.max_template_operations`` operations and create at most ten times the
+    characters that its result is allowed to have (``max_query_size`` or ``max_output_size`` of
+    the policy). Nothing is evaluated when the template is loaded. These limits mitigate
+    templates that consume excessive CPU time or memory, but they are not a complete protection.
+    The ``lipsum`` function of Jinja2 is not available.
 
     The exports of an opted-in vars file are restricted in the same way: templates can call
     exported functions, but get only plain data as their result. The functions get copies of the
@@ -208,7 +270,10 @@ class TemplateBase:
     dictionaries unless ``SigmaPolicy.allow_external_sources`` is enabled), the template
     directory *path* must resolve to a location below one of ``vars_allowed_paths`` (by
     default the directory of the pipeline file), and template files resolving outside of it
-    (e.g. via symbolic links) are refused.
+    (e.g. via symbolic links) are refused. Hidden files and directories (names that begin with a
+    dot, e.g. ``.env`` or ``.git``) are refused as template directory and as template file.
+    Apart from that, a pipeline can render each file below the allowed directories as a template
+    into its output, so these directories shouldn't contain confidential files.
 
     Example Python vars file:
         def format_price(amount, currency='€'):
@@ -227,7 +292,7 @@ class TemplateBase:
     restrict_template_path: bool = False
 
     def __post_init__(self) -> None:
-        env = SandboxedEnvironment(autoescape=self.autoescape)
+        env = LimitedSandboxedEnvironment(autoescape=self.autoescape)
         if self.path is None:
             self.j2template = env.from_string(self.template)
         else:
@@ -252,13 +317,53 @@ class TemplateBase:
                 {name: _export_to_template(name, value) for name, value in custom_vars.items()}
             )
 
+    def _template_policy(self) -> "SigmaPolicy":
+        """Policy that limits the rendering: the one of the pipeline, else the own one or the
+        global default."""
+        from sigma.policy import default_policy
+
+        pipeline = getattr(self, "_pipeline", None)
+        if pipeline is not None:
+            policy: "SigmaPolicy" = pipeline.resolve_policy()
+            return policy
+        return self.policy or default_policy
+
+    def _template_size_limit(self, policy: "SigmaPolicy") -> int | None:
+        """Size limit of the result of the template. Overridden by the classes that know what
+        the template is used for."""
+        return policy.max_output_size
+
     def render_template(self, **variables: Any) -> str:
         """Render the template with *variables* converted into plain data."""
         from sigma.processing.template_data import to_template_data
 
-        return self.j2template.render(
-            {name: to_template_data(value) for name, value in variables.items()}
+        policy = self._template_policy()
+        size_limit = self._template_size_limit(policy)
+        template_environment = self.j2template.environment
+        environment = (
+            template_environment
+            if isinstance(template_environment, LimitedSandboxedEnvironment)
+            else None
         )
+        if environment is not None:
+            previous_budget = environment.budget
+            environment.budget = TemplateBudget(
+                max_operations=policy.max_template_operations,
+                max_characters=(
+                    None if size_limit is None else size_limit * CHARACTER_BUDGET_FACTOR
+                ),
+                max_format_spec_number=policy.max_format_spec_number,
+                max_json_indent=policy.max_json_indent,
+            )
+        try:
+            return self.j2template.render(
+                {name: to_template_data(value) for name, value in variables.items()}
+            )
+        except RecursionError as e:
+            raise SigmaTransformationError("Template exceeds the maximum recursion depth.") from e
+        finally:
+            if environment is not None:
+                environment.budget = previous_budget
 
     def _check_template_path(self, path: str) -> None:
         """Template directories from untrusted pipeline definitions must reside below one of the
@@ -271,14 +376,20 @@ class TemplateBase:
                 "known. Load the pipeline with source_path or policy.vars_allowed_paths, or pass "
                 "a policy with allow_external_sources=True to allow arbitrary template directories."
             )
-        if not any(
-            real_path == os.path.realpath(base)
-            or real_path.startswith(os.path.realpath(base) + os.sep)
-            for base in vars_allowed_paths
-        ):
+        real_bases = [os.path.realpath(base) for base in vars_allowed_paths]
+        matching_bases = [
+            base for base in real_bases if real_path == base or real_path.startswith(base + os.sep)
+        ]
+        if not matching_bases:
             raise SigmaSecurityError(
                 f"Template path '{real_path}' is outside the allowed base directories: "
-                f"{', '.join(os.path.realpath(p) for p in vars_allowed_paths)}"
+                f"{', '.join(real_bases)}"
+            )
+        hidden = [_hidden_path_component(real_path, base) for base in matching_bases]
+        if all(hidden):
+            raise SigmaSecurityError(
+                f"Template path '{real_path}' is not allowed because '{hidden[0]}' is a hidden "
+                "directory."
             )
 
     def _vars_execution_allowed(self) -> bool:

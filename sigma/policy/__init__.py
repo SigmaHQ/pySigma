@@ -45,8 +45,20 @@ class SigmaPolicy:
     value, *max_windash_dashes* the dashes that the ``windash`` modifier expands in one value,
     *max_json_indent* the indentation of the ``json`` finalizer, *max_format_spec_number* the
     widths and precisions in simple templates and query expressions and
-    *max_external_response_size* the bytes loaded from an HTTP endpoint or a command. ``None``
-    disables a limit.
+    *max_external_response_size* the bytes loaded from a file, an HTTP endpoint or a command.
+    *max_regex_work* limits the work that the regular expressions of a processing pipeline spend
+    on one rule and its queries, counted as searched characters multiplied by the size of the
+    compiled pattern. *max_template_operations* limits the operations (loop iterations, calls,
+    filters, operators) that one rendering of a Jinja2 template may execute. ``None`` disables a
+    limit.
+
+    *allow_jinja_templates* enables Jinja2 templates (``template`` query postprocessing and
+    finalizer) in processing pipelines that are loaded from YAML or dictionaries.
+
+    *allow_external_sources* enables all placeholder transformations that load data from
+    external sources and lifts the restriction of template paths. *allow_file_sources*,
+    *allow_http_sources* and *allow_command_sources* enable only the transformations that read
+    local files, request HTTP endpoints or run commands.
     """
 
     regex_engine: RegexEngine = field(default_factory=RE2RegexEngine)
@@ -72,6 +84,12 @@ class SigmaPolicy:
     max_json_indent: int | None = 16
     max_format_spec_number: int | None = 1000
     max_external_response_size: int | None = 10 * 1024 * 1024
+    max_regex_work: int | None = 500_000_000
+    max_template_operations: int | None = 10_000_000
+    allow_file_sources: bool = False
+    allow_http_sources: bool = False
+    allow_command_sources: bool = False
+    allow_jinja_templates: bool = False
 
     #: Names of the numeric limit fields. If two policies are combined, the stricter (smaller)
     #: value of each of these fields is used, see with_stricter_limits. Add new limit fields here.
@@ -94,6 +112,8 @@ class SigmaPolicy:
         "max_json_indent",
         "max_format_spec_number",
         "max_external_response_size",
+        "max_regex_work",
+        "max_template_operations",
     )
 
     def with_stricter_limits(self, other: SigmaPolicy) -> SigmaPolicy:

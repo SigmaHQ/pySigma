@@ -541,8 +541,139 @@ class TestSecurityFlag:
         values = t._get_values()
         assert "value1" in values
 
+    @staticmethod
+    def _transformation(kind, policy):
+        if kind == "file":
+            return FilePlaceholderTransformation(path=PLAINTEXT_FILE, policy=policy)
+        elif kind == "http":
+            return HTTPPlaceholderTransformation(url="http://example.com/", policy=policy)
+        else:
+            return CommandPlaceholderTransformation(cmd="test", policy=policy)
+
+    @staticmethod
+    def _values(transformation):
+        with (
+            patch("requests.request", return_value=_streaming_response(b"value1\n")),
+            patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="value1\n")),
+        ):
+            return transformation._get_values()
+
+    @pytest.mark.parametrize("enabled", ["file", "http", "command"])
+    @pytest.mark.parametrize("kind", ["file", "http", "command"])
+    def test_allowed_by_kind(self, kind, enabled):
+        policy = SigmaPolicy(**{f"allow_{enabled}_sources": True})
+        transformation = self._transformation(kind, policy)
+        if kind == enabled:
+            assert "value1" in self._values(transformation)
+        else:
+            with pytest.raises(SigmaSecurityError, match=f"allow_{kind}_sources=True"):
+                self._values(transformation)
+
+    @pytest.mark.parametrize("kind", ["file", "http", "command"])
+    def test_all_kinds_allowed_by_external_sources(self, kind):
+        transformation = self._transformation(kind, _ALLOW_EXTERNAL_POLICY)
+        assert "value1" in self._values(transformation)
+
+    @pytest.mark.parametrize("kind", ["file", "http", "command"])
+    def test_kind_setting_must_be_true(self, kind):
+        # Only the boolean value enables a source, not any other truthy value.
+        policy = SigmaPolicy(**{f"allow_{kind}_sources": "no"})
+        with pytest.raises(SigmaSecurityError, match="disabled by default"):
+            self._values(self._transformation(kind, policy))
+
+    @pytest.mark.parametrize("kind", ["file", "http", "command"])
+    def test_pipeline_from_yaml_with_kind(self, kind):
+        parameters = {
+            "file": f"path: {json.dumps(PLAINTEXT_FILE)}",
+            "http": "url: http://example.com/",
+            "command": "cmd: test",
+        }
+        pipeline_yaml = f"""
+            transformations:
+              - type: {kind}_placeholders
+                {parameters[kind]}
+        """
+        rule_yaml = """
+            title: Test
+            status: test
+            logsource:
+                category: test
+            detection:
+                sel:
+                    field|expand: "%var%"
+                condition: sel
+        """
+
+        def convert(policy):
+            backend = TextQueryTestBackend(
+                ProcessingPipeline.from_yaml(pipeline_yaml, policy=policy)
+            )
+            with (
+                patch("requests.request", return_value=_streaming_response(b"value1\n")),
+                patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="value1\n")),
+            ):
+                return backend.convert(SigmaCollection.from_yaml(rule_yaml))
+
+        assert "value1" in convert(SigmaPolicy(**{f"allow_{kind}_sources": True}))[0]
+        with pytest.raises(SigmaSecurityError, match=f"allow_{kind}_sources=True"):
+            convert(SigmaPolicy())
+
+    @pytest.mark.parametrize(
+        "setting", ["allow_file_sources", "allow_http_sources", "allow_command_sources"]
+    )
+    def test_pipelines_with_different_kinds_are_not_merged(self, setting):
+        from sigma.exceptions import SigmaPolicyError
+
+        with pytest.raises(SigmaPolicyError):
+            _ = ProcessingPipeline(policy=SigmaPolicy(**{setting: True})) + ProcessingPipeline(
+                policy=SigmaPolicy()
+            )
+
 
 class TestFilePlaceholderTransformation:
+    @pytest.mark.parametrize("size,accepted", [(99, True), (100, True), (101, False)])
+    def test_file_size_limit(self, tmp_path, size, accepted):
+        path = tmp_path / "values.txt"
+        path.write_text("x" * size)
+        policy = SigmaPolicy(allow_file_sources=True, max_external_response_size=100)
+        transformation = FilePlaceholderTransformation(path=str(path), policy=policy)
+        if accepted:
+            assert transformation._get_values() == ["x" * size]
+        else:
+            with pytest.raises(SigmaValueError, match=r"max_external_response_size \(100 bytes\)"):
+                transformation._get_values()
+
+    def test_file_size_limit_disabled(self, tmp_path):
+        path = tmp_path / "values.txt"
+        path.write_text("x" * 1000)
+        policy = SigmaPolicy(allow_file_sources=True, max_external_response_size=None)
+        transformation = FilePlaceholderTransformation(path=str(path), policy=policy)
+        assert transformation._get_values() == ["x" * 1000]
+
+    @pytest.mark.skipif(not os.path.exists("/dev/zero"), reason="needs /dev/zero")
+    def test_endless_file_is_not_read_completely(self):
+        policy = SigmaPolicy(allow_file_sources=True, max_external_response_size=1000)
+        transformation = FilePlaceholderTransformation(path="/dev/zero", policy=policy)
+        with pytest.raises(SigmaValueError, match="max_external_response_size"):
+            transformation._get_values()
+
+    def test_file_not_utf8(self, tmp_path):
+        path = tmp_path / "values.txt"
+        path.write_bytes(b"value\xff\n")
+        transformation = FilePlaceholderTransformation(
+            path=str(path), policy=_ALLOW_EXTERNAL_POLICY
+        )
+        with pytest.raises(SigmaValueError, match="not valid UTF-8"):
+            transformation._get_values()
+
+    def test_file_line_endings(self, tmp_path):
+        path = tmp_path / "values.csv"
+        path.write_bytes(b'name,value\r\na,"multi\r\nline"\r\nb,2\r')
+        transformation = FilePlaceholderTransformation(
+            path=str(path), policy=_ALLOW_EXTERNAL_POLICY, format="csv", csv_column="value"
+        )
+        assert transformation._get_values() == ["multi\nline", "2"]
+
     def test_read_plaintext(self, dummy_pipeline):
         t = FilePlaceholderTransformation(path=PLAINTEXT_FILE, policy=_ALLOW_EXTERNAL_POLICY)
         t.set_pipeline(dummy_pipeline)

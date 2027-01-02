@@ -1197,3 +1197,16 @@ def test_compare_to_plain():
 def test_compare_string():
     with pytest.raises(SigmaTypeError, match="expects number"):
         SigmaCompareExpression(SigmaString("123"), CompareOperators.LTE).to_plain()
+
+
+def test_strings_merge_many_parts():
+    """Merging many short strings must not take quadratic time."""
+    s = SigmaString()
+    s.s = ["a"] * 200000 + [SpecialChars.WILDCARD_MULTI] + ["b", "", "c"] + [Placeholder("p")]
+    assert s._merge_strs().s == [
+        "a" * 200000,
+        SpecialChars.WILDCARD_MULTI,
+        "bc",
+        Placeholder("p"),
+    ]
+    assert SigmaString()._merge_strs().s == []

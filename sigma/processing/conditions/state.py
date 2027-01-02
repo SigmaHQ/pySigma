@@ -49,22 +49,27 @@ class ProcessingStateConditionBase:
         except KeyError:
             return False
 
-        if self.op == "eq":
-            return bool(state_val == self.val)
-        elif self.op == "ne":
-            return bool(state_val != self.val)
-        elif self.op == "gte":
-            return bool(state_val >= self.val)
-        elif self.op == "gt":
-            return bool(state_val > self.val)
-        elif self.op == "lte":
-            return bool(state_val <= self.val)
-        elif self.op == "lt":
-            return bool(state_val < self.val)
-        else:
+        try:
+            if self.op == "eq":
+                return bool(state_val == self.val)
+            elif self.op == "ne":
+                return bool(state_val != self.val)
+            elif self.op == "gte":
+                return bool(state_val >= self.val)
+            elif self.op == "gt":
+                return bool(state_val > self.val)
+            elif self.op == "lte":
+                return bool(state_val <= self.val)
+            elif self.op == "lt":
+                return bool(state_val < self.val)
+        except TypeError as e:  # values of types that can't be compared, e.g. string and number
             raise SigmaConfigurationError(
-                f"Invalid operation '{self.op}' in rule state condition {str(self)}."
-            )
+                f"State value of key '{self.key}' can't be compared in rule state condition "
+                f"{str(self)}: {e}"
+            ) from e
+        raise SigmaConfigurationError(
+            f"Invalid operation '{self.op}' in rule state condition {str(self)}."
+        )
 
 
 @dataclass

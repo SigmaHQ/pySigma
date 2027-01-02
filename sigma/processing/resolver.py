@@ -6,8 +6,11 @@ from sigma.exceptions import (
     SigmaPipelineNotFoundError,
 )
 from sigma.processing.pipeline import ProcessingPipeline
-from typing import Iterable, cast, Callable
+from typing import Iterable, cast, Callable, TYPE_CHECKING
 from collections import namedtuple
+
+if TYPE_CHECKING:
+    from sigma.policy import SigmaPolicy
 
 
 @dataclass
@@ -21,11 +24,16 @@ class ProcessingPipelineResolver:
     priority value (lowest first) before merging, ensuring pipelines are applied in the
     intended order. This is different from simple addition (``+``), which concatenates
     pipelines without considering priorities.
+
+    Pipelines that are resolved from YAML files are loaded with *policy*, or with the global
+    default policy if none is given. Use it to enable what the default policy doesn't allow for
+    pipeline files, e.g. Jinja2 templates (``SigmaPolicy.allow_jinja_templates``).
     """
 
     pipelines: dict[str, ProcessingPipeline | Callable[[], ProcessingPipeline]] = field(
         default_factory=dict
     )
+    policy: "SigmaPolicy | None" = None
 
     def add_pipeline_class(self, pipeline: ProcessingPipeline) -> None:
         """Add named processing pipeline object to resolver. This pipeline can be resolved by the name."""
@@ -63,9 +71,13 @@ class ProcessingPipelineResolver:
         except KeyError:  # identifier not found, try it as path
             try:
                 with open(spec, "r", encoding="utf-8") as f:
-                    resolved_pipeline = ProcessingPipeline.from_yaml(f.read(), source_path=spec)
+                    pipeline_definition = f.read()
             except OSError as e:
-                raise SigmaPipelineNotFoundError(spec)
+                raise SigmaPipelineNotFoundError(spec) from e
+            # Errors in the pipeline definition must not be reported as missing pipeline file.
+            resolved_pipeline = ProcessingPipeline.from_yaml(
+                pipeline_definition, source_path=spec, policy=self.policy
+            )
 
         if target is not None and not (
             len(resolved_pipeline.allowed_backends) == 0

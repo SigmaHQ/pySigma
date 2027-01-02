@@ -184,3 +184,115 @@ def test_max_external_response_size(get_values: Any) -> None:
     assert get_values(external_policy(10), 200) == expected
     with pytest.raises(SigmaValueError, match=r"\(100 bytes\)"):
         get_values(external_policy(200), 100)
+
+
+def regex_pipeline(limit: int | None, items: list[dict[str, Any]]) -> ProcessingPipeline:
+    return ProcessingPipeline.from_dict(
+        {"transformations": items}, policy=SigmaPolicy(max_regex_work=limit)
+    )
+
+
+def work(pattern: str, string: str, min_size: int = 1) -> int:
+    """Work of one search of the string with the pattern."""
+    from sigma.policy import default_policy
+    from sigma.processing.regex import regex_work
+
+    return regex_work(default_policy.regex_engine.compile(pattern), string, min_size)
+
+
+REPLACE = {"type": "replace_string", "regex": "b", "replacement": "c"}
+REPLACE_WORK = work("b", "a" * 100, 250)
+
+
+def test_regex_work() -> None:
+    assert REPLACE_WORK == 100 * 250
+    assert work("b", "a" * 100) < REPLACE_WORK
+    assert work("b[bc]{500}d", "a" * 100) > REPLACE_WORK
+    assert work("b", "") == 0
+
+
+@pytest.mark.parametrize(
+    "item,single_work",
+    [
+        (REPLACE, REPLACE_WORK),
+        ({**REPLACE, "skip_special": True}, 2 * work("b", "a" * 100)),
+        ({"type": "extract_fields", "regex": "(?P<name>b)"}, work("(?P<name>b)", "a" * 100)),
+        (
+            {
+                "type": "case",
+                "detection_item_conditions": [
+                    {"type": "match_string", "cond": "any", "pattern": "b"}
+                ],
+            },
+            work("b", "a" * 100),
+        ),
+        ({"type": "nest", "items": [REPLACE]}, REPLACE_WORK),
+        ({"type": "nest", "items": [{"type": "nest", "items": [REPLACE]}]}, REPLACE_WORK),
+    ],
+    ids=["replace", "replace_skip_special", "extract_fields", "match_string", "nest", "nest_nest"],
+)
+def test_max_regex_work(item: dict[str, Any], single_work: int) -> None:
+    value = {"field": "a" * 100}
+    # Three items search the value three times, which exceeds a limit that allows two searches.
+    with pytest.raises(SigmaError, match="max_regex_work"):
+        convert(regex_pipeline(single_work * 2, [item] * 3), value)
+    convert(regex_pipeline(single_work * 3, [item] * 3), value)
+    convert(regex_pipeline(None, [item] * 3), value)
+
+
+def test_max_regex_work_include_fields() -> None:
+    item = {
+        "type": "field_name_prefix",
+        "prefix": "p_",
+        "field_name_conditions": [{"type": "include_fields", "fields": ["b"], "mode": "re"}],
+    }
+    with pytest.raises(SigmaError, match="max_regex_work"):
+        convert(regex_pipeline(50, [item]), {"a" * 100: "value"})
+    convert(regex_pipeline(500_000, [item]), {"a" * 100: "value"})
+
+
+def test_max_regex_work_counts_pattern_size() -> None:
+    large = {**REPLACE, "regex": "b[bc]{500}d"}
+    value = {"field": "a" * 100}
+    convert(regex_pipeline(REPLACE_WORK, [REPLACE]), value)
+    with pytest.raises(SigmaError, match="max_regex_work"):
+        convert(regex_pipeline(REPLACE_WORK, [large]), value)
+
+
+def test_max_regex_work_is_reset_for_each_rule() -> None:
+    pipeline = regex_pipeline(REPLACE_WORK, [REPLACE])
+    rules = SigmaCollection.from_dicts([rule({"field": "a" * 100}) for _ in range(10)])
+    assert len(TextQueryTestBackend(pipeline).convert(rules)) == 10
+
+
+def test_max_regex_work_postprocessing() -> None:
+    def pipeline(limit: int | None, nested: bool = False) -> ProcessingPipeline:
+        item: dict[str, Any] = {"type": "replace", "pattern": "b", "replacement": "c"}
+        if nested:
+            item = {"type": "nest", "items": [item]}
+        return ProcessingPipeline.from_dict(
+            {"postprocessing": [item] * 3}, policy=SigmaPolicy(max_regex_work=limit)
+        )
+
+    sigma_rule = SigmaRule.from_dict(rule({"field": "value"}))
+    query = "a" * 100
+    single_work = work("b", query)
+    for nested in (False, True):
+        with pytest.raises(SigmaError, match="max_regex_work"):
+            pipeline(single_work * 2, nested).postprocess_query(sigma_rule, query)
+        limited = pipeline(single_work * 3, nested)
+        # The work is counted per rule, also if the pipeline wasn't applied to the rule before.
+        for _ in range(3):
+            other_rule = SigmaRule.from_dict(rule({"field": "value"}))
+            assert limited.postprocess_query(other_rule, query) == query
+        with pytest.raises(SigmaError, match="max_regex_work"):
+            limited.postprocess_query(other_rule, query)
+        assert pipeline(None, nested).postprocess_query(sigma_rule, query) == query
+
+
+def test_regex_work_without_pipeline() -> None:
+    """A transformation that isn't part of a pipeline has no budget."""
+    from sigma.processing.transformations import ReplaceStringTransformation
+
+    transformation = ReplaceStringTransformation("b", "c")
+    assert transformation.apply_value("field", SigmaString("a" * 100)) == SigmaString("a" * 100)

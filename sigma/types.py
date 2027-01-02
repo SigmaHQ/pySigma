@@ -364,12 +364,20 @@ class SigmaString(SigmaType):
         """Merge consecutive plain strings in self.s."""
         if not self.s:
             return self
-        res: list[SigmaStringPartType] = [self.s[0]]
-        for item in self.s[1:]:
-            if isinstance(res[-1], str) and isinstance(item, str):
-                res[-1] += item
+        # Consecutive strings are collected and joined once. Appending them one by one to the
+        # previous string takes quadratic time for a long sequence of short strings.
+        res: list[SigmaStringPartType] = []
+        strs: list[str] = []
+        for item in self.s:
+            if isinstance(item, str):
+                strs.append(item)
             else:
+                if strs:
+                    res.append("".join(strs))
+                    strs = []
                 res.append(item)
+        if strs:
+            res.append("".join(strs))
         self.s = res
         return self
 

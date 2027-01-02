@@ -2,13 +2,14 @@ import dataclasses
 from copy import copy
 from sigma.conditions import ConditionOR
 from typing import (
+    Mapping,
     Optional,
     Union,
     Callable,
 )
 from dataclasses import dataclass, field
 from sigma.correlations import SigmaCorrelationRule
-from sigma.exceptions import SigmaProcessingItemError
+from sigma.exceptions import SigmaConfigurationError, SigmaProcessingItemError
 from sigma.processing.transformations.base import (
     FieldMappingTransformationBase,
     PreprocessingTransformation,
@@ -21,6 +22,21 @@ class FieldMappingTransformation(FieldMappingTransformationBase):
     """Map a field name to one or multiple different."""
 
     mapping: dict[str | None, str | list[str]]
+
+    def __post_init__(self) -> None:
+        containers = (Mapping, list, tuple, set)
+        if not isinstance(self.mapping, Mapping) or any(
+            isinstance(target, (Mapping, set))
+            or (
+                isinstance(target, (list, tuple))
+                and any(isinstance(name, containers) for name in target)
+            )
+            for target in self.mapping.values()
+        ):
+            raise SigmaConfigurationError(
+                "Field name mapping must be a mapping from field names to a field name or a "
+                "list of field names."
+            )
 
     def apply_field_name(self, field: str | None) -> None | str | list[str]:
         return self.mapping.get(field)

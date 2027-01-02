@@ -220,7 +220,7 @@ def test_pipeline_data():
             "postprocessing": [{"type": "template", "template": "{{ query }}"}],
             "finalizers": [{"type": "concat"}],
         },
-        policy=SigmaPolicy(regex_engine=RE2RegexEngine()),
+        policy=SigmaPolicy(regex_engine=RE2RegexEngine(), allow_jinja_templates=True),
     )
     pipeline.apply(SigmaRule.from_yaml("""
 title: Test

@@ -274,9 +274,37 @@ class ConditionNOT(ConditionExpression):
         return not self.condition.match_field_name(field_name)
 
 
+# Resolving and matching a condition expression calls itself for each level of the expression
+# tree, where a chain of operators like "a and b and c" adds one level per operator. Deeper
+# expressions are rejected when they are parsed instead of failing with a RecursionError later.
+MAX_CONDITION_EXPRESSION_DEPTH = 200
+
+
+def _check_expression_depth(expression: ConditionExpression, source: str) -> None:
+    """Raise SigmaPipelineConditionError if the expression tree is too deep."""
+    stack: list[tuple[ConditionExpression, int]] = [(expression, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > MAX_CONDITION_EXPRESSION_DEPTH:
+            raise SigmaPipelineConditionError(
+                "Condition expression is nested too deeply or chains too many operators "
+                f"(more than {MAX_CONDITION_EXPRESSION_DEPTH} levels)",
+                source if len(source) <= 100 else source[:100] + "...",
+            )
+        if isinstance(node, BinaryConditionOp):
+            stack.append((node.left, depth + 1))
+            stack.append((node.right, depth + 1))
+        elif isinstance(node, ConditionNOT):
+            stack.append((node.condition, depth + 1))
+
+
 def parse_condition_expression(
     condition_expression: str,
 ) -> ConditionExpression:
+    if not isinstance(condition_expression, str):
+        raise SigmaPipelineConditionError(
+            "Condition expression must be a string, not " + type(condition_expression).__name__
+        )
     identifier = Word(alphanums + "_-")
     identifier.set_parse_action(ConditionIdentifier.from_parsed)
     condition_parser = infix_notation(  # type: ignore[no-untyped-call]
@@ -295,4 +323,9 @@ def parse_condition_expression(
             condition_expression,
             e.column,
         )
+    except RecursionError:  # the parser calls itself for each nesting level
+        raise SigmaPipelineConditionError(
+            "Condition expression is nested too deeply to be parsed"
+        ) from None
+    _check_expression_depth(cast(ConditionExpression, parsed), condition_expression)
     return cast(ConditionExpression, parsed)

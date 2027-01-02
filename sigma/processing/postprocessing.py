@@ -13,6 +13,7 @@ from sigma.processing.transformations import Transformation
 from sigma.rule import SigmaRule
 
 if TYPE_CHECKING:
+    from sigma.policy import SigmaPolicy
     from sigma.policy.regex_engine import RegexEngine
     from sigma.processing.pipeline import QueryPostprocessingItem, ProcessingPipeline
 
@@ -58,6 +59,10 @@ class EmbedQueryTransformation(QueryPostprocessingTransformation):
     prefix: str = ""
     suffix: str = ""
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.prefix, str) or not isinstance(self.suffix, str):
+            raise SigmaConfigurationError("Query embedding prefix and suffix must be strings.")
+
     def apply(self, rule: SigmaRule | SigmaCorrelationRule, query: Any) -> Any:
         super().apply(rule, query)
         if isinstance(query, str):
@@ -83,6 +88,10 @@ class QuerySimpleTemplateTransformation(QueryPostprocessingTransformation):
     """
 
     template: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.template, str):
+            raise SigmaConfigurationError("Simple query template must be a string.")
 
     def apply(self, rule: SigmaRule | SigmaCorrelationRule, query: Any) -> Any:
         super().apply(rule, query)
@@ -115,6 +124,9 @@ class QueryTemplateTransformation(QueryPostprocessingTransformation, TemplateBas
     if *vars* is given, it should point to a Python file containing helper functions and variables
     to be made available in the Jinja2 template context. See TemplateBase for details on the format.
     """
+
+    def _template_size_limit(self, policy: "SigmaPolicy") -> int | None:
+        return policy.max_query_size
 
     def apply(self, rule: SigmaRule | SigmaCorrelationRule, query: Any) -> Any:
         super().apply(rule, query)
@@ -149,7 +161,14 @@ class EmbedQueryInJSONTransformation(QueryPostprocessingTransformation):
         return int(isinstance(v, str) and v == "%QUERY%")
 
     def __post_init__(self) -> None:
-        self.parsed_json = json.loads(self.json_template)
+        try:
+            self.parsed_json = json.loads(self.json_template)
+        except (TypeError, ValueError) as e:
+            raise SigmaConfigurationError(f"JSON template is invalid: {e}") from e
+        except RecursionError:
+            raise SigmaConfigurationError(
+                "JSON template is nested too deeply to be parsed"
+            ) from None
         self.placeholder_count = self._count_placeholders(self.parsed_json)
 
     def apply(self, rule: SigmaRule | SigmaCorrelationRule, query: Any) -> Any:
@@ -202,7 +221,7 @@ class ReplaceQueryTransformation(QueryPostprocessingTransformation):
                 )
             return replacement
 
-        return self.compile_regex(self.pattern).sub(replace, query)
+        return self.regex_sub(self.pattern, replace, query)
 
 
 @dataclass
@@ -236,6 +255,7 @@ class NestedQueryPostprocessingTransformation(QueryPostprocessingTransformation)
         super().apply(rule, query)
         if self._pipeline is not None:  # nested items are subject to the policy of the pipeline
             self._nested_pipeline.policy = self._pipeline.policy
+            self._nested_pipeline._regex_work_parent = self._pipeline
         query = self._nested_pipeline.postprocess_query(rule, query)
         if self._pipeline is not None:
             self._pipeline.applied_ids.update(self._nested_pipeline.applied_ids)

@@ -460,6 +460,8 @@ ALL_LIMITS = (
         "max_json_indent",
         "max_format_spec_number",
         "max_external_response_size",
+        "max_regex_work",
+        "max_template_operations",
     )
 )
 
@@ -565,7 +567,7 @@ def test_policy_new_fields_keep_positional_arguments() -> None:
 
 def test_policy_limit_fields() -> None:
     assert SigmaPolicy.limit_fields == ALL_LIMITS
-    assert len(set(SigmaPolicy.limit_fields)) == 18
+    assert len(set(SigmaPolicy.limit_fields)) == 20
 
 
 @pytest.mark.parametrize(

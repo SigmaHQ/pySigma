@@ -125,9 +125,28 @@ class WildcardPlaceholderTransformation(BasePlaceholderTransformation):
 class ValueListPlaceholderTransformation(BasePlaceholderTransformation):
     """
     Replaces placeholders with values contained in variables defined in the configuration.
+
+    The variables that a backend sets itself (``backend``, ``output_format`` and the backend
+    options as ``backend_<option>``) are only used as replacement if they are named in the
+    include parameter. Backend options can contain values like credentials or internal names,
+    and without this restriction a rule could read them by using the respective placeholder.
     """
 
+    backend_variables: ClassVar[frozenset[str]] = frozenset({"backend", "output_format"})
+    backend_variable_prefix: ClassVar[str] = "backend_"
+
+    def is_backend_variable(self, name: str) -> bool:
+        """Check if a variable with this name is set by the backend and not by a pipeline."""
+        return name in self.backend_variables or name.startswith(self.backend_variable_prefix)
+
     def placeholder_replacements(self, p: Placeholder) -> Iterable[SigmaString]:
+        if self.is_backend_variable(p.name) and p.name not in (self.include or ()):
+            raise SigmaValueError(
+                f"Placeholder '{ p.name }' refers to a variable that is set by the backend. It is "
+                "only replaced if the placeholder transformation names it in the include "
+                "parameter."
+            )
+
         try:
             if self._pipeline is None:
                 raise SigmaValueError("No pipeline available for placeholder replacement.")

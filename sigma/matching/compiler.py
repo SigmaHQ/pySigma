@@ -60,10 +60,20 @@ class MatchCompiler:
     evaluated correctly don't silently cause false negatives.
     """
 
-    def __init__(self, policy: "SigmaPolicy | None" = None) -> None:
+    def __init__(
+        self, policy: "SigmaPolicy | None" = None, max_regex_size_per_rule: int | None = None
+    ) -> None:
+        """
+        Args:
+            policy: Sigma policy with the regular expression engine.
+            max_regex_size_per_rule: maximum total size of the regular expressions of a rule
+                in instructions of their compiled programs, see :meth:`_count_regex`. None
+                (the default) means no limit.
+        """
         import sigma.policy as _policy
 
         self.policy: "SigmaPolicy" = policy or _policy.default_policy
+        self.max_regex_size_per_rule = max_regex_size_per_rule
         # Compiled patterns. Rules can use the same pattern many times, e.g. with YAML aliases.
         self._patterns: dict[tuple[str, int], RegexPattern] = {}
 
@@ -88,6 +98,34 @@ class MatchCompiler:
             raise SigmaRegularExpressionError(
                 f"Regular expression '{pattern}' is invalid: {error}"
             ) from error
+
+    def _count_regex(self, closures: dict[str, Any], pattern: "RegexPattern") -> None:
+        """Count the size of a compiled pattern against ``max_regex_size_per_rule``.
+
+        A regex engine that doesn't backtrack still needs time in proportion to the length of
+        the searched text multiplied by the size of the compiled pattern in the worst case,
+        which counted repetitions and many wildcards make large with a short rule. The size is
+        the number of instructions of the compiled program (``programsize`` of RE2 patterns).
+        Patterns of engines that don't report it aren't counted. A pattern that a rule uses
+        multiple times counts once.
+
+        Raises:
+            SigmaRegularExpressionError: if the patterns of the rule exceed the limit.
+        """
+        size = getattr(pattern, "programsize", None)
+        counted: set[int] = closures["_regex_counted"]
+        if not isinstance(size, int) or id(pattern) in counted:
+            return
+        counted.add(id(pattern))
+        closures["_regex_size"][0] += size
+        total: int = closures["_regex_size"][0]
+        limit = self.max_regex_size_per_rule
+        if limit is not None and total > limit:
+            raise SigmaRegularExpressionError(
+                "The regular expressions and wildcard strings of the rule have a total size of "
+                f"{total} instructions, more than the limit of {limit} "
+                "(max_regex_size_per_rule). Matching them can take very long."
+            )
 
     def compile_rule(self, rule: SigmaRule) -> CompiledMatcher:
         """Compile a SigmaRule's conditions into a single callable matcher.
@@ -128,9 +166,15 @@ class MatchCompiler:
         # A rule can have multiple conditions (one per condition string).
         # They are OR-linked by default in pySigma.
         conditions = rule.detection.parsed_condition
-        # Entries with a list or bool as value collect information while the rule is compiled and
-        # are removed before the closures become the namespace of the generated code.
-        closures: dict[str, Any] = {"_wrapped": [], "_predicates": [], "_uses_raw": False}
+        # Entries with a list, set or bool as value collect information while the rule is compiled
+        # and are removed before the closures become the namespace of the generated code.
+        closures: dict[str, Any] = {
+            "_wrapped": [],
+            "_predicates": [],
+            "_uses_raw": False,
+            "_regex_counted": set(),
+            "_regex_size": [0],
+        }
         parts: list[str] = []
 
         for cond in conditions:
@@ -156,6 +200,7 @@ class MatchCompiler:
         # each predicate would need memory that grows with the square of the number of values.
         predicates = closures.pop("_predicates")
         uses_raw = closures.pop("_uses_raw")
+        del closures["_regex_counted"], closures["_regex_size"]
         func_code = "".join(
             f"def {name}(data):\n    return {expression}\n" for name, expression in predicates
         ) + (
@@ -289,6 +334,7 @@ class MatchCompiler:
             for flag in value.flags:
                 flags |= value.sigma_to_python_flags[flag]
             closures[var_name] = self._compile_regex(str(value.regexp), flags)
+            self._count_regex(closures, closures[var_name])
             closures["_search"] = _search
             return _present(field_name, f"_search({var_name}, data[{field_name!r}])")
 
@@ -341,6 +387,8 @@ class MatchCompiler:
             flags = re.DOTALL if case_sensitive else re.DOTALL | re.IGNORECASE
             var_name = f"_pat_{len(closures)}"
             closures[var_name] = self._compile_regex(regex_str, flags)
+            if not _is_literal(value):
+                self._count_regex(closures, closures[var_name])
             # fullmatch, because "$" also matches before a trailing newline in Python's re
             closures["_search"] = _search
             return _present(field_name, f"_search({var_name}, data[{field_name!r}], True)")
@@ -439,6 +487,8 @@ class MatchCompiler:
                 var_name = f"_kw_{len(closures)}"
                 flags: int = re.DOTALL if case_sensitive else re.IGNORECASE | re.DOTALL
                 closures[var_name] = self._compile_regex(regex_str, flags)
+                if not _is_literal(value):
+                    self._count_regex(closures, closures[var_name])
                 closures["_search"] = _search
                 return f"_search({var_name}, raw or '')"
         elif isinstance(value, SigmaRegularExpression):
@@ -447,6 +497,7 @@ class MatchCompiler:
             for flag in value.flags:
                 flags |= value.sigma_to_python_flags[flag]
             closures[var_name] = self._compile_regex(str(value.regexp), flags)
+            self._count_regex(closures, closures[var_name])
             closures["_search"] = _search
             return f"_search({var_name}, raw or '')"
         elif isinstance(value, SigmaExpansion):
@@ -471,6 +522,19 @@ _COMPARE_OPERATORS: dict[CompareOperators, Callable[[Any, Any], bool]] = {
     CompareOperators.GTE: operator.ge,
     CompareOperators.NEQ: operator.ne,
 }
+
+
+def _is_literal(value: SigmaString) -> bool:
+    """Return if a string has no wildcards except a ``*`` at its start and at its end.
+
+    The pattern of such a string searches a fixed text. A regex engine that doesn't backtrack
+    matches it fast, whatever the searched text is.
+    """
+    last = len(value.s) - 1
+    return all(
+        isinstance(part, str) or (part == SpecialChars.WILDCARD_MULTI and index in (0, last))
+        for index, part in enumerate(value.s)
+    )
 
 
 def _add_variants(closures: dict[str, Any], nested: str, flat: str) -> str:

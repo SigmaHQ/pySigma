@@ -7,12 +7,13 @@ import types
 from typing import ClassVar, Any, Iterable, cast, Union, get_type_hints, TYPE_CHECKING
 from dataclasses import dataclass, field, replace
 from sigma.conditions import ConditionAND, ConditionOR
-from sigma.modifiers import SigmaBase64OffsetModifier
+from sigma.modifiers import SigmaBase64OffsetModifier, SigmaFieldReferenceModifier
 from sigma.correlations import SigmaCorrelationCondition, SigmaCorrelationRule
 from sigma.processing.regex import ProcessingRegularExpressionMixin
 from sigma.rule import SigmaRule, SigmaDetection, SigmaDetectionItem
 from sigma.exceptions import (
     SigmaConfigurationError,
+    SigmaError,
     SigmaTransformationError,
 )
 from sigma.types import (
@@ -363,6 +364,42 @@ class FieldMappingTransformationBase(DetectionItemTransformation):
         else:
             return [field]
 
+    @staticmethod
+    def _sync_original_value(detection_item: SigmaDetectionItem) -> None:
+        """
+        Update the original value of a detection item whose value list was replaced.
+
+        The original value of a field reference is the name of the referenced field. It is only
+        used if applying the modifiers to it results in the same detection item again. In all
+        other cases conversion is disabled to prevent to_plain() from producing wrong output.
+        """
+        if SigmaFieldReferenceModifier in detection_item.modifiers:
+            original_value: list[SigmaType] = []
+            try:
+                for value in detection_item.value:
+                    if isinstance(value, SigmaFieldReference):
+                        name = SigmaString(value.field)
+                        if name.to_plain() != value.field:  # parsing changed it, take it literally
+                            name = SigmaString.from_str(value.field)
+                        original_value.append(name)
+                restored = SigmaDetectionItem(
+                    detection_item.field,
+                    detection_item.modifiers,
+                    original_value,
+                    policy=detection_item.policy,
+                )
+            except (SigmaError, TypeError, UnicodeError):  # not a valid value for the modifiers
+                restored = None
+            if (
+                restored is not None
+                and restored.value == detection_item.value
+                and restored.value_linking == detection_item.value_linking
+                and restored.negated == detection_item.negated
+            ):
+                detection_item.original_value = original_value
+                return
+        detection_item.disable_conversion_to_plain()
+
     def apply_detection(self, detection: SigmaDetection) -> None:
         for i, detection_item in enumerate(detection.detection_items):
             if isinstance(detection_item, SigmaDetection):  # recurse into nested detection items
@@ -379,11 +416,17 @@ class FieldMappingTransformationBase(DetectionItemTransformation):
                 ):
                     before = self._size_before(detection_item)
                     if (r := self.apply_detection_item(detection_item)) is not None:
-                        if isinstance(r, SigmaDetectionItem) and r.value is not value_before:
-                            # The value list was replaced, so original_value is no longer in sync
-                            # with the current values. Disable conversion to prevent to_plain()
-                            # from producing stale output.
-                            r.disable_conversion_to_plain()
+                        if isinstance(r, SigmaDetectionItem):
+                            # Without a field name the item can't be converted, and the part after a
+                            # pipe would be parsed as modifier.
+                            if SigmaFieldReferenceModifier in r.modifiers and (
+                                not r.field or "|" in r.field
+                            ):
+                                r.disable_conversion_to_plain()
+                            elif r.value is not value_before:
+                                # The value list was replaced, so original_value is no longer in
+                                # sync with the current values.
+                                self._sync_original_value(r)
                         detection.detection_items[i] = r
                         self.processing_item_applied(r)
                     self._track_growth(before, detection.detection_items[i])
@@ -463,24 +506,25 @@ class FieldMappingTransformationBase(DetectionItemTransformation):
         """Apply field name transformations to field references in detection item values."""
         new_values: list[SigmaType] = []
         fieldref_match = False
+        fieldref_changed = False
         for value in detection_item.value:
             if isinstance(value, SigmaFieldReference) and (
                 self.processing_item is None or self.processing_item.match_field_in_value(value)
             ):
+                mapped_fields = self._apply_field_name(value.field)
                 new_values.extend(
-                    (
-                        replace(value, field=mapped_field)
-                        for mapped_field in self._apply_field_name(value.field)
-                    )
+                    (replace(value, field=mapped_field) for mapped_field in mapped_fields)
                 )
                 fieldref_match = True
+                fieldref_changed = fieldref_changed or mapped_fields != [value.field]
                 if self._budget is not None:
                     self._budget.check(len(new_values) - len(detection_item.value))
             else:
                 new_values.append(value)
 
-        if fieldref_match:  # replace value only if something matched
+        if fieldref_changed:  # replace value only if a referenced field name was changed
             detection_item.value = new_values
+        if fieldref_match:
             result: SigmaDetectionItem | SigmaDetection = detection_item
 
         field = detection_item.field

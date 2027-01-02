@@ -4,6 +4,7 @@ from collections.abc import Iterable, Iterator
 from copy import deepcopy
 from dataclasses import InitVar, dataclass, field
 from functools import reduce
+from io import BytesIO, StringIO
 from pathlib import Path
 from typing import IO, Any, Callable, cast
 from uuid import UUID
@@ -30,6 +31,24 @@ if TYPE_CHECKING:
     from sigma.policy import SigmaPolicy
 
 NestedDict = dict[str, "str | int | float | bool | None | NestedDict"]
+
+
+def _load_yaml_documents(yaml_str: bytes | str | IO[Any]) -> list[Any]:
+    """
+    Load all documents of a YAML string or file.
+
+    The C loader is more than ten times faster than the Python loader, but it rejects some
+    documents that the Python loader accepts, e.g. strings with lone surrogates. Everything that it
+    rejects is therefore loaded with the Python loader, which also raises the error if there is one.
+    """
+    content: Any = yaml_str if isinstance(yaml_str, (bytes, str)) else yaml_str.read()
+    try:
+        return list(yaml.load_all(content, yaml.CSafeLoader))
+    except (yaml.YAMLError, UnicodeEncodeError):
+        if content is not yaml_str:  # Errors contain the name of the file.
+            content = StringIO(content) if isinstance(content, str) else BytesIO(content)
+            content.name = getattr(yaml_str, "name", "<file>")
+        return list(yaml.safe_load_all(content))
 
 
 @dataclass
@@ -373,7 +392,7 @@ class SigmaCollection:
         be loaded: the SigmaCollectionError is raised or the only content of the collection.
         """
         try:
-            documents = list(yaml.safe_load_all(yaml_str))
+            documents = _load_yaml_documents(yaml_str)
         except RecursionError:  # the YAML parser calls itself for each nesting level
             nesting_error = SigmaCollectionError(
                 "YAML is nested too deeply to be parsed", source=source

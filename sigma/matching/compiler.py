@@ -390,6 +390,10 @@ class MatchCompiler:
                 closures[var_name] = self._compile_regex(regex_str, flags)
                 closures["_search"] = _search
                 return f"_search({var_name}, raw or '')"
+        elif isinstance(value, SigmaNumber) and not isinstance(value, SigmaTimestampPart):
+            # Numbers are searched like strings. A timestamp part is a subclass of SigmaNumber,
+            # but its number is not a value that appears in the log.
+            return f"({str(value)!r} in (raw or ''))"
         elif isinstance(value, SigmaRegularExpression):
             var_name = f"_kw_{len(closures)}"
             flags = 0

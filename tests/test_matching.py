@@ -553,6 +553,38 @@ detection:
         assert not self._match(detection, {}, raw="x aXb x")
 
 
+class TestNumericKeywords:
+    @pytest.mark.parametrize(
+        "keyword, raw, expected",
+        [
+            ("4625", "EventID=4625 failed logon", True),
+            ("4625", "EventID=4624 logon", False),
+            ("-1", "status -1 returned", True),
+            ("1.5", "version 1.5 loaded", True),
+            ("1.5", "version 105 loaded", False),
+        ],
+    )
+    def test_numeric_keyword(self, keyword, raw, expected):
+        rules = SigmaCollection.from_yaml(f"""
+title: Numeric keyword
+logsource:
+    product: test
+detection:
+    keywords:
+        - {keyword}
+    condition: keywords
+""")
+        with SigmaMatcher(rules) as matcher:
+            for data, raw_log in (({}, raw), ({"message": raw}, None)):
+                event = Event(
+                    timestamp=datetime.now(tz=timezone.utc),
+                    logsource=EventLogSource(product="test"),
+                    data=data,
+                    raw=raw_log,
+                )
+                assert bool(matcher.match(event)) == expected
+
+
 class TestCasedKeywords:
     @pytest.mark.parametrize("policy_name", ["SafePolicy", "TrustedPolicy"])
     @pytest.mark.parametrize("cased", [False, True])

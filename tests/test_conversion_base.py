@@ -3383,6 +3383,26 @@ def test_convert_timestamp_part_list_not_supported(test_backend):
                 """))
 
 
+@pytest.mark.parametrize("operator", ["lt", "lte", "gt", "gte"])
+@pytest.mark.parametrize("part", ["minute", "hour", "day", "week", "month", "year"])
+def test_convert_timestamp_part_compare_not_supported(test_backend, monkeypatch, part, operator):
+    """Without a timestamp part expression the whole timestamp must not be compared instead."""
+    monkeypatch.setattr(test_backend, "field_timestamp_part_expression", None)
+    monkeypatch.setattr(test_backend, "timestamp_part_mapping", None)
+    with pytest.raises(SigmaFeatureNotSupportedByBackendError, match="timestamp part"):
+        test_backend.convert(SigmaCollection.from_yaml(f"""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            timestamp|{part}|{operator}: 5
+                        condition: sel
+                """))
+
+
 def test_finish_query_regular_rule():
     """Test that finish_query can wrap regular rule queries in search() expression."""
 

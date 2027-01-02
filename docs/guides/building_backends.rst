@@ -113,6 +113,13 @@ Here are the most important categories:
 * ``or_token``: String placed between OR-linked conditions (e.g., ``" OR "``).
 * ``and_token``: String placed between AND-linked conditions (e.g., ``" AND "``).
 * ``not_token``: String placed before negated conditions (e.g., ``"NOT "``).
+* ``not_expression``: Format string for negated conditions with the ``{expr}`` placeholder
+  (default: ``"{backend.not_token}{backend.token_separator}{expr}"``). Override it if the
+  negation has another shape, e.g. ``"NOT COALESCE({expr}, false)"`` for query languages with a
+  three-valued logic, where a comparison with a missing field yields null instead of false.
+* ``not_group_operand``: If ``True``, the negated expression is always wrapped in
+  ``group_expression``, also if it is a single comparison. Use it if the negation operator binds
+  tighter than the comparison operators (e.g. ``!field == "value"`` would negate the field).
 * ``eq_token``: String placed between field name and value (e.g., ``"="``).
 * ``group_expression``: Format string for grouping with ``{expr}`` placeholder (e.g., ``"({expr})"``).
 * ``token_separator``: Separator between tokens (default: ``" "``).
@@ -129,6 +136,11 @@ Here are the most important categories:
 * ``field_quote_pattern``: Regex pattern — fields matching (or not matching, depending on
   negation) this pattern are quoted.
 * ``field_quote_pattern_negation``: If ``True``, quote fields that do NOT match the pattern.
+* ``field_quote_keywords``: Set of field names that are always quoted, even if
+  ``field_quote_pattern`` wouldn't quote them. Use it for reserved words of the query language
+  (e.g. ``frozenset({"select", "from", "where"})``).
+* ``field_quote_keywords_ignore_case``: If ``True`` (default), the keywords are compared
+  case-insensitively.
 * ``field_escape``: Character used to escape special characters in field names.
 
 **String/Value Handling:**
@@ -151,6 +163,16 @@ Here are the most important categories:
 * ``contains_expression``: Format string for contains matching.
 * ``wildcard_match_expression``: Format string for wildcard matching.
 * ``re_expression``: Format string for regex matching with ``{field}`` and ``{regex}``.
+* ``case_sensitive_match_expression``, ``case_sensitive_startswith_expression``,
+  ``case_sensitive_endswith_expression``, ``case_sensitive_contains_expression``: The same for
+  values with the ``cased`` modifier.
+* ``case_sensitive_wildcard_match_expression``: Format string for ``cased`` values with
+  wildcards that the operators above can't express (e.g. ``va*lue``). Placeholders ``{field}``,
+  ``{value}`` and ``{regex}``. Falls back to ``case_sensitive_match_expression`` if not set.
+* ``case_sensitive_wildcard_multi`` and ``case_sensitive_wildcard_single``: Wildcard
+  characters used in ``{value}`` of ``case_sensitive_wildcard_match_expression`` if the
+  case-sensitive operator uses other wildcards than ``wildcard_multi`` and ``wildcard_single``
+  (e.g. SQLite's ``GLOB`` with ``*`` and ``?`` next to ``LIKE`` with ``%`` and ``_``).
 
 **Comparison and Special Expressions:**
 

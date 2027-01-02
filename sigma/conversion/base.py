@@ -1147,6 +1147,14 @@ class TextQueryBackend(Backend):
     and_token: ClassVar[str]
     not_token: ClassVar[str]
     eq_token: ClassVar[str]  # Token inserted between field and value (without separator)
+    # Negated conditions are generated from this template. {expr} is the negated (and grouped, if
+    # it is an AND/OR condition or not_group_operand is set) expression. Override it if the
+    # negation has another form than not_token followed by the expression, e.g. to fold the null
+    # of a three-valued logic back to false: "NOT COALESCE({expr}, false)".
+    not_expression: ClassVar[str] = "{backend.not_token}{backend.token_separator}{expr}"
+    not_group_operand: ClassVar[bool] = (
+        False  # Always put group_expression around the negated expression, also if it is no AND/OR condition, e.g. if not_token binds tighter than comparison operators.
+    )
     not_eq_token: ClassVar[str | None] = (
         None  # Token inserted between field and value (without separator) if using not_eq_expression over not_token
     )
@@ -1182,6 +1190,12 @@ class TextQueryBackend(Backend):
     )
     field_quote_pattern_negation: ClassVar[bool] = (
         True  # Negate field_quote_pattern result. Field name is quoted if pattern doesn't matches if set to True (default).
+    )
+    field_quote_keywords: ClassVar[frozenset[str]] = (
+        frozenset()  # Field names that are always quoted, e.g. reserved words of the query language, even if field_quote_pattern wouldn't quote them.
+    )
+    field_quote_keywords_ignore_case: ClassVar[bool] = (
+        True  # Compare field names with field_quote_keywords case-insensitively.
     )
 
     ### Escaping
@@ -1265,6 +1279,15 @@ class TextQueryBackend(Backend):
     case_sensitive_contains_expression: ClassVar[str | None] = None
     case_sensitive_not_contains_expression: ClassVar[str | None] = None
     case_sensitive_contains_expression_allow_special: ClassVar[bool] = False
+    # Case sensitive matching of values with wildcards that can't be expressed with the operators
+    # above, e.g. wildcards in the middle of the value. If not provided,
+    # case_sensitive_match_expression is used. Placeholders {field}, {value} and {regex} like above.
+    case_sensitive_wildcard_match_expression: ClassVar[str | None] = None
+    # Wildcard characters used in {value} of case_sensitive_wildcard_match_expression if the
+    # case-sensitive operator uses other wildcards than the case-insensitive ones, e.g. GLOB vs.
+    # LIKE in SQLite. Defaults to wildcard_multi and wildcard_single.
+    case_sensitive_wildcard_multi: ClassVar[str | None] = None
+    case_sensitive_wildcard_single: ClassVar[str | None] = None
 
     # CIDR expressions: define CIDR matching if backend has native support. Else pySigma expands
     # CIDR values into string wildcard matches.
@@ -1862,7 +1885,7 @@ class TextQueryBackend(Backend):
                     return converted_group.negate()
                 if self.convert_not_as_not_eq or converted_group is None:
                     return converted_group
-                return self.not_token + self.token_separator + converted_group
+                return self.not_expression.format(expr=converted_group, backend=self)
             else:
                 expr = self.convert_condition(arg, state)
                 if isinstance(
@@ -1872,8 +1895,13 @@ class TextQueryBackend(Backend):
                 else:  # convert negated expression to string
                     if self.convert_not_as_not_eq:
                         return expr
-                    else:
-                        return self.not_token + self.token_separator + expr
+                    if self.not_group_operand:  # group the operand like an AND/OR condition
+                        if self.group_expression is None:
+                            raise SigmaFeatureNotSupportedByBackendError(
+                                "Group expressions are not supported by the backend"
+                            )
+                        expr = self.group_expression.format(expr=expr)
+                    return self.not_expression.format(expr=expr, backend=self)
         except TypeError:  # pragma: no cover
             raise SigmaFeatureNotSupportedByBackendError(
                 "Operator 'not' not supported by the backend"
@@ -1927,6 +1955,14 @@ class TextQueryBackend(Backend):
             else:
                 quote = True
 
+            if not quote and self.field_quote_keywords:  # ...or if it is a reserved word
+                if self.field_quote_keywords_ignore_case:
+                    quote = field_name.casefold() in {
+                        keyword.casefold() for keyword in self.field_quote_keywords
+                    }
+                else:
+                    quote = field_name in self.field_quote_keywords
+
             if quote:  #  ...and quote if pattern (doesn't) matches
                 return self.field_quote + escaped_field_name + self.field_quote
         return escaped_field_name
@@ -1957,6 +1993,34 @@ class TextQueryBackend(Backend):
             self.escape_char,
             self.wildcard_multi,
             self.wildcard_single,
+            self.str_quote + self.add_escaped,
+            self.filter_chars,
+        )
+        if self.decide_string_quoting(s):
+            return self.quote_string(converted)
+        else:
+            return converted
+
+    def convert_value_str_case_sensitive_wildcard(
+        self, s: SigmaString, state: ConversionState
+    ) -> str:
+        """
+        Convert a SigmaString for case_sensitive_wildcard_match_expression. Like convert_value_str,
+        but with the wildcards defined in case_sensitive_wildcard_multi and
+        case_sensitive_wildcard_single, if they are set.
+        """
+        converted = s.convert(
+            self.escape_char,
+            (
+                self.wildcard_multi
+                if self.case_sensitive_wildcard_multi is None
+                else self.case_sensitive_wildcard_multi
+            ),
+            (
+                self.wildcard_single
+                if self.case_sensitive_wildcard_single is None
+                else self.case_sensitive_wildcard_single
+            ),
             self.str_quote + self.add_escaped,
             self.filter_chars,
         )
@@ -2113,6 +2177,17 @@ class TextQueryBackend(Backend):
             ):
                 expr = self.case_sensitive_contains_expression
                 value = cond_value[1:-1]
+            elif (  # wildcards that can't be expressed with the operators above
+                self.case_sensitive_wildcard_match_expression is not None
+                and cond_value.contains_special()
+            ):
+                expr = self.case_sensitive_wildcard_match_expression
+                value = cond_value
+                return expr.format(
+                    field=self.escape_and_quote_field(cond.field),
+                    value=self.convert_value_str_case_sensitive_wildcard(value, state),
+                    regex=self.convert_value_re(value.to_regex(self.add_escaped_re), state),
+                )
             elif self.case_sensitive_match_expression is not None:
                 expr = self.case_sensitive_match_expression
                 value = cond_value

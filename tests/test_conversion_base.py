@@ -3533,3 +3533,234 @@ def test_backend_unknown_output_format(test_backend):
             """),
             output_format="nonexistent_format",
         )
+
+
+def test_convert_not_expression(test_backend, monkeypatch):
+    monkeypatch.setattr(test_backend, "not_expression", "NOT COALESCE({expr}, false)")
+    assert test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA: value1
+                        condition: not sel
+                """)) == ['NOT COALESCE(mappedA="value1", false)']
+
+
+def test_convert_not_expression_group(test_backend, monkeypatch):
+    monkeypatch.setattr(test_backend, "not_expression", "NOT COALESCE({expr}, false)")
+    assert test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA: value1
+                            fieldB: value2
+                        condition: not sel
+                """)) == ['NOT COALESCE((mappedA="value1" and mappedB="value2"), false)']
+
+
+def test_convert_not_expression_backend_tokens(test_backend, monkeypatch):
+    monkeypatch.setattr(test_backend, "not_expression", "{backend.not_token}({expr})")
+    assert test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA: value1
+                        condition: not sel
+                """)) == ['not(mappedA="value1")']
+
+
+def test_convert_not_group_operand(test_backend, monkeypatch):
+    monkeypatch.setattr(test_backend, "not_group_operand", True)
+    assert test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel1:
+                            fieldA: value1
+                        sel2:
+                            fieldB: value2
+                            fieldC: value3
+                        condition: not sel1 and not sel2
+                """)) == ['not (mappedA="value1") and not (mappedB="value2" and fieldC="value3")']
+
+
+def test_convert_not_group_operand_without_group_expression(test_backend, monkeypatch):
+    monkeypatch.setattr(test_backend, "not_group_operand", True)
+    monkeypatch.setattr(test_backend, "group_expression", None)
+    with pytest.raises(SigmaFeatureNotSupportedByBackendError, match="Group expressions"):
+        test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA: value1
+                        condition: not sel
+                """))
+
+
+def test_convert_not_group_operand_not_as_not_eq(test_backend, monkeypatch):
+    monkeypatch.setattr(test_backend, "not_group_operand", True)
+    monkeypatch.setattr(test_backend, "convert_not_as_not_eq", True)
+    monkeypatch.setattr(test_backend, "not_eq_token", "!=")
+    assert test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA: value1
+                        condition: not sel
+                """)) == ['mappedA!="value1"']
+
+
+@pytest.mark.parametrize(
+    "keywords,ignore_case,field,expected",
+    [
+        (frozenset({"select", "from"}), True, "select", "'select'"),
+        (frozenset({"select", "from"}), True, "SELECT", "'SELECT'"),
+        (frozenset({"select", "from"}), True, "selected", "selected"),
+        (frozenset({"select", "from"}), False, "select", "'select'"),
+        (frozenset({"select", "from"}), False, "SELECT", "SELECT"),
+        (frozenset(), True, "select", "select"),
+    ],
+)
+def test_escape_and_quote_field_keywords(
+    test_backend, monkeypatch, keywords, ignore_case, field, expected
+):
+    monkeypatch.setattr(test_backend, "field_quote_keywords", keywords)
+    monkeypatch.setattr(test_backend, "field_quote_keywords_ignore_case", ignore_case)
+    assert test_backend.escape_and_quote_field(field) == expected
+
+
+def test_escape_and_quote_field_keywords_without_field_quote(test_backend, monkeypatch):
+    monkeypatch.setattr(test_backend, "field_quote_keywords", frozenset({"select"}))
+    monkeypatch.setattr(test_backend, "field_quote", None)
+    assert test_backend.escape_and_quote_field("select") == "select"
+
+
+def test_escape_and_quote_field_keywords_conversion(test_backend, monkeypatch):
+    monkeypatch.setattr(test_backend, "field_quote_keywords", frozenset({"fieldc"}))
+    assert test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA: value1
+                            fieldC: value3
+                        condition: sel
+                """)) == ['mappedA="value1" and \'fieldC\'="value3"']
+
+
+def test_convert_value_str_case_sensitive_wildcard(test_backend, monkeypatch):
+    monkeypatch.setattr(
+        test_backend, "case_sensitive_wildcard_match_expression", "{field} globmatch {value}"
+    )
+    assert test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA|cased: "va*l?ue"
+                        condition: sel
+                """)) == ['mappedA globmatch "va*l?ue"']
+
+
+def test_convert_value_str_case_sensitive_wildcard_regex(test_backend, monkeypatch):
+    monkeypatch.setattr(
+        test_backend, "case_sensitive_wildcard_match_expression", "{field} caseregex {regex}"
+    )
+    assert test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA|cased: "va*lue"
+                        condition: sel
+                """)) == ["mappedA caseregex va.*lue"]
+
+
+def test_convert_value_str_case_sensitive_wildcard_own_wildcards(test_backend, monkeypatch):
+    monkeypatch.setattr(
+        test_backend, "case_sensitive_wildcard_match_expression", "{field} GLOB {value}"
+    )
+    monkeypatch.setattr(test_backend, "wildcard_multi", "%")
+    monkeypatch.setattr(test_backend, "wildcard_single", "_")
+    monkeypatch.setattr(test_backend, "case_sensitive_wildcard_multi", "*")
+    monkeypatch.setattr(test_backend, "case_sensitive_wildcard_single", "?")
+    assert test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA|cased: "va*l?ue"
+                            fieldB: "va*l?ue"
+                        condition: sel
+                """)) == ['mappedA GLOB "va*l?ue" and mappedB match "va%l_ue"']
+
+
+def test_convert_value_str_case_sensitive_wildcard_plain_value(test_backend, monkeypatch):
+    """Values without wildcards still use case_sensitive_match_expression."""
+    monkeypatch.setattr(
+        test_backend, "case_sensitive_wildcard_match_expression", "{field} globmatch {value}"
+    )
+    assert test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA|cased: "value"
+                        condition: sel
+                """)) == ['mappedA casematch "value"']
+
+
+def test_convert_value_str_case_sensitive_wildcard_startswith_precedence(test_backend, monkeypatch):
+    """The startswith, endswith and contains operators take precedence over the wildcard expression."""
+    monkeypatch.setattr(
+        test_backend, "case_sensitive_wildcard_match_expression", "{field} globmatch {value}"
+    )
+    assert test_backend.convert(SigmaCollection.from_yaml("""
+                    title: Test
+                    status: test
+                    logsource:
+                        category: test_category
+                        product: test_product
+                    detection:
+                        sel:
+                            fieldA|cased|startswith: "value"
+                        condition: sel
+                """)) == ['mappedA startswith_cased "value"']

@@ -3100,6 +3100,45 @@ def test_regex_transformation_cased_expansion(method):
     assert all(str(value.regexp).endswith("Enc") and not value.flags for value in values)
 
 
+@pytest.mark.parametrize("method", ["plain", "ignore_case_flag", "ignore_case_brackets"])
+@pytest.mark.parametrize(
+    ("field", "value", "cased"),
+    [
+        ("Label|cased", "Blue", True),
+        ("Label|cased|expand", "%label%", True),
+        ("Label|expand|cased", "%label%", True),
+        ("Label|expand", "%label%", False),
+    ],
+)
+def test_regex_transformation_cased_placeholder_matching(method, field, value, cased):
+    from datetime import datetime, timezone
+    from sigma.matching import Event, EventLogSource, SigmaMatcher
+
+    rule = SigmaRule.from_dict(
+        {
+            "title": "Test",
+            "logsource": {"category": "test"},
+            "detection": {"sel": {field: value}, "condition": "sel"},
+        }
+    )
+    pipeline = ProcessingPipeline(
+        [
+            ProcessingItem(ValueListPlaceholderTransformation()),
+            ProcessingItem(RegexTransformation(method=method)),
+        ],
+        vars={"label": ["Blue"]},
+    )
+    logsource = EventLogSource(category="test")
+    timestamp = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    with SigmaMatcher(SigmaCollection([rule]), pipeline=pipeline) as matcher:
+        matches = [
+            bool(matcher.match(Event(data={"Label": v}, timestamp=timestamp, logsource=logsource)))
+            for v in ("Blue", "blue")
+        ]
+    # The plain method is case-sensitive for every value.
+    assert matches == [True, not cased and method != "plain"]
+
+
 def test_regex_transformation_invalid_method():
     with pytest.raises(SigmaConfigurationError, match="Invalid method"):
         RegexTransformation(method="invalid")
